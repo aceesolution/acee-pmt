@@ -395,11 +395,16 @@ describe("updateUser last-admin guard", () => {
 
     await expect(updateUser(actor, other.id, { role: "front_desk" })).resolves.toMatchObject({ role: "front_desk" });
 
-    // `remaining` is now the only active admin. Self-changes are refused earlier (422), so call
-    // the service as a different admin id to reach the count check directly.
-    const otherActor = { ...actor, id: "00000000-0000-4000-8000-000000000001" };
-    await expect(updateUser(otherActor, remaining.id, { active: false })).rejects.toMatchObject({ code: "CONFLICT" });
-    await expect(updateUser(otherActor, remaining.id, { role: "front_desk" })).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  // Through the API the actor is an active admin who cannot demote themselves, so one always remains.
+  // Only a caller that passes an out-of-date role for that admin can reach the guard.
+  it("refuses to demote the last active admin, whatever role the caller passes for them", async () => {
+    const only = await createUser({ role: "admin" });
+    const stale = { id: only.id, role: "front_desk" as const, teamId: null };
+
+    await expect(updateUser(stale, only.id, { role: "front_desk" })).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await readUser(only.id)).toMatchObject({ role: "admin", active: true });
   });
 
   it.each([
@@ -420,9 +425,56 @@ describe("updateUser last-admin guard", () => {
       ]);
 
       expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
-      expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "CONFLICT" } });
+      expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "FORBIDDEN" } });
       const rows = await db.select().from(user);
       expect(rows.filter((u) => u.role === "admin" && u.active)).toHaveLength(1);
     }
+  });
+});
+
+describe("an admin who is removed while their request is in flight", () => {
+  /** A PATCH whose headers have arrived, so the session is read, but whose body is held back. */
+  function heldBackPatch(headers: Headers, id: string, body: unknown) {
+    let send!: () => void;
+    const released = new Promise<void>((resolve) => (send = resolve));
+    let bodyWanted!: () => void;
+    const sessionRead = new Promise<void>((resolve) => (bodyWanted = resolve));
+    // With no buffer, nothing is pulled until the handler reads the body.
+    const stream = new ReadableStream(
+      {
+        async pull(controller) {
+          bodyWanted();
+          await released;
+          controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const init = { method: "PATCH", headers: { "content-type": "application/json", ...headers }, body: stream };
+    const req = new Request("http://localhost:3000/", { ...init, duplex: "half" } as RequestInit);
+    const response = patchUser(req, { params: Promise.resolve({ id }) });
+    return { sessionRead, send, response };
+  }
+
+  it.each([
+    ["restore their own role", "self", { role: "front_desk" as const }, { role: "admin" }],
+    ["reactivate themselves", "self", { active: false }, { active: true }],
+    ["promote someone else after being demoted", "other", { role: "front_desk" as const }, { role: "admin" }],
+    ["promote someone else after being deactivated", "other", { active: false }, { role: "admin" }],
+  ])("does not let them %s", async (_label, target, removal, attempt) => {
+    const attacker = await loginAs("admin");
+    const remover = await createUser({ role: "admin" });
+    const accomplice = await createUser({ role: "front_desk" });
+    const targetId = target === "self" ? attacker.user.id : accomplice.id;
+    const request = heldBackPatch(attacker.headers, targetId, attempt);
+    await request.sessionRead;
+
+    await updateUser(remover, attacker.user.id, removal);
+    const before = [await readUser(attacker.user.id), await readUser(accomplice.id)];
+    request.send();
+
+    expect((await request.response).status).toBe(403);
+    expect([await readUser(attacker.user.id), await readUser(accomplice.id)]).toEqual(before);
   });
 });

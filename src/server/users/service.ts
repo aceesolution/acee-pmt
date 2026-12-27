@@ -40,16 +40,17 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
 
   return db.transaction(async (tx) => {
     // Lock every active admin, in a fixed order and before the target row, so two admins
-    // demoting each other at the same moment can neither both succeed nor deadlock.
-    const mayLoseAdmin = (patch.role !== undefined && patch.role !== "admin") || patch.active === false;
-    const activeAdmins = mayLoseAdmin
-      ? await tx
-          .select({ id: user.id })
-          .from(user)
-          .where(and(eq(user.role, "admin"), eq(user.active, true)))
-          .orderBy(asc(user.id))
-          .for("update")
-      : [];
+    // demoting each other at the same moment can neither both succeed nor deadlock. The actor must
+    // be one of them: their session was read before the body, which they can hold back.
+    const activeAdmins = await tx
+      .select({ id: user.id })
+      .from(user)
+      .where(and(eq(user.role, "admin"), eq(user.active, true)))
+      .orderBy(asc(user.id))
+      .for("update");
+    if (!activeAdmins.some((admin) => admin.id === actor.id)) {
+      throw new ApiError("FORBIDDEN", "You don't have permission to do this");
+    }
 
     const [current] = await tx.select().from(user).where(eq(user.id, userId)).for("update");
     if (!current) throw new ApiError("NOT_FOUND", "User not found");

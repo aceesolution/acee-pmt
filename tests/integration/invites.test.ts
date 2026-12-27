@@ -698,14 +698,25 @@ describe("invites of an admin who stops being an active admin", () => {
     expect(await storedInvites()).toEqual(before);
   });
 
-  it.each(LOSSES)("deletes nothing when %s the last active admin is refused", async (_label, change) => {
+  it.each(LOSSES)("deletes nothing when %s an admin is refused", async (_label, change) => {
     const sender = await loginAs("admin");
     await sendInvite(sender.headers, "a@x.com");
     const before = await storedInvites();
 
-    // A different actor id, because changing yourself is refused earlier.
     const actor = { ...sender.user, id: UNKNOWN_ID };
-    await expect(updateUser(actor, sender.user.id, change)).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(updateUser(actor, sender.user.id, change)).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    expect(await storedInvites()).toEqual(before);
+  });
+
+  it("deletes nothing when demoting the last active admin is refused", async () => {
+    const sender = await loginAs("admin");
+    await sendInvite(sender.headers, "a@x.com");
+    const before = await storedInvites();
+
+    // Only a caller with an out-of-date role for the admin themselves gets as far as this guard.
+    const stale = { ...sender.user, role: "front_desk" as const };
+    await expect(updateUser(stale, sender.user.id, { role: "front_desk" })).rejects.toMatchObject({ code: "CONFLICT" });
 
     expect(await storedInvites()).toEqual(before);
   });
