@@ -2525,16 +2525,46 @@ export async function call(
 
 ```ts
 import { eq } from "drizzle-orm";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/db/client";
-import { user } from "@/db/schema";
+import { teams, user, verification } from "@/db/schema";
+import { POST } from "@/app/api/auth/[...all]/route";
 import { getAuth } from "@/server/auth/auth";
 import { getSessionUser } from "@/server/auth/session";
 import type { EmailMessage } from "@/server/email/templates";
-import { createUser, signIn } from "./helpers/users";
+import { call } from "./helpers/http";
+import { createUser, loginAs, signIn } from "./helpers/users";
 
 vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
 const { enqueueEmail } = await import("@/server/jobs/queue");
+
+/** Sends a request through the public route, the way a browser or app would. */
+function authPost(path: string, body: unknown, headers: Record<string, string> = {}) {
+  return call(POST, {
+    method: "POST",
+    path: `/api/auth${path}`,
+    headers: { origin: "http://localhost:3000", ...headers },
+    body,
+  });
+}
+
+/** Asks for a reset for `email` and returns the token from the queued email. */
+async function requestResetToken(email: string) {
+  await getAuth().api.requestPasswordReset({ body: { email, redirectTo: "/reset-password" } });
+  const message = vi.mocked(enqueueEmail).mock.calls.at(-1)?.[0] as EmailMessage;
+  const token = message.text.match(/reset-password\/([^?\s]+)/)?.[1];
+  expect(token).toBeTruthy();
+  return token!;
+}
+
+async function readUser(id: string) {
+  const [row] = await db.select().from(user).where(eq(user.id, id));
+  return row;
+}
+
+beforeEach(() => {
+  vi.mocked(enqueueEmail).mockClear();
+});
 
 describe("auth", () => {
   it("signs in with email and password and reads the session from the cookie", async () => {
@@ -2589,20 +2619,110 @@ describe("auth", () => {
     await expect(signIn(u.email, u.password)).rejects.toThrow();
     await expect(signIn(u.email, "a-brand-new-password")).resolves.toBeTruthy();
   });
+
+  it("does not store the reset token in readable form", async () => {
+    const u = await createUser();
+    const token = await requestResetToken(u.email);
+
+    const rows = await db.select().from(verification);
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows)).not.toContain(token);
+  });
+
+  it("accepts a reset token only once", async () => {
+    const u = await createUser();
+    const token = await requestResetToken(u.email);
+    await getAuth().api.resetPassword({ body: { newPassword: "first-new-password", token } });
+
+    await expect(
+      getAuth().api.resetPassword({ body: { newPassword: "second-new-password", token } }),
+    ).rejects.toThrow(/invalid token/i);
+    await expect(signIn(u.email, "first-new-password")).resolves.toBeTruthy();
+    await expect(signIn(u.email, "second-new-password")).rejects.toThrow(/sign-in failed/);
+  });
+
+  it("stops accepting a user who is deactivated after signing in", async () => {
+    const u = await createUser();
+    const { cookie, token } = await signIn(u.email, u.password);
+    const viaCookie = new Headers({ cookie });
+    const viaBearer = new Headers({ authorization: `Bearer ${token}` });
+    expect(await getSessionUser(viaCookie)).not.toBeNull();
+    expect(await getSessionUser(viaBearer)).not.toBeNull();
+
+    await db.update(user).set({ active: false }).where(eq(user.id, u.id));
+
+    expect(await getSessionUser(viaCookie)).toBeNull();
+    expect(await getSessionUser(viaBearer)).toBeNull();
+  });
+
+  it("answers a reset request the same way for an unknown email and queues nothing", async () => {
+    const u = await createUser();
+    const request = (email: string) =>
+      authPost("/request-password-reset", { email, redirectTo: "/reset-password" });
+
+    const unknown = await request("nobody@test.local");
+    expect(enqueueEmail).not.toHaveBeenCalled();
+    const known = await request(u.email);
+    expect(enqueueEmail).toHaveBeenCalledTimes(1);
+
+    expect(unknown.status).toBe(200);
+    expect(unknown.status).toBe(known.status);
+    expect(unknown.body).toEqual(known.body);
+  });
+
+  it("does not let sign-in set role, team or active", async () => {
+    const u = await createUser();
+    const [team] = await db.insert(teams).values({ name: "Other" }).returning();
+
+    const res = await authPost("/sign-in/email", {
+      email: u.email,
+      password: u.password,
+      role: "admin",
+      teamId: team.id,
+      active: false,
+    });
+
+    expect(res.status).toBe(200);
+    expect(await readUser(u.id)).toMatchObject({ role: "member", teamId: null, active: true });
+  });
+
+  it("does not let update calls set role, team or active", async () => {
+    const [own, other] = await db.insert(teams).values([{ name: "Own" }, { name: "Other" }]).returning();
+    const { user: u, headers } = await loginAs("member", { teamId: own.id });
+    const unchanged = { role: "member", teamId: own.id, active: true };
+
+    // A permitted update works, so the refusals below are not caused by a broken request.
+    expect((await authPost("/update-user", { name: "Renamed" }, headers)).status).toBe(200);
+
+    const attempts = [
+      { role: "admin" },
+      { teamId: other.id },
+      { active: false },
+      // Empty values are not rejected by Better Auth, so check they are ignored.
+      { name: "Again", role: "", teamId: null, active: false },
+    ];
+    for (const attempt of attempts) {
+      await authPost("/update-user", attempt, headers);
+      await authPost("/update-session", attempt, headers);
+      expect(await readUser(u.id)).toMatchObject(unchanged);
+    }
+    expect((await authPost("/update-user", { role: "admin" }, headers)).status).toBe(400);
+    expect((await readUser(u.id)).name).toBe("Again");
+  });
 });
 ```
 
 - [ ] **Step 8: Run it**
 
 Run: `pnpm test:integration tests/integration/auth.test.ts`
-Expected: 6 passed.
+Expected: 12 passed.
 
 If the reset test cannot find the token, print `message.text` and adjust the regex to the URL Better Auth builds. The 1.7 behaviour is `<APP_URL>/api/auth/reset-password/<token>?callbackURL=...`. If `asResponse` does not return a `set-auth-token` header, confirm `bearer()` is in `plugins`.
 
 - [ ] **Step 9: Commit**
 
 ```bash
-git add src/server/users/credentials.ts src/server/auth/ src/app/api/auth/ tests/integration/helpers/ tests/integration/auth.test.ts
+git add src/server/users/credentials.ts src/server/auth/auth.ts src/server/auth/session.ts 'src/app/api/auth/[...all]/route.ts' tests/integration/helpers/users.ts tests/integration/helpers/http.ts tests/integration/auth.test.ts
 git commit -m 'feat(auth): better auth with invite-only email login and bearer tokens'
 ```
 
