@@ -1,0 +1,186 @@
+import { eq } from "drizzle-orm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { db } from "@/db/client";
+import { teams, user, verification } from "@/db/schema";
+import { POST } from "@/app/api/auth/[...all]/route";
+import { getAuth } from "@/server/auth/auth";
+import { getSessionUser } from "@/server/auth/session";
+import type { EmailMessage } from "@/server/email/templates";
+import { call } from "./helpers/http";
+import { createUser, loginAs, signIn } from "./helpers/users";
+
+vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
+const { enqueueEmail } = await import("@/server/jobs/queue");
+
+/** Sends a request through the public route, the way a browser or app would. */
+function authPost(path: string, body: unknown, headers: Record<string, string> = {}) {
+  return call(POST, {
+    method: "POST",
+    path: `/api/auth${path}`,
+    headers: { origin: "http://localhost:3000", ...headers },
+    body,
+  });
+}
+
+/** Asks for a reset for `email` and returns the token from the queued email. */
+async function requestResetToken(email: string) {
+  await getAuth().api.requestPasswordReset({ body: { email, redirectTo: "/reset-password" } });
+  const message = vi.mocked(enqueueEmail).mock.calls.at(-1)?.[0] as EmailMessage;
+  const token = message.text.match(/reset-password\/([^?\s]+)/)?.[1];
+  expect(token).toBeTruthy();
+  return token!;
+}
+
+async function readUser(id: string) {
+  const [row] = await db.select().from(user).where(eq(user.id, id));
+  return row;
+}
+
+beforeEach(() => {
+  vi.mocked(enqueueEmail).mockClear();
+});
+
+describe("auth", () => {
+  it("signs in with email and password and reads the session from the cookie", async () => {
+    const u = await createUser({ name: "Asha", role: "team_lead" });
+    const { cookie } = await signIn(u.email, u.password);
+
+    const me = await getSessionUser(new Headers({ cookie }));
+    expect(me).toMatchObject({ id: u.id, name: "Asha", role: "team_lead", active: true });
+  });
+
+  it("issues a bearer token that works without cookies", async () => {
+    const u = await createUser();
+    const { token } = await signIn(u.email, u.password);
+    expect(token).toBeTruthy();
+
+    const me = await getSessionUser(new Headers({ authorization: `Bearer ${token}` }));
+    expect(me?.id).toBe(u.id);
+  });
+
+  it("rejects a wrong password", async () => {
+    const u = await createUser();
+    await expect(signIn(u.email, "wrong-password-123")).rejects.toThrow(/sign-in failed/);
+  });
+
+  it("refuses to start a session for a deactivated user", async () => {
+    const u = await createUser();
+    await db.update(user).set({ active: false }).where(eq(user.id, u.id));
+    await expect(signIn(u.email, u.password)).rejects.toThrow(/sign-in failed/);
+  });
+
+  it("has public sign-up turned off", async () => {
+    await expect(
+      getAuth().api.signUpEmail({
+        body: { email: "new@test.local", password: "long-enough-password", name: "New" },
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("emails a reset link, resets the password and revokes old sessions", async () => {
+    const u = await createUser();
+    const { cookie } = await signIn(u.email, u.password);
+
+    await getAuth().api.requestPasswordReset({ body: { email: u.email, redirectTo: "/reset-password" } });
+    const message = vi.mocked(enqueueEmail).mock.calls.at(-1)?.[0] as EmailMessage;
+    expect(message.to).toBe(u.email);
+    const token = message.text.match(/reset-password\/([^?\s]+)/)?.[1];
+    expect(token).toBeTruthy();
+
+    await getAuth().api.resetPassword({ body: { newPassword: "a-brand-new-password", token: token! } });
+
+    expect(await getSessionUser(new Headers({ cookie }))).toBeNull();
+    await expect(signIn(u.email, u.password)).rejects.toThrow();
+    await expect(signIn(u.email, "a-brand-new-password")).resolves.toBeTruthy();
+  });
+
+  it("does not store the reset token in readable form", async () => {
+    const u = await createUser();
+    const token = await requestResetToken(u.email);
+
+    const rows = await db.select().from(verification);
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows)).not.toContain(token);
+  });
+
+  it("accepts a reset token only once", async () => {
+    const u = await createUser();
+    const token = await requestResetToken(u.email);
+    await getAuth().api.resetPassword({ body: { newPassword: "first-new-password", token } });
+
+    await expect(
+      getAuth().api.resetPassword({ body: { newPassword: "second-new-password", token } }),
+    ).rejects.toThrow(/invalid token/i);
+    await expect(signIn(u.email, "first-new-password")).resolves.toBeTruthy();
+    await expect(signIn(u.email, "second-new-password")).rejects.toThrow(/sign-in failed/);
+  });
+
+  it("stops accepting a user who is deactivated after signing in", async () => {
+    const u = await createUser();
+    const { cookie, token } = await signIn(u.email, u.password);
+    const viaCookie = new Headers({ cookie });
+    const viaBearer = new Headers({ authorization: `Bearer ${token}` });
+    expect(await getSessionUser(viaCookie)).not.toBeNull();
+    expect(await getSessionUser(viaBearer)).not.toBeNull();
+
+    await db.update(user).set({ active: false }).where(eq(user.id, u.id));
+
+    expect(await getSessionUser(viaCookie)).toBeNull();
+    expect(await getSessionUser(viaBearer)).toBeNull();
+  });
+
+  it("answers a reset request the same way for an unknown email and queues nothing", async () => {
+    const u = await createUser();
+    const request = (email: string) =>
+      authPost("/request-password-reset", { email, redirectTo: "/reset-password" });
+
+    const unknown = await request("nobody@test.local");
+    expect(enqueueEmail).not.toHaveBeenCalled();
+    const known = await request(u.email);
+    expect(enqueueEmail).toHaveBeenCalledTimes(1);
+
+    expect(unknown.status).toBe(200);
+    expect(unknown.status).toBe(known.status);
+    expect(unknown.body).toEqual(known.body);
+  });
+
+  it("does not let sign-in set role, team or active", async () => {
+    const u = await createUser();
+    const [team] = await db.insert(teams).values({ name: "Other" }).returning();
+
+    const res = await authPost("/sign-in/email", {
+      email: u.email,
+      password: u.password,
+      role: "admin",
+      teamId: team.id,
+      active: false,
+    });
+
+    expect(res.status).toBe(200);
+    expect(await readUser(u.id)).toMatchObject({ role: "member", teamId: null, active: true });
+  });
+
+  it("does not let update calls set role, team or active", async () => {
+    const [own, other] = await db.insert(teams).values([{ name: "Own" }, { name: "Other" }]).returning();
+    const { user: u, headers } = await loginAs("member", { teamId: own.id });
+    const unchanged = { role: "member", teamId: own.id, active: true };
+
+    // A permitted update works, so the refusals below are not caused by a broken request.
+    expect((await authPost("/update-user", { name: "Renamed" }, headers)).status).toBe(200);
+
+    const attempts = [
+      { role: "admin" },
+      { teamId: other.id },
+      { active: false },
+      // Empty values are not rejected by Better Auth, so check they are ignored.
+      { name: "Again", role: "", teamId: null, active: false },
+    ];
+    for (const attempt of attempts) {
+      await authPost("/update-user", attempt, headers);
+      await authPost("/update-session", attempt, headers);
+      expect(await readUser(u.id)).toMatchObject(unchanged);
+    }
+    expect((await authPost("/update-user", { role: "admin" }, headers)).status).toBe(400);
+    expect((await readUser(u.id)).name).toBe("Again");
+  });
+});
