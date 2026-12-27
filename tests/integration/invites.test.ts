@@ -2,7 +2,7 @@ import { eq, sql } from "drizzle-orm";
 import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/db/client";
-import { account, invites, user } from "@/db/schema";
+import { account, invites, session, user } from "@/db/schema";
 import type { Role } from "@/lib/roles";
 import type { EmailMessage } from "@/server/email/templates";
 import { inviteSchema } from "@/server/invites/schemas";
@@ -635,5 +635,163 @@ describe("invite secrets", () => {
     expect(logs()).toContain("queue down");
     expect(logs()).not.toContain(token);
     expect(JSON.stringify(res.body)).not.toContain(token);
+  });
+});
+
+describe("invites of an admin who stops being an active admin", () => {
+  /** An admin who sends invites, and another one who changes their account. */
+  async function twoAdmins() {
+    const sender = await loginAs("admin", { name: "Sender" });
+    const other = await loginAs("admin", { name: "Other" });
+    return { sender, other };
+  }
+
+  async function sendInvite(headers: Headers, email: string) {
+    const res = await invite(headers, { email, role: "admin" });
+    expect(res.status).toBe(201);
+    return { id: res.body.invite.id as string, token: lastInviteToken() };
+  }
+
+  const storedEmails = async () => (await storedInvites()).map((i) => i.email).sort();
+
+  const LOSSES = [
+    ["deactivating", { active: false }],
+    ["demoting", { role: "front_desk" as const }],
+  ] as const;
+
+  it.each(LOSSES)("deletes their pending and expired invites on %s them", async (_label, change) => {
+    const { sender, other } = await twoAdmins();
+    const pending = await sendInvite(sender.headers, "pending@x.com");
+    const expired = await sendInvite(sender.headers, "expired@x.com");
+    await expire(expired.id);
+
+    await updateUser(other.user, sender.user.id, change);
+
+    expect(await storedInvites()).toEqual([]);
+    expect((await acceptWith(pending.token)).status).toBe(404);
+    expect(await usersWithEmail("pending@x.com")).toEqual([]);
+  });
+
+  it.each(LOSSES)("keeps accepted invites and other admins' invites on %s them", async (_label, change) => {
+    const { sender, other } = await twoAdmins();
+    const accepted = await sendInvite(sender.headers, "accepted@x.com");
+    expect((await acceptWith(accepted.token)).status).toBe(201);
+    const others = await sendInvite(other.headers, "others@x.com");
+
+    await updateUser(other.user, sender.user.id, change);
+
+    expect(await storedEmails()).toEqual(["accepted@x.com", "others@x.com"]);
+    expect(await usersWithEmail("accepted@x.com")).toHaveLength(1);
+    expect((await acceptWith(others.token)).status).toBe(201);
+  });
+
+  it("deletes nothing when the admin is renamed, moved to a team or sent their current values", async () => {
+    const { sender, other } = await twoAdmins();
+    const team = await createTeam("Development");
+    await sendInvite(sender.headers, "a@x.com");
+    const before = await storedInvites();
+
+    await updateUser(other.user, sender.user.id, { name: "Renamed" });
+    await updateUser(other.user, sender.user.id, { teamId: team.id });
+    await updateUser(other.user, sender.user.id, { role: "admin", active: true });
+
+    expect(await storedInvites()).toEqual(before);
+  });
+
+  it.each(LOSSES)("deletes nothing when %s the last active admin is refused", async (_label, change) => {
+    const sender = await loginAs("admin");
+    await sendInvite(sender.headers, "a@x.com");
+    const before = await storedInvites();
+
+    // A different actor id, because changing yourself is refused earlier.
+    const actor = { ...sender.user, id: UNKNOWN_ID };
+    await expect(updateUser(actor, sender.user.id, change)).rejects.toMatchObject({ code: "CONFLICT" });
+
+    expect(await storedInvites()).toEqual(before);
+  });
+
+  it.each(LOSSES)("refuses an invite that is in flight while %s its sender", async (_label, change) => {
+    const { sender, other } = await twoAdmins();
+    const earlier = await sendInvite(sender.headers, "earlier@x.com");
+    vi.mocked(enqueueEmail).mockClear();
+
+    // Holding the sender's earlier invite stops the change after it has locked the admins and
+    // before it commits. The new invite is sent in that window.
+    const requests = await db.transaction(async (tx) => {
+      await tx.select().from(invites).where(eq(invites.id, earlier.id)).for("update");
+      const update = updateUser(other.user, sender.user.id, change);
+      await waitForBlocked(1);
+      const create = invite(sender.headers, { email: "late@x.com", role: "admin" });
+      await waitForBlocked(2);
+      return { update, create };
+    });
+
+    await requests.update;
+    expect((await requests.create).status).toBe(403);
+    expect(await storedInvites()).toEqual([]);
+    expect(queuedEmails()).toEqual([]);
+  });
+
+  it.each(LOSSES)("deletes an invite that was stored just before %s its sender", async (_label, change) => {
+    const { sender, other } = await twoAdmins();
+    // Sending the same email again makes the new invite wait for this row, holding its sender.
+    const earlier = await sendInvite(sender.headers, "a@x.com");
+
+    const requests = await db.transaction(async (tx) => {
+      await tx.select().from(invites).where(eq(invites.id, earlier.id)).for("update");
+      const create = invite(sender.headers, { email: "a@x.com", role: "admin" });
+      await waitForBlocked(1);
+      const update = updateUser(other.user, sender.user.id, change);
+      await waitForBlocked(2);
+      return { update, create };
+    });
+
+    expect((await requests.create).status).toBe(201);
+    await requests.update;
+    expect(await storedInvites()).toEqual([]);
+  });
+
+  it.each(LOSSES)("keeps the account from an accept that commits before %s the sender", async (_label, change) => {
+    const { sender, other } = await twoAdmins();
+    const { id, token } = await sendInvite(sender.headers, "a@x.com");
+    const rollback = new Error("rollback");
+    let accepting!: ReturnType<typeof accept>;
+    let updating!: ReturnType<typeof updateUser>;
+
+    // An uncommitted user with the same email stops the accept after it has claimed the invite.
+    await expect(
+      db.transaction(async (tx) => {
+        await tx.insert(user).values({ name: "Holder", email: "a@x.com" });
+        accepting = acceptWith(token);
+        await waitForBlocked(1);
+        updating = updateUser(other.user, sender.user.id, change);
+        await waitForBlocked(2);
+        throw rollback;
+      }),
+    ).rejects.toBe(rollback);
+
+    expect((await accepting).status).toBe(201);
+    await updating;
+    expect(await usersWithEmail("a@x.com")).toHaveLength(1);
+    expect(await storedInvites()).toMatchObject([{ id, acceptedAt: expect.any(Date) }]);
+  });
+
+  it("gives 404 to an accept that comes while the sender is being deactivated", async () => {
+    const { sender, other } = await twoAdmins();
+    const { token } = await sendInvite(sender.headers, "a@x.com");
+
+    // Deactivation also ends the sender's sessions. Holding one stops it before it commits.
+    const requests = await db.transaction(async (tx) => {
+      await tx.select().from(session).where(eq(session.userId, sender.user.id)).for("update");
+      const update = updateUser(other.user, sender.user.id, { active: false });
+      await waitForBlocked(1);
+      const accepting = acceptWith(token);
+      await waitForBlocked(2);
+      return { update, accepting };
+    });
+
+    await requests.update;
+    expect((await requests.accepting).status).toBe(404);
+    expect(await usersWithEmail("a@x.com")).toEqual([]);
   });
 });

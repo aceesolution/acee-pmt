@@ -1,6 +1,6 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, isNull } from "drizzle-orm";
 import { db } from "@/db/client";
-import { session, user } from "@/db/schema";
+import { invites, session, user } from "@/db/schema";
 import { roleRequiresTeam, type Role } from "@/lib/roles";
 import { ApiError } from "@/server/http/errors";
 import type { Actor } from "@/server/permissions/permissions";
@@ -76,6 +76,9 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
     }
 
     const [updated] = await tx.update(user).set(next).where(eq(user.id, userId)).returning(userColumns);
+    // Their unused invites go too: a link they sent themselves could otherwise undo this.
+    // createInvite locks its sender's row, so none can be stored after this commits.
+    if (losesAdmin) await tx.delete(invites).where(and(eq(invites.invitedBy, userId), isNull(invites.acceptedAt)));
     // Both directions: a session must not outlive deactivation, nor come back with reactivation.
     if (next.active !== current.active) await tx.delete(session).where(eq(session.userId, userId));
     return updated;

@@ -1,5 +1,5 @@
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
-import { db } from "@/db/client";
+import { type Tx, db } from "@/db/client";
 import { isUniqueViolation } from "@/db/errors";
 import { invites, user } from "@/db/schema";
 import { env } from "@/lib/env";
@@ -26,6 +26,23 @@ function toInviteDto(row: InviteRow, now = new Date()) {
   };
 }
 
+/**
+ * The session was read before this transaction, so the sender may have lost admin since. The lock
+ * makes updateUser wait for this invite and then delete it, or this wait for updateUser and refuse.
+ * It must be the transaction's first lock: taken after an invite row, it can deadlock with updateUser.
+ */
+async function assertStillActiveAdmin(tx: Tx, userId: string): Promise<void> {
+  // "share", not "update": one admin's invites need not wait for each other.
+  const [sender] = await tx
+    .select({ role: user.role, active: user.active })
+    .from(user)
+    .where(eq(user.id, userId))
+    .for("share");
+  if (!sender?.active || sender.role !== "admin") {
+    throw new ApiError("FORBIDDEN", "You don't have permission to do this");
+  }
+}
+
 async function emailHasAccount(email: string): Promise<boolean> {
   const [row] = await db.select({ id: user.id }).from(user).where(eq(user.email, email));
   return Boolean(row);
@@ -41,6 +58,7 @@ export async function createInvite(
 
   const token = generateInviteToken();
   const row = await db.transaction(async (tx) => {
+    await assertStillActiveAdmin(tx, actor.id);
     // Only one pending invite per email: a new invite replaces the old one and its link.
     await tx.delete(invites).where(and(eq(invites.email, email), isNull(invites.acceptedAt)));
     const [inserted] = await tx
