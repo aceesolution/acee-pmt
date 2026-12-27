@@ -191,15 +191,20 @@ services:
       POSTGRES_PASSWORD: teamboard
       POSTGRES_DB: teamboard
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U teamboard"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
   mailpit:
     image: axllent/mailpit:latest
     ports:
-      - "1025:1025"
-      - "8025:8025"
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
 volumes:
   pgdata:
 ```
@@ -247,7 +252,7 @@ Expected: prints `.env` then `ok`.
 - [ ] **Step 9: Start dev services and the app once**
 
 ```bash
-docker compose -f compose.dev.yaml up -d
+docker compose -f compose.dev.yaml up -d --wait
 pnpm dev
 ```
 
