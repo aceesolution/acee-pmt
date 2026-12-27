@@ -10,6 +10,10 @@ export function createSmtpMailer(): Mailer {
     host: e.SMTP_HOST,
     port: e.SMTP_PORT,
     secure: e.SMTP_SECURE,
+    // nodemailer waits minutes by default, which would hold up the queue and a worker shutdown.
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 30_000,
     auth: e.SMTP_USER ? { user: e.SMTP_USER, pass: e.SMTP_PASSWORD } : undefined,
   });
   return {
