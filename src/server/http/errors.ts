@@ -1,3 +1,5 @@
+import { errorSummary } from "@/server/jobs/error-summary";
+
 export const errorCodes = [
   "UNAUTHENTICATED",
   "FORBIDDEN",
@@ -43,7 +45,8 @@ export function errorResponse(err: unknown): Response {
       { status: err.status },
     );
   }
-  console.error(err);
+  // Only the summary: a database or queue error can carry hashes, addresses and invite links.
+  console.error("request failed", errorSummary(err));
   return Response.json(
     { error: { code: "INTERNAL", message: "Something went wrong", details: {} } },
     { status: 500 },

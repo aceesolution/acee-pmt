@@ -1,3 +1,4 @@
+import { DrizzleQueryError } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, errorResponse } from "@/server/http/errors";
 
@@ -32,6 +33,14 @@ describe("errorResponse", () => {
     const body = await res.json();
     expect(body.error.code).toBe("INTERNAL");
     expect(JSON.stringify(body)).not.toContain("hunter2");
+    spy.mockRestore();
+  });
+
+  it("logs a database error without its query parameters", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const cause = Object.assign(new Error("connection lost"), { code: "08006" });
+    errorResponse(new DrizzleQueryError("insert into t values ($1)", ["secret-hash"], cause));
+    expect(spy.mock.calls).toEqual([["request failed", { message: "connection lost", code: "08006" }]]);
     spy.mockRestore();
   });
 });
