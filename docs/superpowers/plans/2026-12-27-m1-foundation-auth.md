@@ -64,6 +64,7 @@ src/
     permissions/permissions.ts       can / assertCan
     auth/auth.ts                     Better Auth instance (lazy)
     auth/session.ts                  getSessionUser
+    auth/email-limits.ts             per-email sign-in and reset limits
     email/templates.ts               invite + reset emails
     email/mailer.ts                  SMTP mailer
     jobs/boss.ts                     pg-boss singleton + queue names
@@ -2270,9 +2271,16 @@ git commit -m 'feat(jobs): email templates, pg-boss queue and worker'
 ### Task 8: Better Auth, session helper and user credentials
 
 **Files:**
-- Create: `src/server/users/credentials.ts`, `src/server/auth/auth.ts`, `src/server/auth/session.ts`, `src/app/api/auth/[...all]/route.ts`
-- Create: `tests/integration/helpers/users.ts`
-- Test: `tests/integration/auth.test.ts`
+- Create: `src/server/users/credentials.ts`, `src/server/auth/auth.ts`, `src/server/auth/session.ts`, `src/server/auth/email-limits.ts`, `src/app/api/auth/[...all]/route.ts`
+- Modify: `src/server/http/rate-limit.ts` (from Task 5: pruning, `clear` and `size`), `tests/integration/setup.ts`
+- Create: `tests/integration/helpers/{users,http,auth-http}.ts`
+- Test: `tests/integration/{auth,auth-limits,auth-ip-limits,auth-endpoints,credentials}.test.ts`, `tests/unit/http/rate-limit.test.ts`
+
+Decisions that later tasks depend on:
+- Under `/api/auth` only sign-in, sign-out, get-session and the password reset endpoints exist.
+- Apps authenticate with the signed token from the `set-auth-token` header. The raw `token` in the sign-in body is refused.
+- `getSessionUser` renews a session for bearer requests only. Web cookies are renewed by GET `/api/auth/get-session`.
+- Sign-in is limited per IP (30 a minute) and per email (10 failures in 15 minutes); reset requests per IP (10 in 5 minutes) and per email (3 in 15 minutes).
 
 - [ ] **Step 1: Implement `src/server/users/credentials.ts`**
 
@@ -2282,7 +2290,9 @@ Used by invite acceptance, the create-admin script and tests, so a password acco
 import { hashPassword } from "better-auth/crypto";
 import type { DbExecutor } from "@/db/client";
 import { account, user } from "@/db/schema";
+import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import type { Role } from "@/lib/roles";
+import { ApiError } from "@/server/http/errors";
 
 export type NewUserWithPassword = {
   email: string;
@@ -2294,6 +2304,16 @@ export type NewUserWithPassword = {
 
 /** Inserts a user plus the Better Auth "credential" account holding the scrypt password hash. */
 export async function createUserWithPassword(executor: DbExecutor, input: NewUserWithPassword) {
+  const { length } = input.password;
+  if (length < MIN_PASSWORD_LENGTH || length > MAX_PASSWORD_LENGTH) {
+    throw new ApiError("VALIDATION_FAILED", "Some fields are invalid", {
+      issues: [
+        { path: "password", message: `Use ${MIN_PASSWORD_LENGTH} to ${MAX_PASSWORD_LENGTH} characters` },
+      ],
+    });
+  }
+  // Before the first insert, so a failure here cannot leave a user without a password.
+  const passwordHash = await hashPassword(input.password);
   const [created] = await executor
     .insert(user)
     .values({
@@ -2309,17 +2329,100 @@ export async function createUserWithPassword(executor: DbExecutor, input: NewUse
     userId: created.id,
     accountId: created.id,
     providerId: "credential",
-    password: await hashPassword(input.password),
+    password: passwordHash,
   });
   return created;
 }
 ```
 
-- [ ] **Step 2: Implement `src/server/auth/auth.ts`**
+- [ ] **Step 2: Add pruning and `clear` to `src/server/http/rate-limit.ts`**
+
+```ts
+import { ApiError } from "./errors";
+
+type Bucket = { count: number; resetAt: number };
+
+/** Fixed-window, in-memory limiter. Fine for a single app process; state resets on restart. */
+export function createRateLimiter({ max, windowMs }: { max: number; windowMs: number }) {
+  const buckets = new Map<string, Bucket>();
+  let nextPruneAt = 0;
+
+  // Once per window, so keys taken from input cannot accumulate and each hit stays cheap.
+  function prune(now: number): void {
+    if (now < nextPruneAt) return;
+    nextPruneAt = now + windowMs;
+    for (const [key, bucket] of buckets) {
+      if (bucket.resetAt <= now) buckets.delete(key);
+    }
+  }
+
+  return {
+    check(key: string, now: number = Date.now()): void {
+      prune(now);
+      const bucket = buckets.get(key);
+      if (!bucket || bucket.resetAt <= now) {
+        buckets.set(key, { count: 1, resetAt: now + windowMs });
+        return;
+      }
+      if (bucket.count >= max) {
+        throw new ApiError("RATE_LIMITED", "Too many attempts. Try again later.", {
+          retryAfterSeconds: Math.ceil((bucket.resetAt - now) / 1000),
+        });
+      }
+      bucket.count += 1;
+    },
+    clear(key: string): void {
+      buckets.delete(key);
+    },
+    reset(): void {
+      buckets.clear();
+      nextPruneAt = 0;
+    },
+    size(): number {
+      return buckets.size;
+    },
+  };
+}
+
+/** Nginx sets X-Forwarded-For / X-Real-IP; see deploy/nginx/teamboard.conf. */
+export function clientIp(req: Request): string {
+  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return forwarded || req.headers.get("x-real-ip") || "unknown";
+}
+```
+
+- [ ] **Step 3: Implement `src/server/auth/email-limits.ts`**
+
+```ts
+import { createHash } from "node:crypto";
+import { createRateLimiter } from "@/server/http/rate-limit";
+
+const WINDOW_MS = 15 * 60 * 1000;
+
+/** Per account, whatever the address: staff share one office IP, and an attacker can use many. */
+export const emailLimiters = {
+  /** Attempts are counted up front and cleared on success, so parallel guesses cannot slip past. */
+  signIn: createRateLimiter({ max: 10, windowMs: WINDOW_MS }),
+  reset: createRateLimiter({ max: 3, windowMs: WINDOW_MS }),
+};
+
+/** Hashed so that a very long made-up address cannot make the limiter hold much memory. */
+export function emailKey(email: string): string {
+  return createHash("sha256").update(email.trim().toLowerCase()).digest("base64");
+}
+
+export function resetEmailLimiters(): void {
+  emailLimiters.signIn.reset();
+  emailLimiters.reset.reset();
+}
+```
+
+- [ ] **Step 4: Implement `src/server/auth/auth.ts`**
 
 ```ts
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { bearer } from "better-auth/plugins/bearer";
 import { eq } from "drizzle-orm";
 import { db } from "@/db/client";
@@ -2327,7 +2430,53 @@ import * as schema from "@/db/schema";
 import { env } from "@/lib/env";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import { resetPasswordEmail } from "@/server/email/templates";
+import { ApiError } from "@/server/http/errors";
+import { errorSummary } from "@/server/jobs/error-summary";
 import { enqueueEmail } from "@/server/jobs/queue";
+import { emailKey, emailLimiters } from "./email-limits";
+
+// Every Better Auth endpoint the web and mobile apps have no use for. Profile edits go through
+// PATCH /api/v1/me, which validates them. `auth.api.*` calls on the server are not affected.
+const DISABLED_PATHS = [
+  "/account-info",
+  "/change-email",
+  "/change-password",
+  "/delete-user",
+  "/delete-user/callback",
+  "/error",
+  "/get-access-token",
+  "/link-social",
+  "/list-accounts",
+  "/list-sessions",
+  "/ok",
+  "/refresh-token",
+  "/revoke-other-sessions",
+  "/revoke-session",
+  "/revoke-sessions",
+  "/send-verification-email",
+  "/sign-in/social",
+  "/sign-up/email",
+  "/unlink-account",
+  "/update-session",
+  "/update-user",
+  "/verify-email",
+  "/verify-password",
+];
+
+const EMAIL_LIMITED_PATHS: Record<string, keyof typeof emailLimiters> = {
+  "/sign-in/email": "signIn",
+  "/request-password-reset": "reset",
+};
+
+/** The same answer for every address, so it says nothing about which ones have an account. */
+function checkEmailLimit(kind: keyof typeof emailLimiters, email: string): void {
+  try {
+    emailLimiters[kind].check(emailKey(email));
+  } catch (err) {
+    if (!(err instanceof ApiError)) throw err;
+    throw new APIError("TOO_MANY_REQUESTS", { message: "Too many requests. Please try again later." });
+  }
+}
 
 function createAuth() {
   const e = env();
@@ -2345,7 +2494,14 @@ function createAuth() {
         verification: schema.verification,
       },
     }),
-    advanced: { database: { generateId: "uuid" } },
+    advanced: {
+      database: { generateId: "uuid" },
+      // Set explicitly: Better Auth turns the origin check off by itself under NODE_ENV=test.
+      disableOriginCheck: false,
+      // The reply must not wait for the email, or its timing would show which addresses exist.
+      backgroundTasks: { handler: (promise) => void promise },
+    },
+    disabledPaths: DISABLED_PATHS,
     // Reset tokens are stored hashed, so a leaked database cannot be used to reset passwords.
     verification: { storeIdentifier: "hashed" },
     emailAndPassword: {
@@ -2356,7 +2512,12 @@ function createAuth() {
       resetPasswordTokenExpiresIn: 60 * 60,
       revokeSessionsOnPasswordReset: true,
       sendResetPassword: async ({ user, url }) => {
-        await enqueueEmail(resetPasswordEmail({ to: user.email, name: user.name, url }));
+        try {
+          await enqueueEmail(resetPasswordEmail({ to: user.email, name: user.name, url }));
+        } catch (err) {
+          // Only the summary: the whole error can carry the address and the reset link.
+          console.error("password reset email could not be queued", errorSummary(err));
+        }
       },
     },
     user: {
@@ -2366,6 +2527,21 @@ function createAuth() {
         active: { type: "boolean", required: true, input: false, defaultValue: true },
         timeZone: { type: "string", required: false, input: false },
       },
+    },
+    hooks: {
+      before: createAuthMiddleware(async (ctx) => {
+        // The OAuth callback has a parameter in its path, which `disabledPaths` cannot match.
+        if (ctx.path === "/callback/:id") throw new APIError("NOT_FOUND");
+        const kind = EMAIL_LIMITED_PATHS[ctx.path];
+        // This runs before the body is validated.
+        const email: unknown = ctx.body?.email;
+        if (kind && typeof email === "string") checkEmailLimit(kind, email);
+      }),
+      after: createAuthMiddleware(async (ctx) => {
+        if (ctx.path === "/sign-in/email" && ctx.context.newSession) {
+          emailLimiters.signIn.clear(emailKey(ctx.body.email));
+        }
+      }),
     },
     databaseHooks: {
       session: {
@@ -2387,11 +2563,14 @@ function createAuth() {
       window: 60,
       max: 100,
       customRules: {
-        "/sign-in/email": { window: 60, max: 5 },
-        "/request-password-reset": { window: 300, max: 3 },
+        // Generous, because the whole office shares one address. See email-limits.ts for accounts.
+        "/sign-in/email": { window: 60, max: 30 },
+        "/request-password-reset": { window: 300, max: 10 },
+        "/get-session": { window: 60, max: 1000 },
       },
     },
-    plugins: [bearer()],
+    // Signed, so that a session token read from the database cannot be used on its own.
+    plugins: [bearer({ requireSignature: true })],
   });
 }
 
@@ -2404,7 +2583,7 @@ export function getAuth() {
 }
 ```
 
-- [ ] **Step 3: Implement `src/server/auth/session.ts`**
+- [ ] **Step 5: Implement `src/server/auth/session.ts`**
 
 ```ts
 import type { Role } from "@/lib/roles";
@@ -2419,9 +2598,15 @@ export type SessionUser = {
   active: boolean;
 };
 
-/** Reads the session from a cookie (web) or an `Authorization: Bearer` token (apps). */
+/**
+ * Reads the session from a cookie (web) or an `Authorization: Bearer` token (apps).
+ *
+ * Only bearer reads extend the session: a renewed cookie cannot be sent from here, and extending
+ * the row alone would stop GET /api/auth/get-session from renewing the cookie.
+ */
 export async function getSessionUser(headers: Headers): Promise<SessionUser | null> {
-  const result = await getAuth().api.getSession({ headers });
+  const isBearer = /^bearer /i.test(headers.get("authorization") ?? "");
+  const result = await getAuth().api.getSession({ headers, query: { disableRefresh: !isBearer } });
   if (!result) return null;
   const u = result.user;
   if (!u.active) return null;
@@ -2436,7 +2621,7 @@ export async function getSessionUser(headers: Headers): Promise<SessionUser | nu
 }
 ```
 
-- [ ] **Step 4: Create `src/app/api/auth/[...all]/route.ts`**
+- [ ] **Step 6: Create `src/app/api/auth/[...all]/route.ts`**
 
 ```ts
 import { toNextJsHandler } from "better-auth/next-js";
@@ -2446,7 +2631,7 @@ export const GET = (req: Request) => toNextJsHandler(getAuth()).GET(req);
 export const POST = (req: Request) => toNextJsHandler(getAuth()).POST(req);
 ```
 
-- [ ] **Step 5: Create `tests/integration/helpers/users.ts`**
+- [ ] **Step 7: Create `tests/integration/helpers/users.ts`**
 
 ```ts
 import { randomUUID } from "node:crypto";
@@ -2493,7 +2678,7 @@ export async function loginAs(
 }
 ```
 
-- [ ] **Step 6: Create `tests/integration/helpers/http.ts`**
+- [ ] **Step 8: Create `tests/integration/helpers/http.ts`**
 
 ```ts
 type RouteFn = (req: Request, ctx: { params: Promise<Record<string, string>> }) => Promise<Response>;
@@ -2521,25 +2706,21 @@ export async function call(
 }
 ```
 
-- [ ] **Step 7: Write the failing test `tests/integration/auth.test.ts`**
+- [ ] **Step 9: Create `tests/integration/helpers/auth-http.ts`**
 
 ```ts
 import { eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { db } from "@/db/client";
-import { teams, user, verification } from "@/db/schema";
+import { expect, vi } from "vitest";
 import { POST } from "@/app/api/auth/[...all]/route";
+import { db } from "@/db/client";
+import { user } from "@/db/schema";
 import { getAuth } from "@/server/auth/auth";
-import { getSessionUser } from "@/server/auth/session";
 import type { EmailMessage } from "@/server/email/templates";
-import { call } from "./helpers/http";
-import { createUser, loginAs, signIn } from "./helpers/users";
-
-vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
-const { enqueueEmail } = await import("@/server/jobs/queue");
+import { enqueueEmail } from "@/server/jobs/queue";
+import { call } from "./http";
 
 /** Sends a request through the public route, the way a browser or app would. */
-function authPost(path: string, body: unknown, headers: Record<string, string> = {}) {
+export function authPost(path: string, body: unknown, headers: Record<string, string> = {}) {
   return call(POST, {
     method: "POST",
     path: `/api/auth${path}`,
@@ -2548,19 +2729,61 @@ function authPost(path: string, body: unknown, headers: Record<string, string> =
   });
 }
 
-/** Asks for a reset for `email` and returns the token from the queued email. */
-async function requestResetToken(email: string) {
-  await getAuth().api.requestPasswordReset({ body: { email, redirectTo: "/reset-password" } });
+/** The token in the most recently queued email. The test file must mock the queue module. */
+export function lastResetToken(): string {
   const message = vi.mocked(enqueueEmail).mock.calls.at(-1)?.[0] as EmailMessage;
   const token = message.text.match(/reset-password\/([^?\s]+)/)?.[1];
   expect(token).toBeTruthy();
   return token!;
 }
 
-async function readUser(id: string) {
+/** Asks for a reset for `email` and returns the token from the queued email. */
+export async function requestResetToken(email: string) {
+  await getAuth().api.requestPasswordReset({ body: { email, redirectTo: "/reset-password" } });
+  return lastResetToken();
+}
+
+export async function readUser(id: string) {
   const [row] = await db.select().from(user).where(eq(user.id, id));
   return row;
 }
+```
+
+- [ ] **Step 10: Reset the limiters between tests in `tests/integration/setup.ts`**
+
+```ts
+import { afterAll, beforeEach } from "vitest";
+import { closeDb } from "@/db/client";
+import { resetEmailLimiters } from "@/server/auth/email-limits";
+import { resetDb } from "./helpers/db";
+
+beforeEach(async () => {
+  await resetDb();
+  resetEmailLimiters();
+});
+
+afterAll(async () => {
+  await closeDb();
+});
+```
+
+- [ ] **Step 11: Write the test `tests/integration/auth.test.ts`**
+
+```ts
+import { eq } from "drizzle-orm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { db } from "@/db/client";
+import { session, teams, user, verification } from "@/db/schema";
+import { GET, POST } from "@/app/api/auth/[...all]/route";
+import { getAuth } from "@/server/auth/auth";
+import { getSessionUser } from "@/server/auth/session";
+import type { EmailMessage } from "@/server/email/templates";
+import { authPost, lastResetToken, readUser, requestResetToken } from "./helpers/auth-http";
+import { call } from "./helpers/http";
+import { createUser, loginAs, signIn } from "./helpers/users";
+
+vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
+const { enqueueEmail } = await import("@/server/jobs/queue");
 
 beforeEach(() => {
   vi.mocked(enqueueEmail).mockClear();
@@ -2690,41 +2913,570 @@ describe("auth", () => {
     const [own, other] = await db.insert(teams).values([{ name: "Own" }, { name: "Other" }]).returning();
     const { user: u, headers } = await loginAs("member", { teamId: own.id });
     const unchanged = { role: "member", teamId: own.id, active: true };
+    // Server-side calls skip `disabledPaths`, so this still exercises `input: false`.
+    const update = (body: Record<string, unknown>) =>
+      getAuth().api.updateUser({ body, headers: new Headers(headers) });
 
-    // A permitted update works, so the refusals below are not caused by a broken request.
-    expect((await authPost("/update-user", { name: "Renamed" }, headers)).status).toBe(200);
+    // A permitted update works, so the refusals below are not caused by a broken call.
+    await update({ name: "Renamed" });
 
-    const attempts = [
-      { role: "admin" },
-      { teamId: other.id },
-      { active: false },
-      // Empty values are not rejected by Better Auth, so check they are ignored.
-      { name: "Again", role: "", teamId: null, active: false },
-    ];
-    for (const attempt of attempts) {
-      await authPost("/update-user", attempt, headers);
-      await authPost("/update-session", attempt, headers);
-      expect(await readUser(u.id)).toMatchObject(unchanged);
+    for (const attempt of [{ role: "admin" }, { teamId: other.id }, { active: true }]) {
+      await expect(update(attempt)).rejects.toThrow(/not allowed/);
     }
-    expect((await authPost("/update-user", { role: "admin" }, headers)).status).toBe(400);
+    // Empty values are not rejected by Better Auth, so check they are ignored.
+    await update({ name: "Again", role: "", teamId: null, active: false });
+    expect(await readUser(u.id)).toMatchObject({ ...unchanged, name: "Again" });
+
+    // Over HTTP the endpoints do not exist at all.
+    for (const path of ["/update-user", "/update-session"]) {
+      const res = await POST(
+        new Request(`http://localhost:3000/api/auth${path}`, {
+          method: "POST",
+          headers: { origin: "http://localhost:3000", "content-type": "application/json", ...headers },
+          body: JSON.stringify({ name: "Over HTTP" }),
+        }),
+      );
+      expect(res.status).toBe(404);
+    }
     expect((await readUser(u.id)).name).toBe("Again");
+  });
+});
+
+describe("session renewal", () => {
+  const day = 24 * 60 * 60 * 1000;
+
+  /** A session past `updateAge` (1 day into its 7), so reading it may renew it. */
+  async function agedSession() {
+    const u = await createUser();
+    const credentials = await signIn(u.email, u.password);
+    const expiresAt = new Date(Date.now() + 2 * day);
+    await db.update(session).set({ expiresAt }).where(eq(session.userId, u.id));
+    const readExpiry = async () => {
+      const [row] = await db.select().from(session).where(eq(session.userId, u.id));
+      return row.expiresAt.getTime();
+    };
+    return { ...credentials, expiresAt: expiresAt.getTime(), readExpiry };
+  }
+
+  it("leaves the session alone on a cookie read, which cannot send the new cookie", async () => {
+    const { cookie, expiresAt, readExpiry } = await agedSession();
+    expect(await getSessionUser(new Headers({ cookie }))).not.toBeNull();
+    expect(await readExpiry()).toBe(expiresAt);
+  });
+
+  it("extends the session on a bearer read", async () => {
+    const { token, readExpiry } = await agedSession();
+    expect(await getSessionUser(new Headers({ authorization: `Bearer ${token}` }))).not.toBeNull();
+    expect(await readExpiry()).toBeGreaterThan(Date.now() + 6 * day);
+  });
+
+  it("renews both the row and the cookie on GET /api/auth/get-session", async () => {
+    const { cookie, readExpiry } = await agedSession();
+    const res = await call(GET, { path: "/api/auth/get-session", headers: { cookie } });
+
+    expect(res.status).toBe(200);
+    expect(await readExpiry()).toBeGreaterThan(Date.now() + 6 * day);
+    const renewed = res.headers.getSetCookie().find((c) => c.includes("session_token="));
+    expect(renewed).toContain("Max-Age=604800");
+  });
+});
+
+describe("bearer tokens", () => {
+  it("accepts the signed token from set-auth-token and refuses the raw one", async () => {
+    const u = await createUser();
+    const res = await authPost("/sign-in/email", { email: u.email, password: u.password });
+    const signed = res.headers.get("set-auth-token")!;
+    const raw = (res.body as { token: string }).token;
+    expect(signed).not.toBe(raw);
+
+    const read = (token: string) => getSessionUser(new Headers({ authorization: `Bearer ${token}` }));
+    expect((await read(signed))?.id).toBe(u.id);
+    expect(await read(raw)).toBeNull();
+  });
+
+  it("signs out with only the bearer token", async () => {
+    const u = await createUser();
+    const { token } = await signIn(u.email, u.password);
+    const headers = { authorization: `Bearer ${token}` };
+
+    const res = await call(POST, { method: "POST", path: "/api/auth/sign-out", headers, body: {} });
+
+    expect(res.status).toBe(200);
+    expect(await getSessionUser(new Headers(headers))).toBeNull();
+  });
+});
+
+describe("origin check", () => {
+  it("refuses a cookie POST from a foreign origin", async () => {
+    const { headers } = await loginAs("member");
+
+    const res = await authPost("/sign-out", {}, { ...headers, origin: "https://evil.example" });
+
+    expect(res.status).toBe(403);
+    expect(await getSessionUser(new Headers(headers))).not.toBeNull();
+    expect((await authPost("/sign-out", {}, headers)).status).toBe(200);
+    expect(await getSessionUser(new Headers(headers))).toBeNull();
+  });
+});
+
+describe("password reset", () => {
+  it("refuses an expired reset link", async () => {
+    const u = await createUser();
+    const token = await requestResetToken(u.email);
+    const openLink = () =>
+      call(GET, { path: `/api/auth/reset-password/${token}?callbackURL=%2Freset-password` });
+    expect((await openLink()).headers.get("location")).toContain(`token=${token}`);
+
+    await db.update(verification).set({ expiresAt: new Date(Date.now() - 1000) });
+
+    expect((await openLink()).headers.get("location")).toContain("error=INVALID_TOKEN");
+    const res = await authPost("/reset-password", { newPassword: "a-brand-new-password", token });
+    expect(res.status).toBe(400);
+    await expect(signIn(u.email, u.password)).resolves.toBeTruthy();
+  });
+
+  it("refuses passwords that are too short or too long, and keeps the token usable", async () => {
+    const u = await createUser();
+    const token = await requestResetToken(u.email);
+    const reset = (newPassword: string) => authPost("/reset-password", { newPassword, token });
+
+    expect(await reset("x".repeat(9))).toMatchObject({ status: 400, body: { code: "PASSWORD_TOO_SHORT" } });
+    expect(await reset("x".repeat(129))).toMatchObject({ status: 400, body: { code: "PASSWORD_TOO_LONG" } });
+    expect((await reset("x".repeat(10))).status).toBe(200);
+  });
+
+  it("accepts a mixed-case email for signing in and resetting", async () => {
+    const u = await createUser({ email: "mixed.case@test.local" });
+    const email = "Mixed.Case@TEST.local";
+
+    expect((await authPost("/sign-in/email", { email, password: u.password })).status).toBe(200);
+    await authPost("/request-password-reset", { email, redirectTo: "/reset-password" });
+    const token = lastResetToken();
+    expect((await authPost("/reset-password", { newPassword: "a-brand-new-password", token })).status).toBe(200);
+    expect((await authPost("/sign-in/email", { email, password: "a-brand-new-password" })).status).toBe(200);
+  });
+
+  it("answers without waiting for the email to be queued", async () => {
+    const u = await createUser();
+    vi.mocked(enqueueEmail).mockImplementationOnce(() => new Promise<void>(() => {}));
+
+    const res = await authPost("/request-password-reset", { email: u.email, redirectTo: "/reset-password" });
+
+    expect(res.status).toBe(200);
+    expect(enqueueEmail).toHaveBeenCalledTimes(1);
+  }, 5_000);
+
+  it("logs a queueing failure without the address or the link", async () => {
+    const u = await createUser();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(enqueueEmail).mockImplementationOnce(async (message) => {
+      // Database errors can carry the values of the failed statement.
+      throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED", detail: message });
+    });
+
+    const res = await authPost("/request-password-reset", { email: u.email, redirectTo: "/reset-password" });
+    expect(res.status).toBe(200);
+
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith("password reset email could not be queued", {
+        message: "connection refused",
+        code: "ECONNREFUSED",
+      }),
+    );
+    const logged = JSON.stringify(log.mock.calls);
+    expect(logged).not.toContain(u.email);
+    expect(logged).not.toContain("reset-password/");
+    log.mockRestore();
   });
 });
 ```
 
-- [ ] **Step 8: Run it**
+- [ ] **Step 12: Write the test `tests/integration/auth-limits.test.ts`**
 
-Run: `pnpm test:integration tests/integration/auth.test.ts`
-Expected: 12 passed.
+```ts
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getSessionUser } from "@/server/auth/session";
+import { authPost } from "./helpers/auth-http";
+import { createUser } from "./helpers/users";
 
-If the reset test cannot find the token, print `message.text` and adjust the regex to the URL Better Auth builds. The 1.7 behaviour is `<APP_URL>/api/auth/reset-password/<token>?callbackURL=...`. If `asResponse` does not return a `set-auth-token` header, confirm `bearer()` is in `plugins`.
+vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
+const { enqueueEmail } = await import("@/server/jobs/queue");
 
-- [ ] **Step 9: Commit**
+beforeEach(() => {
+  vi.mocked(enqueueEmail).mockClear();
+});
 
-```bash
-git add src/server/users/credentials.ts src/server/auth/auth.ts src/server/auth/session.ts 'src/app/api/auth/[...all]/route.ts' tests/integration/helpers/users.ts tests/integration/helpers/http.ts tests/integration/auth.test.ts
-git commit -m 'feat(auth): better auth with invite-only email login and bearer tokens'
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+// The same addresses are used in several tests: limiter state must be reset between them.
+const EMAIL = "staff@test.local";
+const UNKNOWN = "nobody@test.local";
+const WRONG = "wrong-password-123";
+
+const signInAs = (email: string, password: string, ip = "203.0.113.1") =>
+  authPost("/sign-in/email", { email, password }, { "x-forwarded-for": ip });
+
+async function statuses(count: number, request: (i: number) => Promise<{ status: number }>) {
+  const seen: number[] = [];
+  for (let i = 0; i < count; i++) seen.push((await request(i)).status);
+  return seen;
+}
+
+describe("failed sign-ins per email", () => {
+  it("allows 10, then refuses even the right password, from any address", async () => {
+    const u = await createUser({ email: EMAIL });
+    const other = await createUser();
+
+    expect(await statuses(10, (i) => signInAs(EMAIL, WRONG, `203.0.113.${i}`))).toEqual(Array(10).fill(401));
+
+    const blocked = await signInAs(EMAIL, u.password, "198.51.100.9");
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("set-auth-token")).toBeNull();
+    expect((await signInAs(other.email, other.password)).status).toBe(200);
+  });
+
+  it("opens again after 15 minutes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const u = await createUser({ email: EMAIL });
+    await statuses(10, () => signInAs(EMAIL, WRONG));
+
+    vi.advanceTimersByTime(15 * 60 * 1000 - 1000);
+    expect((await signInAs(EMAIL, u.password)).status).toBe(429);
+    vi.advanceTimersByTime(1000);
+    expect((await signInAs(EMAIL, u.password)).status).toBe(200);
+  });
+
+  it("is cleared by a successful sign-in", async () => {
+    const u = await createUser({ email: EMAIL });
+    await statuses(9, () => signInAs(EMAIL, WRONG));
+    const ok = await signInAs(EMAIL, u.password);
+    expect(ok.status).toBe(200);
+    expect(await getSessionUser(new Headers({ authorization: `Bearer ${ok.headers.get("set-auth-token")}` }))).not.toBeNull();
+
+    expect(await statuses(11, () => signInAs(EMAIL, WRONG))).toEqual([...Array(10).fill(401), 429]);
+  });
+
+  it("does not count successful sign-ins", async () => {
+    const u = await createUser({ email: EMAIL });
+    expect(await statuses(15, () => signInAs(EMAIL, u.password))).toEqual(Array(15).fill(200));
+  });
+
+  it("counts differently written forms of an address together", async () => {
+    await createUser({ email: EMAIL });
+    await statuses(5, () => signInAs("STAFF@Test.Local", WRONG));
+    await statuses(5, () => signInAs(`  ${EMAIL} `, WRONG));
+    expect((await signInAs(EMAIL, WRONG)).status).toBe(429);
+  });
+
+  it("holds when guesses arrive in parallel", async () => {
+    await createUser({ email: EMAIL });
+    const results = await Promise.all(Array.from({ length: 25 }, () => signInAs(EMAIL, WRONG)));
+    const seen = results.map((r) => r.status);
+    expect(seen.filter((s) => s === 401)).toHaveLength(10);
+    expect(seen.filter((s) => s === 429)).toHaveLength(15);
+  });
+
+  it("answers the same way for an address with no account", async () => {
+    await createUser({ email: EMAIL });
+    await statuses(10, () => signInAs(EMAIL, WRONG));
+    await statuses(10, () => signInAs(UNKNOWN, WRONG));
+
+    const known = await signInAs(EMAIL, WRONG);
+    const unknown = await signInAs(UNKNOWN, WRONG);
+    expect(unknown.status).toBe(429);
+    expect(known.status).toBe(429);
+    expect(unknown.body).toEqual(known.body);
+    expect([...unknown.headers.keys()]).toEqual([...known.headers.keys()]);
+  });
+});
+
+describe("reset requests per email", () => {
+  const request = (email: string, ip = "203.0.113.1") =>
+    authPost("/request-password-reset", { email, redirectTo: "/reset-password" }, { "x-forwarded-for": ip });
+
+  it("allows 3 in 15 minutes, from any address", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await createUser({ email: EMAIL });
+
+    expect(await statuses(3, (i) => request(EMAIL, `203.0.113.${i}`))).toEqual([200, 200, 200]);
+    expect((await request("Staff@TEST.local", "198.51.100.9")).status).toBe(429);
+    expect(enqueueEmail).toHaveBeenCalledTimes(3);
+
+    vi.advanceTimersByTime(15 * 60 * 1000);
+    expect((await request(EMAIL)).status).toBe(200);
+  });
+
+  it("answers the same way for an address with no account", async () => {
+    await createUser({ email: EMAIL });
+    await statuses(3, () => request(EMAIL));
+    await statuses(3, () => request(UNKNOWN));
+
+    const known = await request(EMAIL);
+    const unknown = await request(UNKNOWN);
+    expect(unknown.status).toBe(429);
+    expect(known.status).toBe(429);
+    expect(unknown.body).toEqual(known.body);
+  });
+});
 ```
+
+- [ ] **Step 13: Write the test `tests/integration/auth-ip-limits.test.ts`**
+
+```ts
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+/**
+ * Better Auth's own limiter is off under NODE_ENV=test, so these build a second instance as
+ * production would. Its counters are keyed by address and path, so each test uses its own address.
+ */
+let route: typeof import("@/app/api/auth/[...all]/route");
+
+beforeAll(async () => {
+  vi.stubEnv("NODE_ENV", "production");
+  vi.resetModules();
+  route = await import("@/app/api/auth/[...all]/route");
+  const { getAuth } = await import("@/server/auth/auth");
+  await getAuth().$context;
+});
+
+afterAll(() => {
+  vi.unstubAllEnvs();
+});
+
+/** How many requests from `ip` get through before the first 429. */
+async function allowed(ip: string, method: "GET" | "POST", path: string) {
+  for (let count = 0; count <= 1100; count++) {
+    const res = await route[method](
+      new Request(`http://localhost:3000/api/auth${path}`, {
+        method,
+        headers: { "x-forwarded-for": ip, "content-type": "application/json" },
+        body: method === "POST" ? "{}" : undefined,
+      }),
+    );
+    if (res.status === 429) return count;
+  }
+  throw new Error(`never limited: ${path}`);
+}
+
+describe("per-address limits", () => {
+  it.each([
+    ["192.0.2.1", "POST", "/sign-in/email", 30],
+    ["192.0.2.2", "POST", "/request-password-reset", 10],
+    ["192.0.2.3", "GET", "/get-session", 1000],
+    ["192.0.2.4", "POST", "/sign-out", 100],
+  ] as const)("from %s, %s %s allows %i requests", async (ip, method, path, max) => {
+    expect(await allowed(ip, method, path)).toBe(max);
+  });
+
+  it("uses the intended windows", async () => {
+    const { getAuth } = await import("@/server/auth/auth");
+    expect(getAuth().options.rateLimit).toMatchObject({
+      enabled: true,
+      window: 60,
+      max: 100,
+      customRules: {
+        "/sign-in/email": { window: 60, max: 30 },
+        "/request-password-reset": { window: 300, max: 10 },
+        "/get-session": { window: 60, max: 1000 },
+      },
+    });
+  });
+});
+```
+
+- [ ] **Step 14: Write the test `tests/integration/auth-endpoints.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { GET, POST } from "@/app/api/auth/[...all]/route";
+import { getAuth } from "@/server/auth/auth";
+import { loginAs } from "./helpers/users";
+
+const DISABLED = [
+  "/account-info",
+  "/callback/google",
+  "/change-email",
+  "/change-password",
+  "/delete-user",
+  "/delete-user/callback",
+  "/error",
+  "/get-access-token",
+  "/link-social",
+  "/list-accounts",
+  "/list-sessions",
+  "/ok",
+  "/refresh-token",
+  "/revoke-other-sessions",
+  "/revoke-session",
+  "/revoke-sessions",
+  "/send-verification-email",
+  "/sign-in/social",
+  "/sign-up/email",
+  "/unlink-account",
+  "/update-session",
+  "/update-user",
+  "/verify-email",
+  "/verify-password",
+];
+
+// Sign-in, sign-out, get-session and the two halves of a password reset.
+const ENABLED = [
+  "/get-session",
+  "/request-password-reset",
+  "/reset-password",
+  "/reset-password/:token",
+  "/sign-in/email",
+  "/sign-out",
+];
+
+async function send(method: "GET" | "POST", path: string, headers: Record<string, string>) {
+  const handle = method === "GET" ? GET : POST;
+  return handle(
+    new Request(`http://localhost:3000/api/auth${path}`, {
+      method,
+      headers: { origin: "http://localhost:3000", "content-type": "application/json", ...headers },
+      body: method === "POST" ? "{}" : undefined,
+    }),
+  );
+}
+
+describe("unused auth endpoints", () => {
+  it.each(DISABLED)("%s does not exist", async (path) => {
+    const { headers } = await loginAs("member");
+    for (const method of ["GET", "POST"] as const) {
+      expect((await send(method, path, headers)).status, method).toBe(404);
+      expect((await send(method, `${path}/`, headers)).status, `${method} with a slash`).toBe(404);
+    }
+  });
+
+  it("accounts for every endpoint Better Auth registers, so that a new one is noticed", () => {
+    const registered = Object.values(getAuth().api)
+      .map((endpoint) => endpoint as { path?: string; options?: { metadata?: { SERVER_ONLY?: boolean } } })
+      .filter((endpoint) => endpoint.path && !endpoint.options?.metadata?.SERVER_ONLY)
+      .map((endpoint) => endpoint.path!.replace("/callback/:id", "/callback/google"));
+
+    expect(registered.sort()).toEqual([...DISABLED, ...ENABLED].sort());
+  });
+});
+```
+
+- [ ] **Step 15: Write the test `tests/integration/credentials.test.ts`**
+
+```ts
+import { describe, expect, it, vi } from "vitest";
+import { db } from "@/db/client";
+import { account, user } from "@/db/schema";
+import { createUserWithPassword } from "@/server/users/credentials";
+
+vi.mock("better-auth/crypto", () => ({ hashPassword: vi.fn(async (p: string) => `hashed:${p.length}`) }));
+const { hashPassword } = await import("better-auth/crypto");
+
+const create = (password: string) =>
+  createUserWithPassword(db, {
+    email: "new@test.local",
+    name: "New",
+    role: "member",
+    teamId: null,
+    password,
+  });
+
+describe("createUserWithPassword", () => {
+  it.each([9, 129])("refuses a password of %i characters and creates nothing", async (length) => {
+    await expect(create("x".repeat(length))).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+    expect(await db.select().from(user)).toHaveLength(0);
+    expect(await db.select().from(account)).toHaveLength(0);
+  });
+
+  it.each([10, 128])("accepts a password of %i characters", async (length) => {
+    await expect(create("x".repeat(length))).resolves.toMatchObject({ email: "new@test.local" });
+  });
+
+  it("leaves no user behind when hashing fails", async () => {
+    vi.mocked(hashPassword).mockRejectedValueOnce(new Error("out of memory"));
+    await expect(create("x".repeat(10))).rejects.toThrow("out of memory");
+    expect(await db.select().from(user)).toHaveLength(0);
+  });
+});
+```
+
+- [ ] **Step 16: Extend the test `tests/unit/http/rate-limit.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { ApiError } from "@/server/http/errors";
+import { clientIp, createRateLimiter } from "@/server/http/rate-limit";
+
+describe("createRateLimiter", () => {
+  it("allows up to max hits in a window, then throws RATE_LIMITED", () => {
+    const limiter = createRateLimiter({ max: 2, windowMs: 1000 });
+    limiter.check("ip", 0);
+    limiter.check("ip", 10);
+    expect(() => limiter.check("ip", 20)).toThrow(ApiError);
+    try {
+      limiter.check("ip", 20);
+    } catch (e) {
+      expect((e as ApiError).code).toBe("RATE_LIMITED");
+      expect((e as ApiError).details.retryAfterSeconds).toBe(1);
+    }
+  });
+
+  it("starts a new window after windowMs", () => {
+    const limiter = createRateLimiter({ max: 1, windowMs: 1000 });
+    limiter.check("ip", 0);
+    expect(() => limiter.check("ip", 1000)).not.toThrow();
+  });
+
+  it("tracks keys separately", () => {
+    const limiter = createRateLimiter({ max: 1, windowMs: 1000 });
+    limiter.check("a", 0);
+    expect(() => limiter.check("b", 0)).not.toThrow();
+  });
+
+  it("drops expired keys, so unbounded input cannot grow it forever", () => {
+    const limiter = createRateLimiter({ max: 1, windowMs: 1000 });
+    for (let i = 0; i < 100; i++) limiter.check(`old-${i}`, 0);
+    limiter.check("live", 500);
+    expect(limiter.size()).toBe(101);
+
+    limiter.check("new", 1000);
+
+    expect(limiter.size()).toBe(2);
+    expect(() => limiter.check("live", 1000)).toThrow(ApiError);
+  });
+
+  it("forgets one key on clear", () => {
+    const limiter = createRateLimiter({ max: 1, windowMs: 1000 });
+    limiter.check("a", 0);
+    limiter.check("b", 0);
+    limiter.clear("a");
+    expect(() => limiter.check("a", 0)).not.toThrow();
+    expect(() => limiter.check("b", 0)).toThrow(ApiError);
+  });
+});
+
+describe("clientIp", () => {
+  it("uses the first x-forwarded-for address", () => {
+    const req = new Request("http://x", { headers: { "x-forwarded-for": "1.1.1.1, 2.2.2.2" } });
+    expect(clientIp(req)).toBe("1.1.1.1");
+  });
+
+  it("falls back to x-real-ip, then 'unknown'", () => {
+    expect(clientIp(new Request("http://x", { headers: { "x-real-ip": "3.3.3.3" } }))).toBe("3.3.3.3");
+    expect(clientIp(new Request("http://x"))).toBe("unknown");
+  });
+});
+```
+
+- [ ] **Step 17: Run them**
+
+Run: `pnpm test`
+Expected: all tests pass.
+
+- [ ] **Step 18: Commit**
+
+One commit per logical change, staging the files by name.
 
 ---
 
@@ -3167,10 +3919,13 @@ git commit -m 'feat(teams): list, create and rename teams'
 - [ ] **Step 1: Write the failing test `tests/integration/users.test.ts`**
 
 ```ts
+import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { GET as getMe, PATCH as patchMe } from "@/app/api/v1/me/route";
 import { PATCH as patchUser } from "@/app/api/v1/users/[id]/route";
 import { GET as listUsers } from "@/app/api/v1/users/route";
+import { db } from "@/db/client";
+import { user } from "@/db/schema";
 import { createTeam } from "@/server/teams/service";
 import { updateUser } from "@/server/users/service";
 import { call } from "./helpers/http";
@@ -3255,6 +4010,17 @@ describe("users API", () => {
     const admin = await loginAs("admin");
     const target = await loginAs("member");
     await call(patchUser, { method: "PATCH", headers: admin.headers, params: { id: target.user.id }, body: { active: false } });
+
+    expect((await call(getMe, { headers: target.headers })).status).toBe(401);
+  });
+
+  it("reactivating a user does not bring back an old session", async () => {
+    const admin = await loginAs("admin");
+    const target = await loginAs("member");
+    // Deactivate directly, so that the old session row survives until the reactivation.
+    await db.update(user).set({ active: false }).where(eq(user.id, target.user.id));
+
+    await call(patchUser, { method: "PATCH", headers: admin.headers, params: { id: target.user.id }, body: { active: true } });
 
     expect((await call(getMe, { headers: target.headers })).status).toBe(401);
   });
@@ -3421,7 +4187,8 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
     }
 
     const [updated] = await tx.update(user).set(next).where(eq(user.id, id)).returning(userColumns);
-    if (!next.active) await tx.delete(session).where(eq(session.userId, id));
+    // Both directions: a session must not outlive deactivation, nor come back with reactivation.
+    if (next.active !== current.active) await tx.delete(session).where(eq(session.userId, id));
     return updated;
   });
 }
@@ -3481,7 +4248,7 @@ export const PATCH = handler({ body: updateMeBody }, async ({ user, body }) => {
 - [ ] **Step 8: Run it to verify it passes**
 
 Run: `pnpm test:integration tests/integration/users.test.ts`
-Expected: 9 passed (2 for `/me`, 6 for the users API, 1 for the last-admin guard).
+Expected: 10 passed (2 for `/me`, 7 for the users API, 1 for the last-admin guard).
 
 - [ ] **Step 9: Commit**
 
@@ -4232,7 +4999,8 @@ import { parseArgs } from "node:util";
 import { eq } from "drizzle-orm";
 import { closeDb, db } from "@/db/client";
 import { user } from "@/db/schema";
-import { MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
+import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
+import { z } from "@/server/http/zod";
 import { createUserWithPassword } from "@/server/users/credentials";
 
 async function main() {
@@ -4242,25 +5010,35 @@ async function main() {
     process.exit(1);
   }
 
+  // The same check Better Auth applies at sign-in: an address it refuses could never log in.
+  const email = values.email.trim().toLowerCase();
+  if (!z.email().safeParse(email).success) {
+    console.error(`${email} is not a valid email address.`);
+    process.exit(1);
+  }
+
   let password = process.env.ADMIN_PASSWORD;
   if (!password) {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     password = await rl.question(`Password (min ${MIN_PASSWORD_LENGTH} characters): `);
     rl.close();
   }
-  if (password.length < MIN_PASSWORD_LENGTH) {
-    console.error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
+  if (password.length < MIN_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
+    console.error(`Password must be ${MIN_PASSWORD_LENGTH} to ${MAX_PASSWORD_LENGTH} characters.`);
     process.exit(1);
   }
 
-  const email = values.email.toLowerCase();
-  const [existing] = await db.select({ id: user.id }).from(user).where(eq(user.email, email));
-  if (existing) {
+  const name = values.name;
+  const created = await db.transaction(async (tx) => {
+    const [existing] = await tx.select({ id: user.id }).from(user).where(eq(user.email, email));
+    if (existing) return null;
+    return createUserWithPassword(tx, { email, name, role: "admin", teamId: null, password });
+  });
+  if (!created) {
     console.error(`A user with ${email} already exists.`);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
-
-  const created = await createUserWithPassword(db, { email, name: values.name, role: "admin", teamId: null, password });
   console.log(`Created admin ${created.email} (${created.id}).`);
 }
 
@@ -4276,10 +5054,10 @@ main()
 
 ```bash
 pnpm db:migrate
-ADMIN_PASSWORD='dev-admin-password' pnpm create-admin --email admin@localhost --name "Dev Admin"
+ADMIN_PASSWORD='dev-admin-password' pnpm create-admin --email admin@example.com --name "Dev Admin"
 ```
 
-Expected: `Created admin admin@localhost (<uuid>).` Running the same command again prints `A user with admin@localhost already exists.` and exits with code 1.
+Expected: `Created admin admin@example.com (<uuid>).` Running the same command again prints `A user with admin@example.com already exists.` and exits with code 1.
 
 - [ ] **Step 3: Commit**
 
@@ -4863,7 +5641,7 @@ function LoginForm() {
     });
     setPending(false);
     if (error) {
-      setError(error.status === 429 ? "Too many attempts. Wait a minute and try again." : "Email or password is incorrect.");
+      setError(error.status === 429 ? "Too many attempts. Wait a few minutes and try again." : "Email or password is incorrect.");
       return;
     }
     router.push("/");
@@ -4898,11 +5676,12 @@ function LoginForm() {
 
 import Link from "next/link";
 import { useState } from "react";
-import { AuthCard, Field, buttonClass } from "@/components/ui";
+import { AuthCard, ErrorText, Field, buttonClass } from "@/components/ui";
 import { authClient } from "@/lib/auth-client";
 
 export default function ForgotPasswordPage() {
   const [sent, setSent] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -4910,9 +5689,12 @@ export default function ForgotPasswordPage() {
     setPending(true);
     const email = String(new FormData(event.currentTarget).get("email"));
     // Always show the same message, whether or not the email has an account.
-    await authClient.requestPasswordReset({ email, redirectTo: "/reset-password" });
+    setError(null);
+    const result = await authClient.requestPasswordReset({ email, redirectTo: "/reset-password" });
     setPending(false);
-    setSent(true);
+    // The limit applies to every address alike, so saying so reveals nothing about accounts.
+    if (result.error?.status === 429) setError("Too many attempts. Wait a few minutes and try again.");
+    else setSent(true);
   }
 
   return (
@@ -4922,6 +5704,7 @@ export default function ForgotPasswordPage() {
       ) : (
         <form onSubmit={onSubmit} className="space-y-4">
           <Field label="Email" name="email" type="email" autoComplete="email" required />
+          <ErrorText>{error}</ErrorText>
           <button type="submit" disabled={pending} className={`${buttonClass} w-full`}>
             Send reset link
           </button>
@@ -5105,7 +5888,7 @@ git commit -m 'feat(web): login, password reset and invite acceptance pages'
 ### Task 17: Web — app shell, home and admin pages
 
 **Files:**
-- Create: `src/app/(app)/layout.tsx`, `src/app/(app)/page.tsx`, `src/app/(app)/sign-out-button.tsx`, `src/app/(app)/admin/layout.tsx`, `src/app/(app)/admin/users/{page,invite-form,pending-invites,users-table}.tsx`, `src/app/(app)/admin/teams/{page,teams-manager}.tsx`, `src/app/(app)/admin/projects/{page,projects-manager}.tsx`
+- Create: `src/app/(app)/layout.tsx`, `src/app/(app)/page.tsx`, `src/app/(app)/sign-out-button.tsx`, `src/app/(app)/session-refresh.tsx`, `src/app/(app)/admin/layout.tsx`, `src/app/(app)/admin/users/{page,invite-form,pending-invites,users-table}.tsx`, `src/app/(app)/admin/teams/{page,teams-manager}.tsx`, `src/app/(app)/admin/projects/{page,projects-manager}.tsx`
 
 Server components read through the service functions; every change goes through `/api/v1` from client components, then `router.refresh()` re-renders the page.
 
@@ -5136,6 +5919,34 @@ export function SignOutButton() {
 }
 ```
 
+Also create `src/app/(app)/session-refresh.tsx`. Pages read the session on the server, which cannot send a renewed cookie, so without this a web user is signed out 7 days after signing in however active they are.
+
+```tsx
+"use client";
+
+import { useEffect } from "react";
+import { authClient } from "@/lib/auth-client";
+
+const MIN_INTERVAL_MS = 5 * 60 * 1000;
+let lastRefresh = 0;
+
+/** Calls get-session from the browser, which renews the session and its cookie. */
+export function SessionRefresh() {
+  useEffect(() => {
+    function refresh() {
+      if (Date.now() - lastRefresh < MIN_INTERVAL_MS) return;
+      lastRefresh = Date.now();
+      // A failure is harmless here: the next focus tries again.
+      authClient.getSession().catch(() => {});
+    }
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, []);
+  return null;
+}
+```
+
 - [ ] **Step 2: Create `src/app/(app)/layout.tsx`**
 
 ```tsx
@@ -5143,6 +5954,7 @@ import Link from "next/link";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { getSessionUser } from "@/server/auth/session";
+import { SessionRefresh } from "./session-refresh";
 import { SignOutButton } from "./sign-out-button";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
@@ -5170,6 +5982,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         </div>
       </header>
       <main className="mx-auto max-w-5xl p-6">{children}</main>
+      <SessionRefresh />
     </div>
   );
 }
@@ -5752,7 +6565,7 @@ pnpm dev
 ```
 
 Expected: no type or lint errors. In the browser:
-1. Log in at `http://localhost:3000/login` as `admin@localhost` / `dev-admin-password` and see "Welcome, Dev Admin".
+1. Log in at `http://localhost:3000/login` as `admin@example.com` / `dev-admin-password` and see "Welcome, Dev Admin".
 2. Create a team "Development" on the Teams page.
 3. Invite yourself as a member on the Users page.
 4. Open Mailpit at `http://localhost:8025`, follow the invite link in a private window, create the account and land on Home.
@@ -6255,16 +7068,18 @@ Regenerate whenever `openapi/openapi.json` changes. `/api/v1` never has breaking
 Login is handled by Better Auth under `/api/auth` (not in the OpenAPI file).
 
 1. `POST /api/auth/sign-in/email` with JSON `{ "email": "...", "password": "..." }`.
-2. On success (200), read the **`set-auth-token`** response header. Store it with `flutter_secure_storage`.
+2. On success (200), read the **`set-auth-token`** response header. Store it with `flutter_secure_storage`. Do **not** use the `token` field in the response body: it is unsigned and the server refuses it.
 3. Send `Authorization: Bearer <token>` on every request to `/api/v1/...` and `/api/auth/...`.
 4. `GET /api/v1/me` returns the current user (`id`, `name`, `email`, `role`, `teamId`, `active`, `timeZone`).
 5. Log out: `POST /api/auth/sign-out` with the bearer header. The token stops working.
 
-Wrong email or password returns 401. More than 5 attempts a minute returns 429.
+Wrong email or password returns 401. Sign-in returns 429 after 10 failed attempts for one email within 15 minutes (a successful sign-in clears the count), or after 30 requests a minute from one IP address.
+
+Under `/api/auth` only these exist: `sign-in/email`, `sign-out`, `get-session`, `request-password-reset` and `reset-password`. Everything else returns 404; change the profile with `PATCH /api/v1/me`. Errors from `/api/auth` have the body `{ "message": "...", "code": "..." }` (`code` may be missing), not the error format below.
 
 ## Password reset
 
-1. `POST /api/auth/request-password-reset` with `{ "email": "...", "redirectTo": "/reset-password" }`. Always returns 200.
+1. `POST /api/auth/request-password-reset` with `{ "email": "...", "redirectTo": "/reset-password" }`. Returns 200 whether or not the email has an account. More than 3 requests for one email in 15 minutes, or 10 from one IP address in 5 minutes, returns 429.
 2. The user gets an email with a link that opens the web page `/reset-password?token=...`. Resetting happens on the web for now.
 
 ## Accepting an invite
