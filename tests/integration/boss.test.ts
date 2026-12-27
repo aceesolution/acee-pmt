@@ -55,6 +55,17 @@ describe("getBoss", () => {
   });
 });
 
+describe("dev reloads", () => {
+  it("reuses the started instance when the module is loaded again", async () => {
+    const boss = await getBoss();
+    vi.resetModules();
+    const reloaded = await import("@/server/jobs/boss");
+
+    expect(reloaded.getBoss).not.toBe(getBoss);
+    expect(await reloaded.getBoss()).toBe(boss);
+  });
+});
+
 describe("pg-boss error logging", () => {
   const failure = (message: string) => Object.assign(new Error(message), { code: "57P01", detail: "private" });
 

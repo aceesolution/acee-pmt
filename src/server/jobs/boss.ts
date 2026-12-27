@@ -10,7 +10,10 @@ const QUEUE_OPTIONS: Record<keyof typeof QUEUES, QueueOptions> = {
   email: { deleteAfterSeconds: 60 * 60 },
 };
 
-let starting: Promise<PgBoss> | undefined;
+// Kept on globalThis outside production so a dev reload does not leave the old instance running.
+const globalForBoss = globalThis as unknown as { teamBoardBoss?: { starting?: Promise<PgBoss> } };
+const cache = globalForBoss.teamBoardBoss ?? {};
+if (process.env.NODE_ENV !== "production") globalForBoss.teamBoardBoss = cache;
 
 async function startBoss(): Promise<PgBoss> {
   // pg-boss only runs its cleanup once a day by default, which would outlast the limit above.
@@ -34,17 +37,17 @@ async function startBoss(): Promise<PgBoss> {
 
 /** One started pg-boss instance per process, with every queue created. */
 export function getBoss(): Promise<PgBoss> {
-  starting ??= startBoss().catch((err) => {
-    starting = undefined; // so that the next call tries again
+  cache.starting ??= startBoss().catch((err) => {
+    cache.starting = undefined; // so that the next call tries again
     throw err;
   });
-  return starting;
+  return cache.starting;
 }
 
 export async function stopBoss(): Promise<void> {
-  const pending = starting;
+  const pending = cache.starting;
   if (!pending) return;
-  starting = undefined;
+  cache.starting = undefined;
   // A failed start has already cleaned up, and its error went to whoever called getBoss().
   const boss = await pending.catch(() => undefined);
   await boss?.stop();
