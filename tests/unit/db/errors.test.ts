@@ -18,4 +18,18 @@ describe("database error helpers", () => {
     expect(isUniqueViolation(new Error("boom"))).toBe(false);
     expect(isUniqueViolation(null)).toBe(false);
   });
+
+  it("matches a named constraint on the error or its cause", () => {
+    expect(isUniqueViolation({ code: "23505", constraint: "a_unique" }, "a_unique")).toBe(true);
+    expect(isUniqueViolation({ cause: { code: "23505", constraint: "a_unique" } }, "a_unique")).toBe(true);
+  });
+
+  it("returns false when a different or unknown constraint failed", () => {
+    expect(isUniqueViolation({ cause: { code: "23505", constraint: "b_unique" } }, "a_unique")).toBe(false);
+    expect(isUniqueViolation({ code: "23505" }, "a_unique")).toBe(false);
+  });
+
+  it("returns false for a named constraint that failed for another reason", () => {
+    expect(isUniqueViolation({ code: "23514", constraint: "a_unique" }, "a_unique")).toBe(false);
+  });
 });
