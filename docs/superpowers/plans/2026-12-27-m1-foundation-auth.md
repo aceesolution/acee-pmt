@@ -112,7 +112,7 @@ tests/
   e2e/
     env.ts, global-setup.ts, mailpit.ts, auth.spec.ts
 playwright.config.ts
-vitest.config.ts
+vitest.config.mts
 .github/workflows/ci.yml
 ```
 
@@ -277,9 +277,9 @@ git commit -m 'chore: scaffold next.js app with dev postgres and mailpit'
 **Files:**
 - Create: `src/lib/env.ts`
 - Test: `tests/unit/lib/env.test.ts`
-- Create: `vitest.config.ts`
+- Create: `vitest.config.mts`
 
-- [ ] **Step 1: Create `vitest.config.ts`**
+- [ ] **Step 1: Create `vitest.config.mts`**
 
 ```ts
 import { defineConfig } from "vitest/config";
@@ -343,6 +343,7 @@ describe("parseEnv", () => {
   it("treats empty SMTP credentials as missing", () => {
     const env = parseEnv({ ...valid, SMTP_USER: "", SMTP_PASSWORD: "" });
     expect(env.SMTP_USER).toBeUndefined();
+    expect(env.SMTP_PASSWORD).toBeUndefined();
   });
 
   it("parses SMTP_SECURE=true", () => {
@@ -354,8 +355,42 @@ describe("parseEnv", () => {
   });
 
   it("rejects a missing DATABASE_URL", () => {
-    const { DATABASE_URL: _omit, ...rest } = valid;
-    expect(() => parseEnv(rest)).toThrow(/DATABASE_URL/);
+    expect(() => parseEnv({ ...valid, DATABASE_URL: undefined })).toThrow(/DATABASE_URL/);
+  });
+
+  it("rejects an APP_URL without an http protocol", () => {
+    expect(() => parseEnv({ ...valid, APP_URL: "localhost:3000" })).toThrow(/APP_URL/);
+  });
+
+  it("normalises APP_URL to its origin", () => {
+    expect(parseEnv({ ...valid, APP_URL: "http://localhost:3000/" }).APP_URL).toBe("http://localhost:3000");
+  });
+
+  it("rejects a DATABASE_URL that is not postgres", () => {
+    expect(() => parseEnv({ ...valid, DATABASE_URL: "mysql://u:p@localhost:3306/db" })).toThrow(/DATABASE_URL/);
+  });
+
+  it("rejects the placeholder secret from .env.example", () => {
+    const placeholder = "change-me-to-a-random-string-of-at-least-32-characters";
+    expect(() => parseEnv({ ...valid, BETTER_AUTH_SECRET: placeholder })).toThrow(/openssl rand -base64 48/);
+  });
+
+  it("rejects an SMTP user without a password", () => {
+    expect(() => parseEnv({ ...valid, SMTP_USER: "mailer" })).toThrow(/SMTP_USER and SMTP_PASSWORD/);
+  });
+
+  it("rejects an SMTP password without a user", () => {
+    expect(() => parseEnv({ ...valid, SMTP_PASSWORD: "secret" })).toThrow(/SMTP_USER and SMTP_PASSWORD/);
+  });
+
+  it("accepts SMTP credentials given together", () => {
+    const env = parseEnv({ ...valid, SMTP_USER: "mailer", SMTP_PASSWORD: "secret" });
+    expect(env.SMTP_USER).toBe("mailer");
+    expect(env.SMTP_PASSWORD).toBe("secret");
+  });
+
+  it("rejects an SMTP_PORT above 65535", () => {
+    expect(() => parseEnv({ ...valid, SMTP_PORT: "99999" })).toThrow(/SMTP_PORT/);
   });
 });
 ```
@@ -372,20 +407,30 @@ import { z } from "zod";
 
 const emptyToUndefined = (v: unknown) => (v === "" ? undefined : v);
 
-const schema = z.object({
-  DATABASE_URL: z.url(),
-  APP_URL: z.url(),
-  BETTER_AUTH_SECRET: z.string().min(32),
-  SMTP_HOST: z.string().min(1),
-  SMTP_PORT: z.coerce.number().int().positive(),
-  SMTP_SECURE: z
-    .enum(["true", "false"])
-    .default("false")
-    .transform((v) => v === "true"),
-  SMTP_USER: z.preprocess(emptyToUndefined, z.string().optional()),
-  SMTP_PASSWORD: z.preprocess(emptyToUndefined, z.string().optional()),
-  MAIL_FROM: z.string().min(1),
-});
+const schema = z
+  .object({
+    DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
+    APP_URL: z.url({ protocol: /^https?$/ }).transform((v) => new URL(v).origin),
+    BETTER_AUTH_SECRET: z
+      .string()
+      .min(32)
+      .refine((v) => !v.startsWith("change-me"), {
+        message: "Replace the placeholder, for example with the output of `openssl rand -base64 48`",
+      }),
+    SMTP_HOST: z.string().min(1),
+    SMTP_PORT: z.coerce.number().int().positive().max(65535),
+    SMTP_SECURE: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((v) => v === "true"),
+    SMTP_USER: z.preprocess(emptyToUndefined, z.string().optional()),
+    SMTP_PASSWORD: z.preprocess(emptyToUndefined, z.string().optional()),
+    MAIL_FROM: z.string().min(1),
+  })
+  .refine((v) => Boolean(v.SMTP_USER) === Boolean(v.SMTP_PASSWORD), {
+    path: ["SMTP_PASSWORD"],
+    message: "Set both SMTP_USER and SMTP_PASSWORD, or neither",
+  });
 
 export type Env = z.infer<typeof schema>;
 
@@ -411,12 +456,12 @@ This file imports `zod` directly on purpose: it has no OpenAPI schemas and is al
 - [ ] **Step 5: Run the test to verify it passes**
 
 Run: `pnpm test:unit tests/unit/lib/env.test.ts`
-Expected: 5 passed.
+Expected: 13 passed.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add vitest.config.ts src/lib/env.ts tests/unit/lib/env.test.ts
+git add vitest.config.mts src/lib/env.ts tests/unit/lib/env.test.ts
 git commit -m 'feat(env): validated lazy environment config'
 ```
 
