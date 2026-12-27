@@ -1,5 +1,6 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { bearer } from "better-auth/plugins/bearer";
 import { eq } from "drizzle-orm";
 import { db } from "@/db/client";
@@ -7,7 +8,24 @@ import * as schema from "@/db/schema";
 import { env } from "@/lib/env";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import { resetPasswordEmail } from "@/server/email/templates";
+import { ApiError } from "@/server/http/errors";
 import { enqueueEmail } from "@/server/jobs/queue";
+import { emailKey, emailLimiters } from "./email-limits";
+
+const EMAIL_LIMITED_PATHS: Record<string, keyof typeof emailLimiters> = {
+  "/sign-in/email": "signIn",
+  "/request-password-reset": "reset",
+};
+
+/** The same answer for every address, so it says nothing about which ones have an account. */
+function checkEmailLimit(kind: keyof typeof emailLimiters, email: string): void {
+  try {
+    emailLimiters[kind].check(emailKey(email));
+  } catch (err) {
+    if (!(err instanceof ApiError)) throw err;
+    throw new APIError("TOO_MANY_REQUESTS", { message: "Too many requests. Please try again later." });
+  }
+}
 
 function createAuth() {
   const e = env();
@@ -47,6 +65,19 @@ function createAuth() {
         timeZone: { type: "string", required: false, input: false },
       },
     },
+    hooks: {
+      before: createAuthMiddleware(async (ctx) => {
+        const kind = EMAIL_LIMITED_PATHS[ctx.path];
+        // This runs before the body is validated.
+        const email: unknown = ctx.body?.email;
+        if (kind && typeof email === "string") checkEmailLimit(kind, email);
+      }),
+      after: createAuthMiddleware(async (ctx) => {
+        if (ctx.path === "/sign-in/email" && ctx.context.newSession) {
+          emailLimiters.signIn.clear(emailKey(ctx.body.email));
+        }
+      }),
+    },
     databaseHooks: {
       session: {
         create: {
@@ -67,8 +98,10 @@ function createAuth() {
       window: 60,
       max: 100,
       customRules: {
-        "/sign-in/email": { window: 60, max: 5 },
-        "/request-password-reset": { window: 300, max: 3 },
+        // Generous, because the whole office shares one address. See email-limits.ts for accounts.
+        "/sign-in/email": { window: 60, max: 30 },
+        "/request-password-reset": { window: 300, max: 10 },
+        "/get-session": { window: 60, max: 1000 },
       },
     },
     // Signed, so that a session token read from the database cannot be used on its own.

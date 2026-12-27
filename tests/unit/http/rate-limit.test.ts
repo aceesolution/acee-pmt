@@ -27,6 +27,27 @@ describe("createRateLimiter", () => {
     limiter.check("a", 0);
     expect(() => limiter.check("b", 0)).not.toThrow();
   });
+
+  it("drops expired keys, so unbounded input cannot grow it forever", () => {
+    const limiter = createRateLimiter({ max: 1, windowMs: 1000 });
+    for (let i = 0; i < 100; i++) limiter.check(`old-${i}`, 0);
+    limiter.check("live", 500);
+    expect(limiter.size()).toBe(101);
+
+    limiter.check("new", 1000);
+
+    expect(limiter.size()).toBe(2);
+    expect(() => limiter.check("live", 1000)).toThrow(ApiError);
+  });
+
+  it("forgets one key on clear", () => {
+    const limiter = createRateLimiter({ max: 1, windowMs: 1000 });
+    limiter.check("a", 0);
+    limiter.check("b", 0);
+    limiter.clear("a");
+    expect(() => limiter.check("a", 0)).not.toThrow();
+    expect(() => limiter.check("b", 0)).toThrow(ApiError);
+  });
 });
 
 describe("clientIp", () => {
