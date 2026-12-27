@@ -1,0 +1,89 @@
+import { PgBoss } from "pg-boss";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { pool } from "@/db/client";
+import { QUEUES, getBoss, stopBoss } from "@/server/jobs/boss";
+import { enqueueEmail } from "@/server/jobs/queue";
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await stopBoss();
+});
+
+afterAll(async () => {
+  // pg-boss tables are not reset between tests, so a worker in another file would pick these up.
+  await (await getBoss()).deleteAllJobs(QUEUES.email);
+  await stopBoss();
+});
+
+const message = (to: string) => ({ to, subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
+
+async function jobFor(to: string) {
+  const { rows } = await pool.query<{ id: string; state: string; deletion_seconds: number }>(
+    "select id, state, deletion_seconds from pgboss.job where name = $1 and data->>'to' = $2",
+    [QUEUES.email, to],
+  );
+  return rows[0];
+}
+
+describe("getBoss", () => {
+  it("tries again after a failed start", async () => {
+    vi.spyOn(PgBoss.prototype, "start").mockRejectedValueOnce(new Error("database is down"));
+    const stop = vi.spyOn(PgBoss.prototype, "stop");
+
+    await expect(getBoss()).rejects.toThrow("database is down");
+    expect(stop).toHaveBeenCalledTimes(1);
+
+    const boss = await getBoss();
+    expect(await boss.getQueue(QUEUES.email)).not.toBeNull();
+  });
+
+  it("stops the started instance when setting up the queues fails", async () => {
+    vi.spyOn(PgBoss.prototype, "createQueue").mockRejectedValueOnce(new Error("no queue"));
+    const stop = vi.spyOn(PgBoss.prototype, "stop");
+
+    await expect(getBoss()).rejects.toThrow("no queue");
+    expect(stop).toHaveBeenCalledTimes(1);
+    await expect(getBoss()).resolves.toBeInstanceOf(PgBoss);
+  });
+
+  it("lets stopBoss run while a start is failing", async () => {
+    vi.spyOn(PgBoss.prototype, "start").mockRejectedValueOnce(new Error("database is down"));
+
+    const first = expect(getBoss()).rejects.toThrow("database is down");
+    await expect(stopBoss()).resolves.toBeUndefined();
+    await first;
+  });
+});
+
+describe("email job retention", () => {
+  it("applies the 1 hour limit to a queue that already exists", async () => {
+    await (await getBoss()).updateQueue(QUEUES.email, { deleteAfterSeconds: 604_800 });
+    await stopBoss();
+
+    await enqueueEmail(message("existing@x.com"));
+
+    expect((await jobFor("existing@x.com")).deletion_seconds).toBe(3600);
+  });
+
+  // Runs pg-boss's own cleanup, so it also covers how often that cleanup is allowed to run.
+  it.each(["completed", "failed"] as const)("deletes a %s job after 1 hour", async (state) => {
+    const to = `${state}@x.com`;
+    const boss = await getBoss();
+    await enqueueEmail(message(to));
+    const { id } = await jobFor(to);
+    // No retries left, so that fail() is permanent.
+    await pool.query("update pgboss.job set retry_limit = 0 where id = $1", [id]);
+    await boss.fetch(QUEUES.email, { batchSize: 100 });
+    if (state === "completed") await boss.complete(QUEUES.email, id);
+    else await boss.fail(QUEUES.email, id);
+    expect((await jobFor(to)).state).toBe(state);
+
+    await pool.query("update pgboss.job set completed_on = now() - interval '61 minutes' where id = $1", [id]);
+    await pool.query("update pgboss.queue set maintain_on = now() - interval '5 minutes' where name = $1", [
+      QUEUES.email,
+    ]);
+    await boss.supervise(QUEUES.email);
+
+    expect(await jobFor(to)).toBeUndefined();
+  });
+});
