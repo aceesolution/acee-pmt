@@ -15,7 +15,7 @@ afterAll(async () => {
   await stopBoss();
 });
 
-const message = (to: string) => ({ to, subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
+const message = (to: string) => ({ kind: "reset" as const, to, subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
 
 async function jobFor(to: string) {
   const { rows } = await pool.query<{ id: string; state: string; deletion_seconds: number }>(

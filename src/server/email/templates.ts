@@ -1,4 +1,5 @@
-export type EmailMessage = { to: string; subject: string; text: string; html: string };
+export type EmailKind = "reset" | "invite";
+export type EmailMessage = { kind: EmailKind; to: string; subject: string; text: string; html: string };
 
 function escapeHtml(value: string): string {
   return value
@@ -17,6 +18,7 @@ export function inviteEmail(input: { to: string; inviterName: string; url: strin
   const inviter = escapeHtml(input.inviterName);
   const url = escapeHtml(input.url);
   return {
+    kind: "invite",
     to: input.to,
     subject: "You're invited to Team Board",
     text: `${input.inviterName} invited you to Team Board.\n\nCreate your account: ${input.url}\n\nThis link expires in 7 days.`,
@@ -30,6 +32,7 @@ export function resetPasswordEmail(input: { to: string; name: string; url: strin
   const name = escapeHtml(input.name);
   const url = escapeHtml(input.url);
   return {
+    kind: "reset",
     to: input.to,
     subject: "Reset your Team Board password",
     text: `Hi ${input.name},\n\nReset your password: ${input.url}\n\nThis link expires in 1 hour. If you didn't ask for this, ignore this email.`,
