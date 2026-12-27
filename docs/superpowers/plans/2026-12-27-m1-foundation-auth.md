@@ -1477,7 +1477,7 @@ git commit -m 'feat(permissions): role permission table for m1 actions'
 
 **Files:**
 - Create: `src/server/email/templates.ts`, `src/server/email/mailer.ts`, `src/server/jobs/boss.ts`, `src/server/jobs/queue.ts`, `src/server/jobs/email-worker.ts`, `src/worker/index.ts`
-- Test: `tests/unit/email/templates.test.ts`, `tests/integration/email-worker.test.ts`
+- Test: `tests/unit/email/templates.test.ts`, `tests/integration/email-worker.test.ts`, `tests/integration/boss.test.ts`
 
 - [ ] **Step 1: Write the failing test `tests/unit/email/templates.test.ts`**
 
@@ -1592,33 +1592,63 @@ export function createSmtpMailer(): Mailer {
 
 - [ ] **Step 6: Implement `src/server/jobs/boss.ts`**
 
+Two things matter beyond starting pg-boss:
+
+- A failed start must not stay cached, or one database outage at first use breaks every later email until a restart. The half-started instance is stopped.
+- Email jobs hold live reset and invite links, so the queue sets `deleteAfterSeconds` to 1 hour. In pg-boss 12 jobs inherit it from the queue when sent. `createQueue` ignores an existing queue, hence `updateQueue`. The cleanup runs once per `maintenanceIntervalSeconds` (default 24 hours), so that is lowered to 60 seconds. It covers completed and permanently failed jobs, and only runs while a web or worker process is up.
+
+`tests/integration/boss.test.ts` in Step 10 covers both. Write it first and watch it fail.
+
 ```ts
-import { PgBoss } from "pg-boss";
+import { PgBoss, type QueueOptions } from "pg-boss";
 import { env } from "@/lib/env";
 
 export const QUEUES = { email: "email" } as const;
 
+// Email jobs hold live password-reset and invite links, which are otherwise stored only as hashes,
+// so finished jobs (completed or failed for good) must not stay for pg-boss's default 7 days.
+const QUEUE_OPTIONS: Record<keyof typeof QUEUES, QueueOptions> = {
+  email: { deleteAfterSeconds: 60 * 60 },
+};
+
 let starting: Promise<PgBoss> | undefined;
+
+async function startBoss(): Promise<PgBoss> {
+  // pg-boss only runs its cleanup once a day by default, which would outlast the limit above.
+  const boss = new PgBoss({ connectionString: env().DATABASE_URL, maintenanceIntervalSeconds: 60 });
+  boss.on("error", (err) => console.error("pg-boss error", err));
+  try {
+    await boss.start();
+    for (const [key, name] of Object.entries(QUEUES)) {
+      const options = QUEUE_OPTIONS[key as keyof typeof QUEUES];
+      // createQueue leaves an existing queue as it is, so updateQueue applies the options to it.
+      await boss.createQueue(name, options);
+      await boss.updateQueue(name, options);
+    }
+  } catch (err) {
+    // Close whatever did start; the start error is the one worth reporting.
+    await boss.stop().catch((stopErr) => console.error("pg-boss stop failed", stopErr));
+    throw err;
+  }
+  return boss;
+}
 
 /** One started pg-boss instance per process, with every queue created. */
 export function getBoss(): Promise<PgBoss> {
-  starting ??= (async () => {
-    const boss = new PgBoss(env().DATABASE_URL);
-    boss.on("error", (err) => console.error("pg-boss error", err));
-    await boss.start();
-    for (const name of Object.values(QUEUES)) {
-      if (!(await boss.getQueue(name))) await boss.createQueue(name);
-    }
-    return boss;
-  })();
+  starting ??= startBoss().catch((err) => {
+    starting = undefined; // so that the next call tries again
+    throw err;
+  });
   return starting;
 }
 
 export async function stopBoss(): Promise<void> {
-  if (!starting) return;
-  const boss = await starting;
+  const pending = starting;
+  if (!pending) return;
   starting = undefined;
-  await boss.stop();
+  // A failed start has already cleaned up, and its error went to whoever called getBoss().
+  const boss = await pending.catch(() => undefined);
+  await boss?.stop();
 }
 ```
 
@@ -1695,6 +1725,103 @@ Expected: 1 passed (it can take a few seconds while pg-boss polls).
 
 If it fails because `boss.work` delivers a single job rather than an array, check `node_modules/pg-boss/dist/types.d.ts` (`WorkHandler`) and adjust Step 8; the 12.x types checked for this plan declare `(job: Job<ReqData>[]) => Promise<ResData>`.
 
+Then `tests/integration/boss.test.ts`:
+
+```ts
+import { PgBoss } from "pg-boss";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { pool } from "@/db/client";
+import { QUEUES, getBoss, stopBoss } from "@/server/jobs/boss";
+import { enqueueEmail } from "@/server/jobs/queue";
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await stopBoss();
+});
+
+afterAll(async () => {
+  // pg-boss tables are not reset between tests, so a worker in another file would pick these up.
+  await (await getBoss()).deleteAllJobs(QUEUES.email);
+  await stopBoss();
+});
+
+const message = (to: string) => ({ to, subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
+
+async function jobFor(to: string) {
+  const { rows } = await pool.query<{ id: string; state: string; deletion_seconds: number }>(
+    "select id, state, deletion_seconds from pgboss.job where name = $1 and data->>'to' = $2",
+    [QUEUES.email, to],
+  );
+  return rows[0];
+}
+
+describe("getBoss", () => {
+  it("tries again after a failed start", async () => {
+    vi.spyOn(PgBoss.prototype, "start").mockRejectedValueOnce(new Error("database is down"));
+    const stop = vi.spyOn(PgBoss.prototype, "stop");
+
+    await expect(getBoss()).rejects.toThrow("database is down");
+    expect(stop).toHaveBeenCalledTimes(1);
+
+    const boss = await getBoss();
+    expect(await boss.getQueue(QUEUES.email)).not.toBeNull();
+  });
+
+  it("stops the started instance when setting up the queues fails", async () => {
+    vi.spyOn(PgBoss.prototype, "createQueue").mockRejectedValueOnce(new Error("no queue"));
+    const stop = vi.spyOn(PgBoss.prototype, "stop");
+
+    await expect(getBoss()).rejects.toThrow("no queue");
+    expect(stop).toHaveBeenCalledTimes(1);
+    await expect(getBoss()).resolves.toBeInstanceOf(PgBoss);
+  });
+
+  it("lets stopBoss run while a start is failing", async () => {
+    vi.spyOn(PgBoss.prototype, "start").mockRejectedValueOnce(new Error("database is down"));
+
+    const first = expect(getBoss()).rejects.toThrow("database is down");
+    await expect(stopBoss()).resolves.toBeUndefined();
+    await first;
+  });
+});
+
+describe("email job retention", () => {
+  it("applies the 1 hour limit to a queue that already exists", async () => {
+    await (await getBoss()).updateQueue(QUEUES.email, { deleteAfterSeconds: 604_800 });
+    await stopBoss();
+
+    await enqueueEmail(message("existing@x.com"));
+
+    expect((await jobFor("existing@x.com")).deletion_seconds).toBe(3600);
+  });
+
+  // Runs pg-boss's own cleanup, so it also covers how often that cleanup is allowed to run.
+  it.each(["completed", "failed"] as const)("deletes a %s job after 1 hour", async (state) => {
+    const to = `${state}@x.com`;
+    const boss = await getBoss();
+    await enqueueEmail(message(to));
+    const { id } = await jobFor(to);
+    // No retries left, so that fail() is permanent.
+    await pool.query("update pgboss.job set retry_limit = 0 where id = $1", [id]);
+    await boss.fetch(QUEUES.email, { batchSize: 100 });
+    if (state === "completed") await boss.complete(QUEUES.email, id);
+    else await boss.fail(QUEUES.email, id);
+    expect((await jobFor(to)).state).toBe(state);
+
+    await pool.query("update pgboss.job set completed_on = now() - interval '61 minutes' where id = $1", [id]);
+    await pool.query("update pgboss.queue set maintain_on = now() - interval '5 minutes' where name = $1", [
+      QUEUES.email,
+    ]);
+    await boss.supervise(QUEUES.email);
+
+    expect(await jobFor(to)).toBeUndefined();
+  });
+});
+```
+
+Run: `pnpm test:integration tests/integration/boss.test.ts`
+Expected: 6 passed.
+
 - [ ] **Step 11: Implement `src/worker/index.ts`**
 
 ```ts
@@ -1731,7 +1858,7 @@ Expected: prints `worker ready`. Stop it with Ctrl+C (prints `worker stopping`).
 - [ ] **Step 13: Commit**
 
 ```bash
-git add src/server/email/ src/server/jobs/ src/worker/ tests/unit/email/ tests/integration/email-worker.test.ts
+git add src/server/email/ src/server/jobs/ src/worker/ tests/unit/email/ tests/integration/email-worker.test.ts tests/integration/boss.test.ts
 git commit -m 'feat(jobs): email templates, pg-boss queue and worker'
 ```
 
