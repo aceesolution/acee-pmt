@@ -4,9 +4,19 @@ import * as schema from "./schema";
 
 const globalForDb = globalThis as unknown as { teamBoardPool?: Pool };
 
+function createPool(): Pool {
+  const created = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    max: 10,
+    connectionTimeoutMillis: 5000,
+  });
+  // Without a listener, an error on an idle client (database restart, network drop) kills the process.
+  created.on("error", (err) => console.error(err.message));
+  return created;
+}
+
 // The pool connects lazily on the first query, so importing this file during `next build` is safe.
-export const pool =
-  globalForDb.teamBoardPool ?? new Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
+export const pool = globalForDb.teamBoardPool ?? createPool();
 if (process.env.NODE_ENV !== "production") globalForDb.teamBoardPool = pool;
 
 export const db = drizzle(pool, { schema });
