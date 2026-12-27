@@ -1,5 +1,5 @@
 {
-  "id": "1147902b-32c0-4221-97f0-c3366ca97393",
+  "id": "c76c8b3c-9d93-4cf2-99e1-0fb5637a67ed",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -368,7 +368,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "set null",
+          "onDelete": "restrict",
           "onUpdate": "no action"
         }
       },
@@ -557,7 +557,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "set null",
+          "onDelete": "restrict",
           "onUpdate": "no action"
         },
         "invites_invited_by_users_id_fk": {

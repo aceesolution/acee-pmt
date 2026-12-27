@@ -12,7 +12,7 @@ export const user = pgTable(
     emailVerified: boolean("email_verified").notNull().default(false),
     image: text("image"),
     role: roleEnum("role").notNull().default("member"),
-    teamId: uuid("team_id").references(() => teams.id, { onDelete: "set null" }),
+    teamId: uuid("team_id").references(() => teams.id, { onDelete: "restrict" }),
     active: boolean("active").notNull().default(true),
     timeZone: text("time_zone"),
     ...timestamps,
