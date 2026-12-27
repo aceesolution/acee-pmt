@@ -9,7 +9,7 @@ import { env } from "@/lib/env";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import { resetPasswordEmail } from "@/server/email/templates";
 import { ApiError } from "@/server/http/errors";
-import { errorSummary } from "@/server/jobs/error-summary";
+import { errorSummary, withoutErrorValues } from "@/server/jobs/error-summary";
 import { enqueueEmail } from "@/server/jobs/queue";
 import { emailKey, emailLimiters } from "./email-limits";
 
@@ -80,6 +80,13 @@ function createAuth() {
       backgroundTasks: { handler: (promise) => void promise },
     },
     disabledPaths: DISABLED_PATHS,
+    // Better Auth and its router print errors whole, and a database error holds its query values:
+    // password hashes, session tokens, addresses. So errors it cannot answer are thrown out to the
+    // route, and everything it logs itself loses them here.
+    onAPIError: { throw: true },
+    logger: {
+      log: (level, ...args) => console[level]("[Better Auth]", ...args.map((arg) => withoutErrorValues(arg))),
+    },
     // Reset tokens are stored hashed, so a leaked database cannot be used to reset passwords.
     verification: { storeIdentifier: "hashed" },
     emailAndPassword: {
