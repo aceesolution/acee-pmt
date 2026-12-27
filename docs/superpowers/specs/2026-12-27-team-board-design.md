@@ -335,3 +335,19 @@ Until Flutter desktop builds exist, staff can install the web app from Chrome or
 | Office time zone | Set in `app_settings` at install |
 | Product name | "Team Board" |
 | HR's role | Admin or member, set per person when invited |
+
+## Validation rules
+
+What the API accepts, field by field. A value that breaks a schema rule returns 422; a value that breaks a uniqueness rule returns 409.
+
+### Teams
+
+Field `name`, on `POST /api/v1/teams` and `PATCH /api/v1/teams/{id}`. Tests are in `tests/integration/teams.test.ts`. The "team name rules" tests run once for POST and once for PATCH.
+
+| Rule | Where enforced | Accepts (test) | Rejects (test) |
+|---|---|---|---|
+| Required string | schema | "Media" (`accepts a plain name`) | missing (`rejects a missing name with 422`), null (`rejects a null name with 422`), number (`rejects a numeric name with 422`) |
+| Trimmed, then 1-60 characters | schema | 60 characters (`accepts 60 characters`, `accepts 60 characters inside spaces`); "  Media  " stored as "Media" (`accepts surrounding spaces, stored trimmed`) | "" (`rejects an empty name with 422`), "   " (`rejects a blank name with 422`), 61 characters (`rejects 61 characters with 422`) |
+| No control characters (`\p{Cc}`) inside the trimmed name | schema | "R&D / Media" (`accepts punctuation`) | "Med\u0000ia" (`rejects a NUL inside the name with 422`), "Med\nia" (`rejects a newline inside the name with 422`), "Med\tia" (`rejects a tab inside the name with 422`) |
+| At least one letter or number (`\p{L}` or `\p{N}`) | schema | "मिडिया" (`accepts Nepali text`), "Team 1" (`accepts digits`), zero-width joiners (`accepts a zero-width joiner`, `accepts a joined emoji`) | "---" (`rejects punctuation only with 422`), "\u200b" (`rejects a zero-width space only with 422`) |
+| Unique ignoring case | unique index on `lower(name)` | renaming "media" to "Media" on the same team (`lets a team change the case of its own name`) | creating another team's name in a different case (`refuses to create another team's name in a different case`, `gives one 201 and one 409 for two simultaneous creates in a different case`); renaming to it (`refuses to rename to another team's name in a different case`) |
