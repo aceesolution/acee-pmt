@@ -1,0 +1,5455 @@
+# M1: Foundation, Auth, Invites, Users, Teams, Projects — Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** A running Team Board server and web app where an admin invites staff by email, staff accept the invite and log in (web with cookies, Flutter with bearer tokens), and admins manage users, teams and client projects through a documented `/api/v1` API.
+
+**Architecture:** One Next.js 16 app (App Router, Node runtime) serves the web UI and the REST API under `/api/v1`. Better Auth handles email/password sessions under `/api/auth`. PostgreSQL holds all data; pg-boss (also in PostgreSQL) queues emails, which a separate worker process sends over SMTP. Every API route goes through one `handler()` wrapper that does auth, CSRF origin checks, Zod validation and the shared error format. Zod schemas also generate the OpenAPI document the Flutter developer uses.
+
+**Tech Stack:** Next.js 16, React 19, TypeScript, Tailwind CSS 4, PostgreSQL 16, Drizzle ORM 0.45 + drizzle-kit 0.31, `pg` 8, Better Auth 1.7 (+ bearer plugin), pg-boss 12, Zod 4, @asteasolutions/zod-to-openapi 9, Nodemailer 11, Vitest 5, @testcontainers/postgresql 12, Playwright 1.66, tsx 4, Docker Compose, Mailpit (dev email).
+
+**Spec:** `docs/superpowers/specs/2026-12-27-team-board-design.md` (milestone M1 in section 8).
+
+**Out of scope for M1** (later milestone plans): boards, lists, cards (M2–M3), live events, notifications, push, `app_settings` and `device_tokens` tables (M4), search and shortcuts (M5).
+
+---
+
+## Conventions used in every task
+
+- Package manager: **pnpm**. Node 24.
+- Import alias `@/` → `src/`.
+- All app code imports Zod from `@/server/http/zod` (never directly from `zod`), so `.openapi()` is always available.
+- Validation failures return HTTP **422** `VALIDATION_FAILED`.
+- Commits: one Conventional Commits subject line, no body, no trailers (see the repo's commit conventions). Stage paths explicitly; never `git add -A`.
+- Integration tests run against a real PostgreSQL started by Testcontainers (Docker must be running).
+
+## File structure
+
+```
+compose.dev.yaml                     dev Postgres + Mailpit
+docker/postgres/init.sql             creates the e2e database
+Dockerfile, compose.yaml             production images (web, worker) + Postgres
+deploy/nginx/teamboard.conf          reverse proxy example
+drizzle.config.ts
+drizzle/                             generated SQL migrations
+openapi/openapi.json                 generated, committed API contract
+docs/api-guide.md                    guide for the Flutter developer
+scripts/
+  create-admin.ts                    bootstrap the first admin
+  generate-openapi.ts                writes openapi/openapi.json
+  e2e-seed.ts                        resets the e2e database
+src/
+  lib/
+    env.ts                           validated environment (lazy)
+    roles.ts                         roles, labels, roleRequiresTeam
+    password-policy.ts               MIN_PASSWORD_LENGTH
+    auth-client.ts                   Better Auth browser client
+    api-client.ts                    fetch wrapper for /api/v1 (browser)
+  db/
+    client.ts                        pg Pool + Drizzle instance, Tx types
+    errors.ts                        unique / foreign-key violation helpers
+    schema/columns.ts                timestamps, roleEnum
+    schema/teams.ts
+    schema/auth.ts                   users, sessions, accounts, verifications
+    schema/invites.ts
+    schema/projects.ts
+    schema/index.ts
+  server/
+    http/zod.ts                      Zod extended with .openapi()
+    http/errors.ts                   ApiError + error responses
+    http/handler.ts                  route wrapper
+    http/rate-limit.ts               in-memory limiter + clientIp
+    http/openapi.ts                  registry + documentRoute helper
+    http/openapi-document.ts         builds the OpenAPI document
+    permissions/permissions.ts       can / assertCan
+    auth/auth.ts                     Better Auth instance (lazy)
+    auth/session.ts                  getSessionUser
+    email/templates.ts               invite + reset emails
+    email/mailer.ts                  SMTP mailer
+    jobs/boss.ts                     pg-boss singleton + queue names
+    jobs/queue.ts                    enqueueEmail
+    jobs/email-worker.ts             email job handler
+    teams/{schemas,service,openapi}.ts
+    projects/{schemas,service,openapi}.ts
+    invites/{token,schemas,service,openapi}.ts
+    users/{credentials,schemas,service,openapi}.ts
+    health/openapi.ts
+  worker/index.ts                    worker process entry
+  components/ui.tsx                  shared form UI
+  app/
+    api/auth/[...all]/route.ts
+    api/v1/health/route.ts
+    api/v1/openapi.json/route.ts
+    api/v1/docs/route.ts
+    api/v1/me/route.ts
+    api/v1/users/route.ts
+    api/v1/users/[id]/route.ts
+    api/v1/teams/route.ts
+    api/v1/teams/[id]/route.ts
+    api/v1/projects/route.ts
+    api/v1/projects/[id]/route.ts
+    api/v1/invites/route.ts
+    api/v1/invites/[id]/route.ts
+    api/v1/invites/accept/route.ts
+    login/page.tsx
+    forgot-password/page.tsx
+    reset-password/page.tsx
+    invite/[token]/page.tsx
+    (app)/layout.tsx
+    (app)/page.tsx
+    (app)/sign-out-button.tsx
+    (app)/admin/layout.tsx
+    (app)/admin/users/{page,invite-form,pending-invites,users-table}.tsx
+    (app)/admin/teams/{page,teams-manager}.tsx
+    (app)/admin/projects/{page,projects-manager}.tsx
+tests/
+  unit/...                           pure logic, no database
+  integration/
+    global-setup.ts                  starts Postgres, runs migrations
+    setup.ts                         truncates tables between tests
+    helpers/{db,users,http}.ts
+    *.test.ts
+  e2e/
+    env.ts, global-setup.ts, mailpit.ts, auth.spec.ts
+playwright.config.ts
+vitest.config.ts
+.github/workflows/ci.yml
+```
+
+---
+
+### Task 1: Scaffold the Next.js project
+
+**Files:**
+- Create: whole Next.js scaffold, `.env.example`, `compose.dev.yaml`, `docker/postgres/init.sql`
+- Modify: `.gitignore`, `package.json`, `next.config.ts`
+
+- [ ] **Step 1: Generate the scaffold in a temporary folder and move it in**
+
+The repo already has `docs/` and `.git`, so scaffold beside it and copy:
+
+```bash
+cd /Users/bishalsunuwar/office-code/service-workflow
+pnpm create next-app@16 .scaffold --ts --tailwind --eslint --app --src-dir \
+  --import-alias "@/*" --use-pnpm --disable-git --no-agent-feedback --yes
+rsync -a .scaffold/ ./
+rm -rf .scaffold
+```
+
+Expected: `package.json`, `src/app/`, `next.config.ts`, `tsconfig.json`, `eslint.config.mjs` now exist at the repo root.
+
+- [ ] **Step 2: Install dependencies**
+
+```bash
+pnpm add drizzle-orm@0.45 pg@8 better-auth@1.7 @better-auth/drizzle-adapter@1.7 \
+  pg-boss@12 zod@4 @asteasolutions/zod-to-openapi@9 nodemailer@11 dotenv
+pnpm add -D drizzle-kit@0.31 @types/pg @types/nodemailer vitest@5 \
+  @testcontainers/postgresql@12 @playwright/test@1 tsx@4
+```
+
+- [ ] **Step 3: Replace the `scripts` block in `package.json`**
+
+```json
+"scripts": {
+  "dev": "next dev",
+  "build": "next build",
+  "start": "next start",
+  "lint": "eslint",
+  "typecheck": "tsc --noEmit",
+  "test": "vitest run",
+  "test:unit": "vitest run --project unit",
+  "test:integration": "vitest run --project integration",
+  "test:e2e": "playwright test",
+  "db:generate": "drizzle-kit generate",
+  "db:migrate": "drizzle-kit migrate",
+  "worker": "tsx src/worker/index.ts",
+  "create-admin": "tsx scripts/create-admin.ts",
+  "openapi:generate": "tsx scripts/generate-openapi.ts"
+}
+```
+
+- [ ] **Step 4: Set standalone output in `next.config.ts`**
+
+```ts
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  output: "standalone",
+};
+
+export default nextConfig;
+```
+
+- [ ] **Step 5: Create `compose.dev.yaml`**
+
+```yaml
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: teamboard
+      POSTGRES_PASSWORD: teamboard
+      POSTGRES_DB: teamboard
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+volumes:
+  pgdata:
+```
+
+- [ ] **Step 6: Create `docker/postgres/init.sql`**
+
+```sql
+CREATE DATABASE teamboard_e2e OWNER teamboard;
+```
+
+- [ ] **Step 7: Create `.env.example` and a local `.env`**
+
+`.env.example`:
+
+```dotenv
+DATABASE_URL=postgres://teamboard:teamboard@localhost:5432/teamboard
+APP_URL=http://localhost:3000
+BETTER_AUTH_SECRET=change-me-to-a-random-string-of-at-least-32-characters
+SMTP_HOST=localhost
+SMTP_PORT=1025
+SMTP_SECURE=false
+SMTP_USER=
+SMTP_PASSWORD=
+MAIL_FROM="Team Board <noreply@localhost>"
+```
+
+```bash
+cp .env.example .env
+sed -i '' "s|change-me-to-a-random-string-of-at-least-32-characters|$(openssl rand -base64 48 | tr -d '\n')|" .env
+```
+
+- [ ] **Step 8: Make sure `.env.example` is committed but `.env` is not**
+
+Append to `.gitignore`:
+
+```gitignore
+!.env.example
+/test-results/
+/playwright-report/
+```
+
+Run: `git check-ignore .env && ! git check-ignore .env.example && echo ok`
+Expected: prints `.env` then `ok`.
+
+- [ ] **Step 9: Start dev services and the app once**
+
+```bash
+docker compose -f compose.dev.yaml up -d
+pnpm dev
+```
+
+Expected: `http://localhost:3000` shows the Next.js starter page; `http://localhost:8025` shows Mailpit. Stop `pnpm dev` with Ctrl+C.
+
+- [ ] **Step 10: Commit**
+
+```bash
+git add .gitignore .env.example compose.dev.yaml docker/ package.json pnpm-lock.yaml \
+  next.config.ts tsconfig.json eslint.config.mjs postcss.config.mjs next-env.d.ts \
+  src/ public/ README.md AGENTS.md CLAUDE.md 2>/dev/null
+git status --short   # confirm nothing unexpected is left unstaged
+git commit -m 'chore: scaffold next.js app with dev postgres and mailpit'
+```
+
+(Some of the listed files may not exist in this create-next-app version; `git add` of a missing path fails, so drop any path it complains about and re-run.)
+
+---
+
+### Task 2: Validated environment
+
+**Files:**
+- Create: `src/lib/env.ts`
+- Test: `tests/unit/lib/env.test.ts`
+- Create: `vitest.config.ts`
+
+- [ ] **Step 1: Create `vitest.config.ts`**
+
+```ts
+import { defineConfig } from "vitest/config";
+import { fileURLToPath } from "node:url";
+
+const alias = { "@": fileURLToPath(new URL("./src", import.meta.url)) };
+
+export default defineConfig({
+  resolve: { alias },
+  test: {
+    projects: [
+      {
+        resolve: { alias },
+        test: {
+          name: "unit",
+          include: ["tests/unit/**/*.test.ts"],
+          environment: "node",
+        },
+      },
+      {
+        resolve: { alias },
+        test: {
+          name: "integration",
+          include: ["tests/integration/**/*.test.ts"],
+          environment: "node",
+          globalSetup: ["tests/integration/global-setup.ts"],
+          setupFiles: ["tests/integration/setup.ts"],
+          fileParallelism: false,
+          testTimeout: 30_000,
+          hookTimeout: 120_000,
+        },
+      },
+    ],
+  },
+});
+```
+
+- [ ] **Step 2: Write the failing test `tests/unit/lib/env.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { parseEnv } from "@/lib/env";
+
+const valid = {
+  DATABASE_URL: "postgres://u:p@localhost:5432/db",
+  APP_URL: "http://localhost:3000",
+  BETTER_AUTH_SECRET: "x".repeat(32),
+  SMTP_HOST: "localhost",
+  SMTP_PORT: "1025",
+  MAIL_FROM: "Team Board <noreply@localhost>",
+};
+
+describe("parseEnv", () => {
+  it("parses a valid environment and applies defaults", () => {
+    const env = parseEnv(valid);
+    expect(env.SMTP_PORT).toBe(1025);
+    expect(env.SMTP_SECURE).toBe(false);
+    expect(env.SMTP_USER).toBeUndefined();
+  });
+
+  it("treats empty SMTP credentials as missing", () => {
+    const env = parseEnv({ ...valid, SMTP_USER: "", SMTP_PASSWORD: "" });
+    expect(env.SMTP_USER).toBeUndefined();
+  });
+
+  it("parses SMTP_SECURE=true", () => {
+    expect(parseEnv({ ...valid, SMTP_SECURE: "true" }).SMTP_SECURE).toBe(true);
+  });
+
+  it("rejects a short auth secret and names the variable", () => {
+    expect(() => parseEnv({ ...valid, BETTER_AUTH_SECRET: "short" })).toThrow(/BETTER_AUTH_SECRET/);
+  });
+
+  it("rejects a missing DATABASE_URL", () => {
+    const { DATABASE_URL: _omit, ...rest } = valid;
+    expect(() => parseEnv(rest)).toThrow(/DATABASE_URL/);
+  });
+});
+```
+
+- [ ] **Step 3: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/lib/env.test.ts`
+Expected: FAIL — cannot resolve `@/lib/env`.
+
+- [ ] **Step 4: Implement `src/lib/env.ts`**
+
+```ts
+import { z } from "zod";
+
+const emptyToUndefined = (v: unknown) => (v === "" ? undefined : v);
+
+const schema = z.object({
+  DATABASE_URL: z.url(),
+  APP_URL: z.url(),
+  BETTER_AUTH_SECRET: z.string().min(32),
+  SMTP_HOST: z.string().min(1),
+  SMTP_PORT: z.coerce.number().int().positive(),
+  SMTP_SECURE: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
+  SMTP_USER: z.preprocess(emptyToUndefined, z.string().optional()),
+  SMTP_PASSWORD: z.preprocess(emptyToUndefined, z.string().optional()),
+  MAIL_FROM: z.string().min(1),
+});
+
+export type Env = z.infer<typeof schema>;
+
+export function parseEnv(source: Record<string, string | undefined>): Env {
+  const result = schema.safeParse(source);
+  if (!result.success) {
+    throw new Error(`Invalid environment variables:\n${z.prettifyError(result.error)}`);
+  }
+  return result.data;
+}
+
+let cached: Env | undefined;
+
+/** Validated environment, read on first use (not at import, so `next build` works without secrets). */
+export function env(): Env {
+  cached ??= parseEnv(process.env);
+  return cached;
+}
+```
+
+This file imports `zod` directly on purpose: it has no OpenAPI schemas and is also loaded by scripts.
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `pnpm test:unit tests/unit/lib/env.test.ts`
+Expected: 5 passed.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add vitest.config.ts src/lib/env.ts tests/unit/lib/env.test.ts
+git commit -m 'feat(env): validated lazy environment config'
+```
+
+---
+
+### Task 3: Roles and password policy
+
+**Files:**
+- Create: `src/lib/roles.ts`, `src/lib/password-policy.ts`
+- Test: `tests/unit/lib/roles.test.ts`
+
+- [ ] **Step 1: Write the failing test `tests/unit/lib/roles.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { roleLabels, roleRequiresTeam, roles } from "@/lib/roles";
+
+describe("roles", () => {
+  it("lists the four roles in order", () => {
+    expect(roles).toEqual(["admin", "team_lead", "member", "front_desk"]);
+  });
+
+  it("has a label for every role", () => {
+    for (const role of roles) expect(roleLabels[role]).toBeTruthy();
+  });
+
+  it("requires a team only for team leads and members", () => {
+    expect(roleRequiresTeam("team_lead")).toBe(true);
+    expect(roleRequiresTeam("member")).toBe(true);
+    expect(roleRequiresTeam("admin")).toBe(false);
+    expect(roleRequiresTeam("front_desk")).toBe(false);
+  });
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/lib/roles.test.ts`
+Expected: FAIL — cannot resolve `@/lib/roles`.
+
+- [ ] **Step 3: Implement `src/lib/roles.ts`**
+
+```ts
+export const roles = ["admin", "team_lead", "member", "front_desk"] as const;
+export type Role = (typeof roles)[number];
+
+export const roleLabels: Record<Role, string> = {
+  admin: "Admin",
+  team_lead: "Team lead",
+  member: "Member",
+  front_desk: "Front desk",
+};
+
+export function roleRequiresTeam(role: Role): boolean {
+  return role === "team_lead" || role === "member";
+}
+```
+
+- [ ] **Step 4: Implement `src/lib/password-policy.ts`**
+
+```ts
+export const MIN_PASSWORD_LENGTH = 10;
+export const MAX_PASSWORD_LENGTH = 128;
+```
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `pnpm test:unit tests/unit/lib/roles.test.ts`
+Expected: 3 passed.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/lib/roles.ts src/lib/password-policy.ts tests/unit/lib/roles.test.ts
+git commit -m 'feat(roles): role list, labels and team requirement'
+```
+
+---
+
+### Task 4: Database schema, client and first migration
+
+**Files:**
+- Create: `drizzle.config.ts`, `src/db/client.ts`, `src/db/errors.ts`, `src/db/schema/{columns,teams,auth,invites,projects,index}.ts`, `drizzle/*` (generated)
+- Create: `tests/integration/global-setup.ts`, `tests/integration/setup.ts`, `tests/integration/helpers/db.ts`
+- Test: `tests/integration/db.test.ts`, `tests/unit/db/errors.test.ts`
+
+- [ ] **Step 1: Create `src/db/schema/columns.ts`**
+
+```ts
+import { pgEnum, timestamp } from "drizzle-orm/pg-core";
+import { roles } from "@/lib/roles";
+
+export const roleEnum = pgEnum("role", roles);
+
+export const timestamps = {
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow()
+    .$onUpdate(() => new Date()),
+};
+```
+
+- [ ] **Step 2: Create `src/db/schema/teams.ts`**
+
+```ts
+import { pgTable, text, uuid } from "drizzle-orm/pg-core";
+import { timestamps } from "./columns";
+
+export const teams = pgTable("teams", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  name: text("name").notNull().unique(),
+  ...timestamps,
+});
+```
+
+- [ ] **Step 3: Create `src/db/schema/auth.ts`**
+
+Better Auth finds these tables by the export names `user`, `session`, `account`, `verification`, and their fields by the JS property names below. Do not rename them.
+
+```ts
+import { boolean, index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { roleEnum, timestamps } from "./columns";
+import { teams } from "./teams";
+
+export const user = pgTable("users", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  name: text("name").notNull(),
+  email: text("email").notNull().unique(),
+  emailVerified: boolean("email_verified").notNull().default(false),
+  image: text("image"),
+  role: roleEnum("role").notNull().default("member"),
+  teamId: uuid("team_id").references(() => teams.id, { onDelete: "set null" }),
+  active: boolean("active").notNull().default(true),
+  timeZone: text("time_zone"),
+  ...timestamps,
+});
+
+export const session = pgTable(
+  "sessions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    token: text("token").notNull().unique(),
+    ipAddress: text("ip_address"),
+    userAgent: text("user_agent"),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    ...timestamps,
+  },
+  (t) => [index("sessions_user_id_idx").on(t.userId)],
+);
+
+export const account = pgTable(
+  "accounts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    accountId: text("account_id").notNull(),
+    providerId: text("provider_id").notNull(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    accessToken: text("access_token"),
+    refreshToken: text("refresh_token"),
+    idToken: text("id_token"),
+    accessTokenExpiresAt: timestamp("access_token_expires_at", { withTimezone: true }),
+    refreshTokenExpiresAt: timestamp("refresh_token_expires_at", { withTimezone: true }),
+    scope: text("scope"),
+    password: text("password"),
+    ...timestamps,
+  },
+  (t) => [index("accounts_user_id_idx").on(t.userId)],
+);
+
+export const verification = pgTable(
+  "verifications",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    identifier: text("identifier").notNull(),
+    value: text("value").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    ...timestamps,
+  },
+  (t) => [index("verifications_identifier_idx").on(t.identifier)],
+);
+```
+
+- [ ] **Step 4: Create `src/db/schema/invites.ts`**
+
+```ts
+import { index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { user } from "./auth";
+import { roleEnum, timestamps } from "./columns";
+import { teams } from "./teams";
+
+export const invites = pgTable(
+  "invites",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    email: text("email").notNull(),
+    role: roleEnum("role").notNull(),
+    teamId: uuid("team_id").references(() => teams.id, { onDelete: "set null" }),
+    tokenHash: text("token_hash").notNull().unique(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    invitedBy: uuid("invited_by")
+      .notNull()
+      .references(() => user.id),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true }),
+    ...timestamps,
+  },
+  (t) => [index("invites_email_idx").on(t.email)],
+);
+```
+
+- [ ] **Step 5: Create `src/db/schema/projects.ts`**
+
+```ts
+import { index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { user } from "./auth";
+import { timestamps } from "./columns";
+import { teams } from "./teams";
+
+export const projects = pgTable(
+  "projects",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    clientName: text("client_name").notNull(),
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => teams.id),
+    defaultAssigneeId: uuid("default_assignee_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    archivedAt: timestamp("archived_at", { withTimezone: true }),
+    ...timestamps,
+  },
+  (t) => [index("projects_team_id_idx").on(t.teamId)],
+);
+```
+
+- [ ] **Step 6: Create `src/db/schema/index.ts`**
+
+```ts
+export * from "./columns";
+export * from "./teams";
+export * from "./auth";
+export * from "./invites";
+export * from "./projects";
+```
+
+- [ ] **Step 7: Create `src/db/client.ts`**
+
+```ts
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
+import * as schema from "./schema";
+
+const globalForDb = globalThis as unknown as { teamBoardPool?: Pool };
+
+// The pool connects lazily on the first query, so importing this file during `next build` is safe.
+export const pool =
+  globalForDb.teamBoardPool ?? new Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
+if (process.env.NODE_ENV !== "production") globalForDb.teamBoardPool = pool;
+
+export const db = drizzle(pool, { schema });
+
+export type Db = typeof db;
+export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+export type DbExecutor = Db | Tx;
+
+export async function closeDb(): Promise<void> {
+  await pool.end();
+  globalForDb.teamBoardPool = undefined;
+}
+```
+
+- [ ] **Step 8: Write the failing unit test `tests/unit/db/errors.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { isForeignKeyViolation, isUniqueViolation } from "@/db/errors";
+
+describe("database error helpers", () => {
+  it("detects a unique violation on the error itself", () => {
+    expect(isUniqueViolation({ code: "23505" })).toBe(true);
+  });
+
+  it("detects a unique violation wrapped by Drizzle in `cause`", () => {
+    expect(isUniqueViolation({ cause: { code: "23505" } })).toBe(true);
+  });
+
+  it("detects a foreign key violation", () => {
+    expect(isForeignKeyViolation({ cause: { code: "23503" } })).toBe(true);
+  });
+
+  it("returns false for other errors and non-objects", () => {
+    expect(isUniqueViolation(new Error("boom"))).toBe(false);
+    expect(isUniqueViolation(null)).toBe(false);
+  });
+});
+```
+
+- [ ] **Step 9: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/db/errors.test.ts`
+Expected: FAIL — cannot resolve `@/db/errors`.
+
+- [ ] **Step 10: Implement `src/db/errors.ts`**
+
+```ts
+function pgCode(err: unknown): string | undefined {
+  if (typeof err !== "object" || err === null) return undefined;
+  const e = err as { code?: unknown; cause?: { code?: unknown } };
+  if (typeof e.code === "string") return e.code;
+  if (typeof e.cause?.code === "string") return e.cause.code;
+  return undefined;
+}
+
+export const isUniqueViolation = (err: unknown) => pgCode(err) === "23505";
+export const isForeignKeyViolation = (err: unknown) => pgCode(err) === "23503";
+```
+
+- [ ] **Step 11: Run it to verify it passes**
+
+Run: `pnpm test:unit tests/unit/db/errors.test.ts`
+Expected: 4 passed.
+
+- [ ] **Step 12: Create `drizzle.config.ts`**
+
+```ts
+import "dotenv/config";
+import { defineConfig } from "drizzle-kit";
+
+export default defineConfig({
+  dialect: "postgresql",
+  schema: "./src/db/schema/index.ts",
+  out: "./drizzle",
+  dbCredentials: { url: process.env.DATABASE_URL! },
+});
+```
+
+`dotenv` does not override variables that are already set, so tests and CI can pass their own `DATABASE_URL`.
+
+- [ ] **Step 13: Generate and apply the migration**
+
+```bash
+pnpm db:generate --name init
+pnpm db:migrate
+```
+
+Expected: `drizzle/0000_init.sql` is created and contains `CREATE TYPE "public"."role"`, `CREATE TABLE "users"`, `"sessions"`, `"accounts"`, `"verifications"`, `"teams"`, `"invites"`, `"projects"`. `db:migrate` finishes without errors.
+
+- [ ] **Step 14: Create `tests/integration/global-setup.ts`**
+
+```ts
+import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
+import { execFileSync } from "node:child_process";
+
+let container: StartedPostgreSqlContainer | undefined;
+
+export async function setup() {
+  container = await new PostgreSqlContainer("postgres:16-alpine").start();
+  process.env.DATABASE_URL = container.getConnectionUri();
+  process.env.APP_URL = "http://localhost:3000";
+  process.env.BETTER_AUTH_SECRET = "integration-test-secret-integration-test";
+  process.env.SMTP_HOST = "localhost";
+  process.env.SMTP_PORT = "1025";
+  process.env.MAIL_FROM = "Team Board <noreply@test.local>";
+  execFileSync("pnpm", ["drizzle-kit", "migrate"], { stdio: "inherit", env: process.env });
+}
+
+export async function teardown() {
+  await container?.stop();
+}
+```
+
+- [ ] **Step 15: Create `tests/integration/helpers/db.ts`**
+
+```ts
+import { pool } from "@/db/client";
+
+/** Empties every table in the public schema. Migrations live in the `drizzle` schema and are untouched. */
+export async function resetDb(): Promise<void> {
+  const { rows } = await pool.query<{ tablename: string }>(
+    "select tablename from pg_tables where schemaname = 'public'",
+  );
+  if (rows.length === 0) return;
+  const tables = rows.map((r) => `"${r.tablename}"`).join(", ");
+  await pool.query(`truncate ${tables} restart identity cascade`);
+}
+```
+
+- [ ] **Step 16: Create `tests/integration/setup.ts`**
+
+```ts
+import { afterAll, beforeEach } from "vitest";
+import { closeDb } from "@/db/client";
+import { resetDb } from "./helpers/db";
+
+beforeEach(async () => {
+  await resetDb();
+});
+
+afterAll(async () => {
+  await closeDb();
+});
+```
+
+- [ ] **Step 17: Write the integration test `tests/integration/db.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { pool } from "@/db/client";
+
+describe("database migrations", () => {
+  it("creates every M1 table", async () => {
+    const { rows } = await pool.query<{ tablename: string }>(
+      "select tablename from pg_tables where schemaname = 'public' order by tablename",
+    );
+    expect(rows.map((r) => r.tablename)).toEqual([
+      "accounts",
+      "invites",
+      "projects",
+      "sessions",
+      "teams",
+      "users",
+      "verifications",
+    ]);
+  });
+});
+```
+
+- [ ] **Step 18: Run the integration test**
+
+Run: `pnpm test:integration tests/integration/db.test.ts`
+Expected: Testcontainers pulls `postgres:16-alpine` (first run only), migrations apply, 1 passed.
+
+- [ ] **Step 19: Commit**
+
+```bash
+git add drizzle.config.ts drizzle/ src/db/ tests/unit/db/ tests/integration/
+git commit -m 'feat(db): m1 schema, client and integration test harness'
+```
+
+---
+
+### Task 5: Extended Zod, API errors and rate limiter
+
+**Files:**
+- Create: `src/server/http/zod.ts`, `src/server/http/errors.ts`, `src/server/http/rate-limit.ts`
+- Test: `tests/unit/http/errors.test.ts`, `tests/unit/http/rate-limit.test.ts`
+
+- [ ] **Step 1: Create `src/server/http/zod.ts`**
+
+```ts
+import { extendZodWithOpenApi } from "@asteasolutions/zod-to-openapi";
+import { z } from "zod";
+
+extendZodWithOpenApi(z);
+
+export { z };
+```
+
+- [ ] **Step 2: Write the failing test `tests/unit/http/errors.test.ts`**
+
+```ts
+import { describe, expect, it, vi } from "vitest";
+import { ApiError, errorResponse } from "@/server/http/errors";
+
+describe("errorResponse", () => {
+  it("maps each code to its HTTP status", () => {
+    const cases = [
+      ["UNAUTHENTICATED", 401],
+      ["FORBIDDEN", 403],
+      ["NOT_FOUND", 404],
+      ["CONFLICT", 409],
+      ["PAYLOAD_TOO_LARGE", 413],
+      ["VALIDATION_FAILED", 422],
+      ["RATE_LIMITED", 429],
+      ["INTERNAL", 500],
+    ] as const;
+    for (const [code, status] of cases) {
+      expect(errorResponse(new ApiError(code, "x")).status).toBe(status);
+    }
+  });
+
+  it("returns the shared error body", async () => {
+    const res = errorResponse(new ApiError("CONFLICT", "Already exists", { field: "name" }));
+    expect(await res.json()).toEqual({
+      error: { code: "CONFLICT", message: "Already exists", details: { field: "name" } },
+    });
+  });
+
+  it("hides the message of unexpected errors", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const res = errorResponse(new Error("database password is hunter2"));
+    expect(res.status).toBe(500);
+    const body = await res.json();
+    expect(body.error.code).toBe("INTERNAL");
+    expect(JSON.stringify(body)).not.toContain("hunter2");
+    spy.mockRestore();
+  });
+});
+```
+
+- [ ] **Step 3: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/http/errors.test.ts`
+Expected: FAIL — cannot resolve `@/server/http/errors`.
+
+- [ ] **Step 4: Implement `src/server/http/errors.ts`**
+
+```ts
+export const errorCodes = [
+  "UNAUTHENTICATED",
+  "FORBIDDEN",
+  "NOT_FOUND",
+  "VALIDATION_FAILED",
+  "CONFLICT",
+  "RATE_LIMITED",
+  "PAYLOAD_TOO_LARGE",
+  "INTERNAL",
+] as const;
+export type ErrorCode = (typeof errorCodes)[number];
+
+export const statusByCode: Record<ErrorCode, number> = {
+  UNAUTHENTICATED: 401,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  VALIDATION_FAILED: 422,
+  CONFLICT: 409,
+  RATE_LIMITED: 429,
+  PAYLOAD_TOO_LARGE: 413,
+  INTERNAL: 500,
+};
+
+export class ApiError extends Error {
+  constructor(
+    public readonly code: ErrorCode,
+    message: string,
+    public readonly details: Record<string, unknown> = {},
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+
+  get status(): number {
+    return statusByCode[this.code];
+  }
+}
+
+export function errorResponse(err: unknown): Response {
+  if (err instanceof ApiError) {
+    return Response.json(
+      { error: { code: err.code, message: err.message, details: err.details } },
+      { status: err.status },
+    );
+  }
+  console.error(err);
+  return Response.json(
+    { error: { code: "INTERNAL", message: "Something went wrong", details: {} } },
+    { status: 500 },
+  );
+}
+```
+
+- [ ] **Step 5: Run it to verify it passes**
+
+Run: `pnpm test:unit tests/unit/http/errors.test.ts`
+Expected: 3 passed.
+
+- [ ] **Step 6: Write the failing test `tests/unit/http/rate-limit.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { ApiError } from "@/server/http/errors";
+import { clientIp, createRateLimiter } from "@/server/http/rate-limit";
+
+describe("createRateLimiter", () => {
+  it("allows up to max hits in a window, then throws RATE_LIMITED", () => {
+    const limiter = createRateLimiter({ max: 2, windowMs: 1000 });
+    limiter.check("ip", 0);
+    limiter.check("ip", 10);
+    expect(() => limiter.check("ip", 20)).toThrow(ApiError);
+    try {
+      limiter.check("ip", 20);
+    } catch (e) {
+      expect((e as ApiError).code).toBe("RATE_LIMITED");
+      expect((e as ApiError).details.retryAfterSeconds).toBe(1);
+    }
+  });
+
+  it("starts a new window after windowMs", () => {
+    const limiter = createRateLimiter({ max: 1, windowMs: 1000 });
+    limiter.check("ip", 0);
+    expect(() => limiter.check("ip", 1000)).not.toThrow();
+  });
+
+  it("tracks keys separately", () => {
+    const limiter = createRateLimiter({ max: 1, windowMs: 1000 });
+    limiter.check("a", 0);
+    expect(() => limiter.check("b", 0)).not.toThrow();
+  });
+});
+
+describe("clientIp", () => {
+  it("uses the first x-forwarded-for address", () => {
+    const req = new Request("http://x", { headers: { "x-forwarded-for": "1.1.1.1, 2.2.2.2" } });
+    expect(clientIp(req)).toBe("1.1.1.1");
+  });
+
+  it("falls back to x-real-ip, then 'unknown'", () => {
+    expect(clientIp(new Request("http://x", { headers: { "x-real-ip": "3.3.3.3" } }))).toBe("3.3.3.3");
+    expect(clientIp(new Request("http://x"))).toBe("unknown");
+  });
+});
+```
+
+- [ ] **Step 7: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/http/rate-limit.test.ts`
+Expected: FAIL — cannot resolve `@/server/http/rate-limit`.
+
+- [ ] **Step 8: Implement `src/server/http/rate-limit.ts`**
+
+```ts
+import { ApiError } from "./errors";
+
+type Bucket = { count: number; resetAt: number };
+
+/** Fixed-window, in-memory limiter. Fine for a single app process; state resets on restart. */
+export function createRateLimiter({ max, windowMs }: { max: number; windowMs: number }) {
+  const buckets = new Map<string, Bucket>();
+  return {
+    check(key: string, now: number = Date.now()): void {
+      const bucket = buckets.get(key);
+      if (!bucket || bucket.resetAt <= now) {
+        buckets.set(key, { count: 1, resetAt: now + windowMs });
+        return;
+      }
+      if (bucket.count >= max) {
+        throw new ApiError("RATE_LIMITED", "Too many attempts. Try again later.", {
+          retryAfterSeconds: Math.ceil((bucket.resetAt - now) / 1000),
+        });
+      }
+      bucket.count += 1;
+    },
+    reset(): void {
+      buckets.clear();
+    },
+  };
+}
+
+/** Nginx sets X-Forwarded-For / X-Real-IP; see deploy/nginx/teamboard.conf. */
+export function clientIp(req: Request): string {
+  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return forwarded || req.headers.get("x-real-ip") || "unknown";
+}
+```
+
+- [ ] **Step 9: Run it to verify it passes**
+
+Run: `pnpm test:unit tests/unit/http/rate-limit.test.ts`
+Expected: 5 passed.
+
+- [ ] **Step 10: Commit**
+
+```bash
+git add src/server/http/ tests/unit/http/
+git commit -m 'feat(api): error format, extended zod and rate limiter'
+```
+
+---
+
+### Task 6: Permissions
+
+**Files:**
+- Create: `src/server/permissions/permissions.ts`
+- Test: `tests/unit/permissions/permissions.test.ts`
+
+M1 only has organisation actions. M2 adds board and card actions to the same table.
+
+- [ ] **Step 1: Write the failing test `tests/unit/permissions/permissions.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import type { Role } from "@/lib/roles";
+import { ApiError } from "@/server/http/errors";
+import { type Action, assertCan, can } from "@/server/permissions/permissions";
+
+const actor = (role: Role) => ({ id: "u1", role, teamId: null });
+
+// Expected result for every role × action. Order: admin, team_lead, member, front_desk.
+const matrix: Record<Action, [boolean, boolean, boolean, boolean]> = {
+  "users.view": [true, true, true, true],
+  "users.manage": [true, false, false, false],
+  "invites.manage": [true, false, false, false],
+  "teams.view": [true, true, true, true],
+  "teams.manage": [true, false, false, false],
+  "projects.view": [true, true, true, true],
+  "projects.manage": [true, false, false, false],
+};
+const order: Role[] = ["admin", "team_lead", "member", "front_desk"];
+
+describe("can", () => {
+  for (const [action, expected] of Object.entries(matrix) as [Action, boolean[]][]) {
+    order.forEach((role, i) => {
+      it(`${role} ${expected[i] ? "can" : "cannot"} ${action}`, () => {
+        expect(can(actor(role), action)).toBe(expected[i]);
+      });
+    });
+  }
+});
+
+describe("assertCan", () => {
+  it("throws FORBIDDEN when not allowed", () => {
+    expect(() => assertCan(actor("member"), "users.manage")).toThrow(ApiError);
+  });
+
+  it("does nothing when allowed", () => {
+    expect(() => assertCan(actor("admin"), "users.manage")).not.toThrow();
+  });
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/permissions/permissions.test.ts`
+Expected: FAIL — cannot resolve `@/server/permissions/permissions`.
+
+- [ ] **Step 3: Implement `src/server/permissions/permissions.ts`**
+
+```ts
+import type { Role } from "@/lib/roles";
+import { ApiError } from "@/server/http/errors";
+
+export type Actor = { id: string; role: Role; teamId: string | null };
+
+export type Action =
+  | "users.view"
+  | "users.manage"
+  | "invites.manage"
+  | "teams.view"
+  | "teams.manage"
+  | "projects.view"
+  | "projects.manage";
+
+const anyone = () => true;
+const isAdmin = (a: Actor) => a.role === "admin";
+
+const rules: Record<Action, (actor: Actor) => boolean> = {
+  "users.view": anyone,
+  "users.manage": isAdmin,
+  "invites.manage": isAdmin,
+  "teams.view": anyone,
+  "teams.manage": isAdmin,
+  "projects.view": anyone,
+  "projects.manage": isAdmin,
+};
+
+export function can(actor: Actor, action: Action): boolean {
+  return rules[action](actor);
+}
+
+export function assertCan(actor: Actor, action: Action): void {
+  if (!can(actor, action)) {
+    throw new ApiError("FORBIDDEN", "You don't have permission to do this");
+  }
+}
+```
+
+- [ ] **Step 4: Run it to verify it passes**
+
+Run: `pnpm test:unit tests/unit/permissions/permissions.test.ts`
+Expected: 30 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/server/permissions/ tests/unit/permissions/
+git commit -m 'feat(permissions): role permission table for m1 actions'
+```
+
+---
+
+### Task 7: Email templates, mailer, job queue and worker
+
+**Files:**
+- Create: `src/server/email/templates.ts`, `src/server/email/mailer.ts`, `src/server/jobs/boss.ts`, `src/server/jobs/queue.ts`, `src/server/jobs/email-worker.ts`, `src/worker/index.ts`
+- Test: `tests/unit/email/templates.test.ts`, `tests/integration/email-worker.test.ts`
+
+- [ ] **Step 1: Write the failing test `tests/unit/email/templates.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { inviteEmail, resetPasswordEmail } from "@/server/email/templates";
+
+describe("inviteEmail", () => {
+  it("includes the link in text and html, addressed to the invitee", () => {
+    const msg = inviteEmail({ to: "a@x.com", inviterName: "Sita", url: "http://app/invite/abc" });
+    expect(msg.to).toBe("a@x.com");
+    expect(msg.subject).toContain("Team Board");
+    expect(msg.text).toContain("http://app/invite/abc");
+    expect(msg.html).toContain('href="http://app/invite/abc"');
+  });
+
+  it("escapes HTML in the inviter's name", () => {
+    const msg = inviteEmail({ to: "a@x.com", inviterName: "<b>Bob</b>", url: "http://app/i/1" });
+    expect(msg.html).not.toContain("<b>Bob</b>");
+    expect(msg.html).toContain("&lt;b&gt;Bob&lt;/b&gt;");
+  });
+});
+
+describe("resetPasswordEmail", () => {
+  it("includes the link and says it expires in 1 hour", () => {
+    const msg = resetPasswordEmail({ to: "a@x.com", name: "Ram", url: "http://app/reset?token=t" });
+    expect(msg.text).toContain("http://app/reset?token=t");
+    expect(msg.text).toContain("1 hour");
+  });
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/email/templates.test.ts`
+Expected: FAIL — cannot resolve `@/server/email/templates`.
+
+- [ ] **Step 3: Implement `src/server/email/templates.ts`**
+
+```ts
+export type EmailMessage = { to: string; subject: string; text: string; html: string };
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function layout(bodyHtml: string): string {
+  return `<!doctype html><html><body style="font-family:system-ui,sans-serif;line-height:1.5;color:#111">${bodyHtml}</body></html>`;
+}
+
+export function inviteEmail(input: { to: string; inviterName: string; url: string }): EmailMessage {
+  const inviter = escapeHtml(input.inviterName);
+  const url = escapeHtml(input.url);
+  return {
+    to: input.to,
+    subject: "You're invited to Team Board",
+    text: `${input.inviterName} invited you to Team Board.\n\nCreate your account: ${input.url}\n\nThis link expires in 7 days.`,
+    html: layout(
+      `<p>${inviter} invited you to Team Board.</p><p><a href="${url}">Create your account</a></p><p>This link expires in 7 days.</p>`,
+    ),
+  };
+}
+
+export function resetPasswordEmail(input: { to: string; name: string; url: string }): EmailMessage {
+  const name = escapeHtml(input.name);
+  const url = escapeHtml(input.url);
+  return {
+    to: input.to,
+    subject: "Reset your Team Board password",
+    text: `Hi ${input.name},\n\nReset your password: ${input.url}\n\nThis link expires in 1 hour. If you didn't ask for this, ignore this email.`,
+    html: layout(
+      `<p>Hi ${name},</p><p><a href="${url}">Reset your password</a></p><p>This link expires in 1 hour. If you didn't ask for this, ignore this email.</p>`,
+    ),
+  };
+}
+```
+
+- [ ] **Step 4: Run it to verify it passes**
+
+Run: `pnpm test:unit tests/unit/email/templates.test.ts`
+Expected: 3 passed.
+
+- [ ] **Step 5: Implement `src/server/email/mailer.ts`**
+
+```ts
+import nodemailer from "nodemailer";
+import { env } from "@/lib/env";
+import type { EmailMessage } from "./templates";
+
+export type Mailer = { send(message: EmailMessage): Promise<void> };
+
+export function createSmtpMailer(): Mailer {
+  const e = env();
+  const transport = nodemailer.createTransport({
+    host: e.SMTP_HOST,
+    port: e.SMTP_PORT,
+    secure: e.SMTP_SECURE,
+    auth: e.SMTP_USER ? { user: e.SMTP_USER, pass: e.SMTP_PASSWORD } : undefined,
+  });
+  return {
+    async send(message) {
+      await transport.sendMail({ from: e.MAIL_FROM, ...message });
+    },
+  };
+}
+```
+
+- [ ] **Step 6: Implement `src/server/jobs/boss.ts`**
+
+```ts
+import { PgBoss } from "pg-boss";
+import { env } from "@/lib/env";
+
+export const QUEUES = { email: "email" } as const;
+
+let starting: Promise<PgBoss> | undefined;
+
+/** One started pg-boss instance per process, with every queue created. */
+export function getBoss(): Promise<PgBoss> {
+  starting ??= (async () => {
+    const boss = new PgBoss(env().DATABASE_URL);
+    boss.on("error", (err) => console.error("pg-boss error", err));
+    await boss.start();
+    for (const name of Object.values(QUEUES)) {
+      if (!(await boss.getQueue(name))) await boss.createQueue(name);
+    }
+    return boss;
+  })();
+  return starting;
+}
+
+export async function stopBoss(): Promise<void> {
+  if (!starting) return;
+  const boss = await starting;
+  starting = undefined;
+  await boss.stop();
+}
+```
+
+- [ ] **Step 7: Implement `src/server/jobs/queue.ts`**
+
+```ts
+import type { EmailMessage } from "@/server/email/templates";
+import { QUEUES, getBoss } from "./boss";
+
+/** Queues an email; the worker sends it, retrying 5 times with exponential backoff from 30 s. */
+export async function enqueueEmail(message: EmailMessage): Promise<void> {
+  const boss = await getBoss();
+  await boss.send(QUEUES.email, message, { retryLimit: 5, retryDelay: 30, retryBackoff: true });
+}
+```
+
+- [ ] **Step 8: Implement `src/server/jobs/email-worker.ts`**
+
+```ts
+import type { PgBoss } from "pg-boss";
+import type { Mailer } from "@/server/email/mailer";
+import type { EmailMessage } from "@/server/email/templates";
+import { QUEUES } from "./boss";
+
+export async function startEmailWorker(boss: PgBoss, mailer: Mailer): Promise<void> {
+  await boss.work<EmailMessage>(QUEUES.email, async (jobs) => {
+    for (const job of jobs) {
+      await mailer.send(job.data);
+    }
+  });
+}
+```
+
+A thrown error fails the job, and pg-boss retries it using the options from `enqueueEmail`.
+
+- [ ] **Step 9: Write the failing integration test `tests/integration/email-worker.test.ts`**
+
+```ts
+import { afterAll, describe, expect, it } from "vitest";
+import type { EmailMessage } from "@/server/email/templates";
+import { getBoss, stopBoss } from "@/server/jobs/boss";
+import { startEmailWorker } from "@/server/jobs/email-worker";
+import { enqueueEmail } from "@/server/jobs/queue";
+
+afterAll(async () => {
+  await stopBoss();
+});
+
+async function waitFor(check: () => boolean, timeoutMs = 15_000) {
+  const start = Date.now();
+  while (!check()) {
+    if (Date.now() - start > timeoutMs) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
+describe("email worker", () => {
+  it("sends a queued email through the mailer", async () => {
+    const sent: EmailMessage[] = [];
+    await startEmailWorker(await getBoss(), { send: async (m) => void sent.push(m) });
+
+    await enqueueEmail({ to: "a@x.com", subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
+
+    await waitFor(() => sent.length === 1);
+    expect(sent[0]).toEqual({ to: "a@x.com", subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
+  });
+});
+```
+
+- [ ] **Step 10: Run it to verify it passes**
+
+Run: `pnpm test:integration tests/integration/email-worker.test.ts`
+Expected: 1 passed (it can take a few seconds while pg-boss polls).
+
+If it fails because `boss.work` delivers a single job rather than an array, check `node_modules/pg-boss/dist/types.d.ts` (`WorkHandler`) and adjust Step 8; the 12.x types checked for this plan declare `(job: Job<ReqData>[]) => Promise<ResData>`.
+
+- [ ] **Step 11: Implement `src/worker/index.ts`**
+
+```ts
+import "dotenv/config";
+import { createSmtpMailer } from "@/server/email/mailer";
+import { getBoss, stopBoss } from "@/server/jobs/boss";
+import { startEmailWorker } from "@/server/jobs/email-worker";
+
+async function main() {
+  const boss = await getBoss();
+  await startEmailWorker(boss, createSmtpMailer());
+  console.log("worker ready");
+
+  const shutdown = async () => {
+    console.log("worker stopping");
+    await stopBoss();
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+```
+
+- [ ] **Step 12: Run the worker against the dev database**
+
+Run: `pnpm worker`
+Expected: prints `worker ready`. Stop it with Ctrl+C (prints `worker stopping`).
+
+- [ ] **Step 13: Commit**
+
+```bash
+git add src/server/email/ src/server/jobs/ src/worker/ tests/unit/email/ tests/integration/email-worker.test.ts
+git commit -m 'feat(jobs): email templates, pg-boss queue and worker'
+```
+
+---
+
+### Task 8: Better Auth, session helper and user credentials
+
+**Files:**
+- Create: `src/server/users/credentials.ts`, `src/server/auth/auth.ts`, `src/server/auth/session.ts`, `src/app/api/auth/[...all]/route.ts`
+- Create: `tests/integration/helpers/users.ts`
+- Test: `tests/integration/auth.test.ts`
+
+- [ ] **Step 1: Implement `src/server/users/credentials.ts`**
+
+Used by invite acceptance, the create-admin script and tests, so a password account is always created the same way.
+
+```ts
+import { hashPassword } from "better-auth/crypto";
+import type { DbExecutor } from "@/db/client";
+import { account, user } from "@/db/schema";
+import type { Role } from "@/lib/roles";
+
+export type NewUserWithPassword = {
+  email: string;
+  name: string;
+  role: Role;
+  teamId: string | null;
+  password: string;
+};
+
+/** Inserts a user plus the Better Auth "credential" account holding the scrypt password hash. */
+export async function createUserWithPassword(executor: DbExecutor, input: NewUserWithPassword) {
+  const [created] = await executor
+    .insert(user)
+    .values({
+      email: input.email.toLowerCase(),
+      name: input.name,
+      emailVerified: true,
+      role: input.role,
+      teamId: input.teamId,
+      active: true,
+    })
+    .returning();
+  await executor.insert(account).values({
+    userId: created.id,
+    accountId: created.id,
+    providerId: "credential",
+    password: await hashPassword(input.password),
+  });
+  return created;
+}
+```
+
+- [ ] **Step 2: Implement `src/server/auth/auth.ts`**
+
+```ts
+import { betterAuth } from "better-auth";
+import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { bearer } from "better-auth/plugins/bearer";
+import { eq } from "drizzle-orm";
+import { db } from "@/db/client";
+import * as schema from "@/db/schema";
+import { env } from "@/lib/env";
+import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
+import { resetPasswordEmail } from "@/server/email/templates";
+import { enqueueEmail } from "@/server/jobs/queue";
+
+function createAuth() {
+  const e = env();
+  return betterAuth({
+    appName: "Team Board",
+    baseURL: e.APP_URL,
+    secret: e.BETTER_AUTH_SECRET,
+    trustedOrigins: [e.APP_URL],
+    database: drizzleAdapter(db, {
+      provider: "pg",
+      schema: {
+        user: schema.user,
+        session: schema.session,
+        account: schema.account,
+        verification: schema.verification,
+      },
+    }),
+    advanced: { database: { generateId: "uuid" } },
+    emailAndPassword: {
+      enabled: true,
+      disableSignUp: true, // accounts are only created through invites
+      minPasswordLength: MIN_PASSWORD_LENGTH,
+      maxPasswordLength: MAX_PASSWORD_LENGTH,
+      resetPasswordTokenExpiresIn: 60 * 60,
+      revokeSessionsOnPasswordReset: true,
+      sendResetPassword: async ({ user, url }) => {
+        await enqueueEmail(resetPasswordEmail({ to: user.email, name: user.name, url }));
+      },
+    },
+    user: {
+      additionalFields: {
+        role: { type: "string", required: true, input: false, defaultValue: "member" },
+        teamId: { type: "string", required: false, input: false },
+        active: { type: "boolean", required: true, input: false, defaultValue: true },
+        timeZone: { type: "string", required: false, input: false },
+      },
+    },
+    databaseHooks: {
+      session: {
+        create: {
+          // Deactivated users cannot start new sessions.
+          before: async (session) => {
+            const [row] = await db
+              .select({ active: schema.user.active })
+              .from(schema.user)
+              .where(eq(schema.user.id, session.userId));
+            return row?.active ? undefined : false;
+          },
+        },
+      },
+    },
+    rateLimit: {
+      enabled: process.env.NODE_ENV !== "test",
+      storage: "memory",
+      window: 60,
+      max: 100,
+      customRules: {
+        "/sign-in/email": { window: 60, max: 5 },
+        "/request-password-reset": { window: 300, max: 3 },
+      },
+    },
+    plugins: [bearer()],
+  });
+}
+
+let instance: ReturnType<typeof createAuth> | undefined;
+
+/** Created on first use so `next build` does not need secrets. */
+export function getAuth() {
+  instance ??= createAuth();
+  return instance;
+}
+```
+
+- [ ] **Step 3: Implement `src/server/auth/session.ts`**
+
+```ts
+import type { Role } from "@/lib/roles";
+import { getAuth } from "./auth";
+
+export type SessionUser = {
+  id: string;
+  name: string;
+  email: string;
+  role: Role;
+  teamId: string | null;
+  active: boolean;
+};
+
+/** Reads the session from a cookie (web) or an `Authorization: Bearer` token (apps). */
+export async function getSessionUser(headers: Headers): Promise<SessionUser | null> {
+  const result = await getAuth().api.getSession({ headers });
+  if (!result) return null;
+  const u = result.user;
+  if (!u.active) return null;
+  return {
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    role: u.role as Role,
+    teamId: (u.teamId as string | null | undefined) ?? null,
+    active: u.active,
+  };
+}
+```
+
+- [ ] **Step 4: Create `src/app/api/auth/[...all]/route.ts`**
+
+```ts
+import { toNextJsHandler } from "better-auth/next-js";
+import { getAuth } from "@/server/auth/auth";
+
+export const GET = (req: Request) => toNextJsHandler(getAuth()).GET(req);
+export const POST = (req: Request) => toNextJsHandler(getAuth()).POST(req);
+```
+
+- [ ] **Step 5: Create `tests/integration/helpers/users.ts`**
+
+```ts
+import { randomUUID } from "node:crypto";
+import { db } from "@/db/client";
+import type { Role } from "@/lib/roles";
+import { getAuth } from "@/server/auth/auth";
+import { createUserWithPassword } from "@/server/users/credentials";
+
+export const TEST_PASSWORD = "correct-horse-battery";
+
+export async function createUser(
+  overrides: Partial<{ name: string; email: string; role: Role; teamId: string | null; password: string }> = {},
+) {
+  const password = overrides.password ?? TEST_PASSWORD;
+  const created = await createUserWithPassword(db, {
+    name: overrides.name ?? "Test User",
+    email: overrides.email ?? `user-${randomUUID()}@test.local`,
+    role: overrides.role ?? "member",
+    teamId: overrides.teamId ?? null,
+    password,
+  });
+  return { ...created, password };
+}
+
+/** Signs in through Better Auth and returns a cookie header (web) and bearer token (apps). */
+export async function signIn(email: string, password: string) {
+  const res = await getAuth().api.signInEmail({ body: { email, password }, asResponse: true });
+  if (!res.ok) throw new Error(`sign-in failed: ${res.status} ${await res.text()}`);
+  const cookie = res.headers
+    .getSetCookie()
+    .map((c) => c.split(";")[0])
+    .join("; ");
+  const token = res.headers.get("set-auth-token");
+  return { cookie, token };
+}
+
+export async function loginAs(
+  role: Role,
+  extra: Partial<{ name: string; email: string; teamId: string | null }> = {},
+) {
+  const user = await createUser({ role, ...extra });
+  const { cookie, token } = await signIn(user.email, user.password);
+  return { user, headers: { cookie }, token };
+}
+```
+
+- [ ] **Step 6: Create `tests/integration/helpers/http.ts`**
+
+```ts
+type RouteFn = (req: Request, ctx: { params: Promise<Record<string, string>> }) => Promise<Response>;
+
+/** Calls a Next.js route handler directly with a real Request. */
+export async function call(
+  fn: RouteFn,
+  options: {
+    method?: string;
+    path?: string;
+    headers?: Record<string, string>;
+    body?: unknown;
+    params?: Record<string, string>;
+  } = {},
+) {
+  const { method = "GET", path = "/", headers = {}, body, params = {} } = options;
+  const req = new Request(`http://localhost:3000${path}`, {
+    method,
+    headers: { "content-type": "application/json", ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const res = await fn(req, { params: Promise.resolve(params) });
+  const text = await res.text();
+  return { status: res.status, body: text ? JSON.parse(text) : null, headers: res.headers };
+}
+```
+
+- [ ] **Step 7: Write the failing test `tests/integration/auth.test.ts`**
+
+```ts
+import { eq } from "drizzle-orm";
+import { describe, expect, it, vi } from "vitest";
+import { db } from "@/db/client";
+import { user } from "@/db/schema";
+import { getAuth } from "@/server/auth/auth";
+import { getSessionUser } from "@/server/auth/session";
+import type { EmailMessage } from "@/server/email/templates";
+import { createUser, signIn } from "./helpers/users";
+
+vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
+const { enqueueEmail } = await import("@/server/jobs/queue");
+
+describe("auth", () => {
+  it("signs in with email and password and reads the session from the cookie", async () => {
+    const u = await createUser({ name: "Asha", role: "team_lead" });
+    const { cookie } = await signIn(u.email, u.password);
+
+    const me = await getSessionUser(new Headers({ cookie }));
+    expect(me).toMatchObject({ id: u.id, name: "Asha", role: "team_lead", active: true });
+  });
+
+  it("issues a bearer token that works without cookies", async () => {
+    const u = await createUser();
+    const { token } = await signIn(u.email, u.password);
+    expect(token).toBeTruthy();
+
+    const me = await getSessionUser(new Headers({ authorization: `Bearer ${token}` }));
+    expect(me?.id).toBe(u.id);
+  });
+
+  it("rejects a wrong password", async () => {
+    const u = await createUser();
+    await expect(signIn(u.email, "wrong-password-123")).rejects.toThrow(/sign-in failed/);
+  });
+
+  it("refuses to start a session for a deactivated user", async () => {
+    const u = await createUser();
+    await db.update(user).set({ active: false }).where(eq(user.id, u.id));
+    await expect(signIn(u.email, u.password)).rejects.toThrow(/sign-in failed/);
+  });
+
+  it("has public sign-up turned off", async () => {
+    await expect(
+      getAuth().api.signUpEmail({
+        body: { email: "new@test.local", password: "long-enough-password", name: "New" },
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("emails a reset link, resets the password and revokes old sessions", async () => {
+    const u = await createUser();
+    const { cookie } = await signIn(u.email, u.password);
+
+    await getAuth().api.requestPasswordReset({ body: { email: u.email, redirectTo: "/reset-password" } });
+    const message = vi.mocked(enqueueEmail).mock.calls.at(-1)?.[0] as EmailMessage;
+    expect(message.to).toBe(u.email);
+    const token = message.text.match(/reset-password\/([^?\s]+)/)?.[1];
+    expect(token).toBeTruthy();
+
+    await getAuth().api.resetPassword({ body: { newPassword: "a-brand-new-password", token: token! } });
+
+    expect(await getSessionUser(new Headers({ cookie }))).toBeNull();
+    await expect(signIn(u.email, u.password)).rejects.toThrow();
+    await expect(signIn(u.email, "a-brand-new-password")).resolves.toBeTruthy();
+  });
+});
+```
+
+- [ ] **Step 8: Run it**
+
+Run: `pnpm test:integration tests/integration/auth.test.ts`
+Expected: 6 passed.
+
+If the reset test cannot find the token, print `message.text` and adjust the regex to the URL Better Auth builds. The 1.7 behaviour is `<APP_URL>/api/auth/reset-password/<token>?callbackURL=...`. If `asResponse` does not return a `set-auth-token` header, confirm `bearer()` is in `plugins`.
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add src/server/users/credentials.ts src/server/auth/ src/app/api/auth/ tests/integration/helpers/ tests/integration/auth.test.ts
+git commit -m 'feat(auth): better auth with invite-only email login and bearer tokens'
+```
+
+---
+
+### Task 9: Route handler wrapper and health endpoint
+
+**Files:**
+- Create: `src/server/http/handler.ts`, `src/app/api/v1/health/route.ts`
+- Test: `tests/unit/http/handler.test.ts`, `tests/integration/health.test.ts`
+
+- [ ] **Step 1: Write the failing test `tests/unit/http/handler.test.ts`**
+
+```ts
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/server/auth/session", () => ({ getSessionUser: vi.fn() }));
+vi.mock("@/lib/env", () => ({ env: () => ({ APP_URL: "http://localhost:3000" }) }));
+
+const { getSessionUser } = await import("@/server/auth/session");
+const { handler, json } = await import("@/server/http/handler");
+const { ApiError } = await import("@/server/http/errors");
+const { z } = await import("@/server/http/zod");
+
+const member = { id: "u1", name: "M", email: "m@x", role: "member", teamId: null, active: true } as const;
+const ctx = (params: Record<string, string> = {}) => ({ params: Promise.resolve(params) });
+const post = (body: unknown, headers: Record<string, string> = {}) =>
+  new Request("http://localhost:3000/api/v1/x", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+
+beforeEach(() => {
+  vi.mocked(getSessionUser).mockReset();
+});
+
+describe("handler", () => {
+  it("returns 401 when the route needs a session and there is none", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(null);
+    const route = handler({}, async () => json({ ok: true }));
+    const res = await route(new Request("http://localhost:3000/api/v1/x"), ctx());
+    expect(res.status).toBe(401);
+    expect((await res.json()).error.code).toBe("UNAUTHENTICATED");
+  });
+
+  it("runs public routes without a session", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(null);
+    const route = handler({ auth: false }, async ({ user }) => json({ user }));
+    const res = await route(new Request("http://localhost:3000/api/v1/x"), ctx());
+    expect(await res.json()).toEqual({ user: null });
+  });
+
+  it("validates the body and returns 422 with field issues", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const route = handler({ body: z.object({ name: z.string().min(1) }) }, async ({ body }) => json(body));
+    const res = await route(post({ name: "" }), ctx());
+    expect(res.status).toBe(422);
+    const body = await res.json();
+    expect(body.error.code).toBe("VALIDATION_FAILED");
+    expect(body.error.details.issues[0].path).toBe("name");
+  });
+
+  it("returns 422 for a body that is not JSON", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const route = handler({ body: z.object({}) }, async () => json({}));
+    const req = new Request("http://localhost:3000/api/v1/x", { method: "POST", body: "not json" });
+    expect((await route(req, ctx())).status).toBe(422);
+  });
+
+  it("parses params and query", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const route = handler(
+      { params: z.object({ id: z.uuid() }), query: z.object({ q: z.string() }) },
+      async ({ params, query }) => json({ id: params.id, q: query.q }),
+    );
+    const id = "6f1c2a52-6c55-4f3c-9a59-6b3f3b9e2b11";
+    const res = await route(new Request("http://localhost:3000/api/v1/x?q=hello"), ctx({ id }));
+    expect(await res.json()).toEqual({ id, q: "hello" });
+  });
+
+  it("turns ApiError into the error format", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const route = handler({}, async () => {
+      throw new ApiError("NOT_FOUND", "Nope");
+    });
+    const res = await route(new Request("http://localhost:3000/api/v1/x"), ctx());
+    expect(res.status).toBe(404);
+  });
+
+  it("blocks cookie-authenticated mutations from another origin", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const route = handler({ body: z.object({}) }, async () => json({}));
+    const res = await route(post({}, { origin: "https://evil.example" }), ctx());
+    expect(res.status).toBe(403);
+  });
+
+  it("allows same-origin and bearer-authenticated mutations", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const route = handler({ body: z.object({}) }, async () => json({ ok: true }));
+    expect((await route(post({}, { origin: "http://localhost:3000" }), ctx())).status).toBe(200);
+    expect(
+      (await route(post({}, { origin: "https://evil.example", authorization: "Bearer t" }), ctx())).status,
+    ).toBe(200);
+  });
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/http/handler.test.ts`
+Expected: FAIL — cannot resolve `@/server/http/handler`.
+
+- [ ] **Step 3: Implement `src/server/http/handler.ts`**
+
+```ts
+import type { z } from "zod";
+import { env } from "@/lib/env";
+import { type SessionUser, getSessionUser } from "@/server/auth/session";
+import { ApiError, errorResponse } from "./errors";
+
+type Schemas = { body?: z.ZodType; query?: z.ZodType; params?: z.ZodType };
+type Infer<T> = T extends z.ZodType ? z.infer<T> : undefined;
+
+export type HandlerContext<S extends Schemas, A extends boolean> = {
+  req: Request;
+  user: A extends true ? SessionUser : SessionUser | null;
+  body: Infer<S["body"]>;
+  query: Infer<S["query"]>;
+  params: Infer<S["params"]>;
+};
+
+type RouteContext = { params: Promise<Record<string, string | string[]>> };
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/**
+ * Wraps a Next.js route handler with: session lookup (cookie or bearer), CSRF origin check for
+ * cookie-authenticated mutations, Zod parsing of params/query/body, and the shared error format.
+ * Routes need a session unless `auth: false`.
+ */
+export function handler<S extends Schemas = {}, A extends boolean = true>(
+  options: S & { auth?: A },
+  fn: (ctx: HandlerContext<S, A>) => Promise<Response>,
+) {
+  return async (req: Request, context?: RouteContext): Promise<Response> => {
+    try {
+      assertSameOriginForCookieMutation(req);
+      const user = await getSessionUser(req.headers);
+      if (options.auth !== false && !user) {
+        throw new ApiError("UNAUTHENTICATED", "Log in to continue");
+      }
+      const params = options.params ? parse(options.params, (await context?.params) ?? {}) : undefined;
+      const query = options.query
+        ? parse(options.query, Object.fromEntries(new URL(req.url).searchParams))
+        : undefined;
+      const body = options.body ? parse(options.body, await readJson(req)) : undefined;
+      return await fn({ req, user, body, query, params } as HandlerContext<S, A>);
+    } catch (err) {
+      return errorResponse(err);
+    }
+  };
+}
+
+export function json(data: unknown, status = 200): Response {
+  return Response.json(data, { status });
+}
+
+export function noContent(): Response {
+  return new Response(null, { status: 204 });
+}
+
+function assertSameOriginForCookieMutation(req: Request): void {
+  if (SAFE_METHODS.has(req.method)) return;
+  if (req.headers.get("authorization")) return; // bearer tokens are not sent automatically by browsers
+  const origin = req.headers.get("origin");
+  if (origin && origin !== new URL(env().APP_URL).origin) {
+    throw new ApiError("FORBIDDEN", "Cross-site request blocked");
+  }
+}
+
+function parse<T extends z.ZodType>(schema: T, input: unknown): z.infer<T> {
+  const result = schema.safeParse(input);
+  if (!result.success) {
+    throw new ApiError("VALIDATION_FAILED", "Some fields are invalid", {
+      issues: result.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })),
+    });
+  }
+  return result.data;
+}
+
+async function readJson(req: Request): Promise<unknown> {
+  try {
+    return await req.json();
+  } catch {
+    throw new ApiError("VALIDATION_FAILED", "Request body must be JSON");
+  }
+}
+```
+
+- [ ] **Step 4: Run it to verify it passes**
+
+Run: `pnpm test:unit tests/unit/http/handler.test.ts`
+Expected: 8 passed.
+
+- [ ] **Step 5: Write the failing test `tests/integration/health.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { GET } from "@/app/api/v1/health/route";
+import { call } from "./helpers/http";
+
+describe("GET /api/v1/health", () => {
+  it("reports ok when the database answers", async () => {
+    const res = await call(GET, { path: "/api/v1/health" });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ status: "ok" });
+  });
+});
+```
+
+- [ ] **Step 6: Run it to verify it fails**
+
+Run: `pnpm test:integration tests/integration/health.test.ts`
+Expected: FAIL — cannot resolve `@/app/api/v1/health/route`.
+
+- [ ] **Step 7: Implement `src/app/api/v1/health/route.ts`**
+
+```ts
+import { pool } from "@/db/client";
+import { handler, json } from "@/server/http/handler";
+
+export const GET = handler({ auth: false }, async () => {
+  try {
+    await pool.query("select 1");
+    return json({ status: "ok" });
+  } catch {
+    return json({ status: "unavailable" }, 503);
+  }
+});
+```
+
+- [ ] **Step 8: Run it to verify it passes**
+
+Run: `pnpm test:integration tests/integration/health.test.ts`
+Expected: 1 passed.
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add src/server/http/handler.ts src/app/api/v1/health/ tests/unit/http/handler.test.ts tests/integration/health.test.ts
+git commit -m 'feat(api): route handler wrapper and health endpoint'
+```
+
+---
+
+### Task 10: Teams API
+
+**Files:**
+- Create: `src/server/teams/schemas.ts`, `src/server/teams/service.ts`, `src/app/api/v1/teams/route.ts`, `src/app/api/v1/teams/[id]/route.ts`
+- Test: `tests/integration/teams.test.ts`
+
+- [ ] **Step 1: Write the failing test `tests/integration/teams.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { PATCH } from "@/app/api/v1/teams/[id]/route";
+import { GET, POST } from "@/app/api/v1/teams/route";
+import { call } from "./helpers/http";
+import { loginAs } from "./helpers/users";
+
+describe("teams API", () => {
+  it("lets an admin create a team and anyone list teams", async () => {
+    const admin = await loginAs("admin");
+    const created = await call(POST, { method: "POST", headers: admin.headers, body: { name: "Development" } });
+    expect(created.status).toBe(201);
+    expect(created.body.team).toMatchObject({ name: "Development" });
+
+    const member = await loginAs("member");
+    const list = await call(GET, { headers: member.headers });
+    expect(list.status).toBe(200);
+    expect(list.body.teams.map((t: { name: string }) => t.name)).toEqual(["Development"]);
+  });
+
+  it("forbids non-admins from creating teams", async () => {
+    const lead = await loginAs("team_lead");
+    const res = await call(POST, { method: "POST", headers: lead.headers, body: { name: "Media" } });
+    expect(res.status).toBe(403);
+  });
+
+  it("rejects a duplicate team name with 409", async () => {
+    const admin = await loginAs("admin");
+    await call(POST, { method: "POST", headers: admin.headers, body: { name: "Media" } });
+    const res = await call(POST, { method: "POST", headers: admin.headers, body: { name: "Media" } });
+    expect(res.status).toBe(409);
+  });
+
+  it("rejects an empty name with 422", async () => {
+    const admin = await loginAs("admin");
+    const res = await call(POST, { method: "POST", headers: admin.headers, body: { name: "   " } });
+    expect(res.status).toBe(422);
+  });
+
+  it("renames a team, and returns 404 for an unknown id", async () => {
+    const admin = await loginAs("admin");
+    const created = await call(POST, { method: "POST", headers: admin.headers, body: { name: "Media" } });
+    const id = created.body.team.id;
+
+    const renamed = await call(PATCH, { method: "PATCH", headers: admin.headers, params: { id }, body: { name: "Design" } });
+    expect(renamed.body.team).toEqual({ id, name: "Design" });
+
+    const missing = await call(PATCH, {
+      method: "PATCH",
+      headers: admin.headers,
+      params: { id: "00000000-0000-4000-8000-000000000000" },
+      body: { name: "X" },
+    });
+    expect(missing.status).toBe(404);
+  });
+
+  it("requires a session", async () => {
+    expect((await call(GET)).status).toBe(401);
+  });
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `pnpm test:integration tests/integration/teams.test.ts`
+Expected: FAIL — cannot resolve `@/app/api/v1/teams/route`.
+
+- [ ] **Step 3: Implement `src/server/teams/schemas.ts`**
+
+```ts
+import { z } from "@/server/http/zod";
+
+export const teamSchema = z.object({ id: z.uuid(), name: z.string() }).openapi("Team");
+export const teamIdParams = z.object({ id: z.uuid() });
+export const teamBody = z.object({ name: z.string().trim().min(1).max(60) }).openapi("TeamInput");
+```
+
+- [ ] **Step 4: Implement `src/server/teams/service.ts`**
+
+```ts
+import { asc, eq } from "drizzle-orm";
+import { type DbExecutor, db } from "@/db/client";
+import { isUniqueViolation } from "@/db/errors";
+import { teams } from "@/db/schema";
+import { ApiError } from "@/server/http/errors";
+
+const teamColumns = { id: teams.id, name: teams.name };
+
+export async function listTeams() {
+  return db.select(teamColumns).from(teams).orderBy(asc(teams.name));
+}
+
+export async function createTeam(name: string) {
+  try {
+    const [team] = await db.insert(teams).values({ name }).returning(teamColumns);
+    return team;
+  } catch (err) {
+    if (isUniqueViolation(err)) throw new ApiError("CONFLICT", "A team with this name already exists");
+    throw err;
+  }
+}
+
+export async function renameTeam(id: string, name: string) {
+  try {
+    const [team] = await db.update(teams).set({ name }).where(eq(teams.id, id)).returning(teamColumns);
+    if (!team) throw new ApiError("NOT_FOUND", "Team not found");
+    return team;
+  } catch (err) {
+    if (isUniqueViolation(err)) throw new ApiError("CONFLICT", "A team with this name already exists");
+    throw err;
+  }
+}
+
+/** Used by other modules to validate a `teamId` field. */
+export async function assertTeamExists(teamId: string, executor: DbExecutor = db): Promise<void> {
+  const [row] = await executor.select({ id: teams.id }).from(teams).where(eq(teams.id, teamId));
+  if (!row) {
+    throw new ApiError("VALIDATION_FAILED", "Some fields are invalid", {
+      issues: [{ path: "teamId", message: "Team not found" }],
+    });
+  }
+}
+```
+
+- [ ] **Step 5: Implement `src/app/api/v1/teams/route.ts`**
+
+```ts
+import { handler, json } from "@/server/http/handler";
+import { assertCan } from "@/server/permissions/permissions";
+import { teamBody } from "@/server/teams/schemas";
+import { createTeam, listTeams } from "@/server/teams/service";
+
+export const GET = handler({}, async ({ user }) => {
+  assertCan(user, "teams.view");
+  return json({ teams: await listTeams() });
+});
+
+export const POST = handler({ body: teamBody }, async ({ user, body }) => {
+  assertCan(user, "teams.manage");
+  return json({ team: await createTeam(body.name) }, 201);
+});
+```
+
+- [ ] **Step 6: Implement `src/app/api/v1/teams/[id]/route.ts`**
+
+```ts
+import { handler, json } from "@/server/http/handler";
+import { assertCan } from "@/server/permissions/permissions";
+import { teamBody, teamIdParams } from "@/server/teams/schemas";
+import { renameTeam } from "@/server/teams/service";
+
+export const PATCH = handler({ params: teamIdParams, body: teamBody }, async ({ user, params, body }) => {
+  assertCan(user, "teams.manage");
+  return json({ team: await renameTeam(params.id, body.name) });
+});
+```
+
+- [ ] **Step 7: Run it to verify it passes**
+
+Run: `pnpm test:integration tests/integration/teams.test.ts`
+Expected: 6 passed.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add src/server/teams/ src/app/api/v1/teams/ tests/integration/teams.test.ts
+git commit -m 'feat(teams): list, create and rename teams'
+```
+
+---
+
+### Task 11: Users API and `/me`
+
+**Files:**
+- Create: `src/server/users/schemas.ts`, `src/server/users/service.ts`, `src/app/api/v1/users/route.ts`, `src/app/api/v1/users/[id]/route.ts`, `src/app/api/v1/me/route.ts`
+- Test: `tests/integration/users.test.ts`
+
+- [ ] **Step 1: Write the failing test `tests/integration/users.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { GET as getMe, PATCH as patchMe } from "@/app/api/v1/me/route";
+import { PATCH as patchUser } from "@/app/api/v1/users/[id]/route";
+import { GET as listUsers } from "@/app/api/v1/users/route";
+import { createTeam } from "@/server/teams/service";
+import { updateUser } from "@/server/users/service";
+import { call } from "./helpers/http";
+import { createUser, loginAs } from "./helpers/users";
+
+describe("GET /api/v1/me", () => {
+  it("returns the signed-in user via cookie or bearer token", async () => {
+    const { user, headers, token } = await loginAs("front_desk", { name: "Gita" });
+    const viaCookie = await call(getMe, { headers });
+    expect(viaCookie.body.user).toMatchObject({ id: user.id, name: "Gita", role: "front_desk" });
+
+    const viaBearer = await call(getMe, { headers: { authorization: `Bearer ${token}` } });
+    expect(viaBearer.body.user.id).toBe(user.id);
+  });
+
+  it("updates own name and time zone, and rejects an unknown time zone", async () => {
+    const { headers } = await loginAs("member");
+    const ok = await call(patchMe, {
+      method: "PATCH",
+      headers,
+      body: { name: "Hari", timeZone: "Asia/Kolkata" },
+    });
+    expect(ok.body.user).toMatchObject({ name: "Hari", timeZone: "Asia/Kolkata" });
+
+    const bad = await call(patchMe, { method: "PATCH", headers, body: { timeZone: "Mars/Olympus" } });
+    expect(bad.status).toBe(422);
+  });
+});
+
+describe("users API", () => {
+  it("lists active users for any staff member; inactive ones only for admins", async () => {
+    const admin = await loginAs("admin");
+    const member = await loginAs("member");
+    const inactive = await createUser({ name: "Gone" });
+    await call(patchUser, { method: "PATCH", headers: admin.headers, params: { id: inactive.id }, body: { active: false } });
+
+    const asMember = await call(listUsers, { headers: member.headers });
+    expect(asMember.body.users.map((u: { id: string }) => u.id)).not.toContain(inactive.id);
+
+    const forbidden = await call(listUsers, { path: "/api/v1/users?includeInactive=true", headers: member.headers });
+    expect(forbidden.status).toBe(403);
+
+    const asAdmin = await call(listUsers, { path: "/api/v1/users?includeInactive=true", headers: admin.headers });
+    expect(asAdmin.body.users.map((u: { id: string }) => u.id)).toContain(inactive.id);
+  });
+
+  it("lets an admin change role and team", async () => {
+    const admin = await loginAs("admin");
+    const team = await createTeam("Development");
+    const target = await createUser({ role: "front_desk" });
+
+    const res = await call(patchUser, {
+      method: "PATCH",
+      headers: admin.headers,
+      params: { id: target.id },
+      body: { role: "team_lead", teamId: team.id },
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.user).toMatchObject({ role: "team_lead", teamId: team.id });
+  });
+
+  it("requires a team for team leads and members", async () => {
+    const admin = await loginAs("admin");
+    const target = await createUser({ role: "front_desk" });
+    const res = await call(patchUser, {
+      method: "PATCH",
+      headers: admin.headers,
+      params: { id: target.id },
+      body: { role: "member" },
+    });
+    expect(res.status).toBe(422);
+  });
+
+  it("forbids non-admins from changing users", async () => {
+    const lead = await loginAs("team_lead");
+    const target = await createUser();
+    const res = await call(patchUser, { method: "PATCH", headers: lead.headers, params: { id: target.id }, body: { name: "X" } });
+    expect(res.status).toBe(403);
+  });
+
+  it("deactivating a user ends their sessions", async () => {
+    const admin = await loginAs("admin");
+    const target = await loginAs("member");
+    await call(patchUser, { method: "PATCH", headers: admin.headers, params: { id: target.user.id }, body: { active: false } });
+
+    expect((await call(getMe, { headers: target.headers })).status).toBe(401);
+  });
+
+  it("stops admins from changing their own role or deactivating themselves", async () => {
+    const admin = await loginAs("admin");
+    const res = await call(patchUser, { method: "PATCH", headers: admin.headers, params: { id: admin.user.id }, body: { active: false } });
+    expect(res.status).toBe(422);
+  });
+});
+
+describe("updateUser last-admin guard", () => {
+  it("allows demoting an admin while another stays, but refuses to remove the last one", async () => {
+    const remaining = await createUser({ role: "admin" });
+    const other = await createUser({ role: "admin" });
+    const actor = { id: remaining.id, role: "admin" as const, teamId: null };
+
+    await expect(updateUser(actor, other.id, { role: "front_desk" })).resolves.toMatchObject({ role: "front_desk" });
+
+    // `remaining` is now the only active admin. Self-changes are refused earlier (422), so call
+    // the service as a different admin id to reach the count check directly.
+    const otherActor = { ...actor, id: "00000000-0000-4000-8000-000000000001" };
+    await expect(updateUser(otherActor, remaining.id, { active: false })).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(updateUser(otherActor, remaining.id, { role: "front_desk" })).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `pnpm test:integration tests/integration/users.test.ts`
+Expected: FAIL — cannot resolve `@/app/api/v1/me/route`.
+
+- [ ] **Step 3: Implement `src/server/users/schemas.ts`**
+
+```ts
+import { roles } from "@/lib/roles";
+import { z } from "@/server/http/zod";
+
+export const userSchema = z
+  .object({
+    id: z.uuid(),
+    name: z.string(),
+    email: z.email(),
+    role: z.enum(roles),
+    teamId: z.uuid().nullable(),
+    active: z.boolean(),
+    image: z.string().nullable(),
+    timeZone: z.string().nullable(),
+  })
+  .openapi("User");
+
+export const userIdParams = z.object({ id: z.uuid() });
+
+export const listUsersQuery = z.object({
+  includeInactive: z
+    .enum(["true", "false"])
+    .optional()
+    .transform((v) => v === "true"),
+});
+
+const timeZone = z.string().refine((tz) => {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}, "Unknown time zone");
+
+export const updateUserBody = z
+  .object({
+    name: z.string().trim().min(1).max(80).optional(),
+    role: z.enum(roles).optional(),
+    teamId: z.uuid().nullable().optional(),
+    active: z.boolean().optional(),
+  })
+  .refine((v) => Object.keys(v).length > 0, "Send at least one field")
+  .openapi("UpdateUser");
+
+export const updateMeBody = z
+  .object({
+    name: z.string().trim().min(1).max(80).optional(),
+    timeZone: timeZone.optional(),
+  })
+  .refine((v) => Object.keys(v).length > 0, "Send at least one field")
+  .openapi("UpdateMe");
+```
+
+- [ ] **Step 4: Implement `src/server/users/service.ts`**
+
+```ts
+import { and, asc, eq, sql } from "drizzle-orm";
+import { db } from "@/db/client";
+import { session, user } from "@/db/schema";
+import { roleRequiresTeam, type Role } from "@/lib/roles";
+import { ApiError } from "@/server/http/errors";
+import type { Actor } from "@/server/permissions/permissions";
+import { assertTeamExists } from "@/server/teams/service";
+
+const userColumns = {
+  id: user.id,
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  teamId: user.teamId,
+  active: user.active,
+  image: user.image,
+  timeZone: user.timeZone,
+};
+
+export async function listUsers({ includeInactive }: { includeInactive: boolean }) {
+  const query = db.select(userColumns).from(user).orderBy(asc(user.name));
+  return includeInactive ? query : query.where(eq(user.active, true));
+}
+
+export async function getUser(id: string) {
+  const [row] = await db.select(userColumns).from(user).where(eq(user.id, id));
+  if (!row) throw new ApiError("NOT_FOUND", "User not found");
+  return row;
+}
+
+export type UserPatch = { name?: string; role?: Role; teamId?: string | null; active?: boolean };
+
+export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
+  const changesOwnRole = patch.role !== undefined && patch.role !== actor.role;
+  if (id === actor.id && (changesOwnRole || patch.active === false)) {
+    throw new ApiError("VALIDATION_FAILED", "You can't change your own role or deactivate yourself");
+  }
+
+  return db.transaction(async (tx) => {
+    const [current] = await tx.select().from(user).where(eq(user.id, id)).for("update");
+    if (!current) throw new ApiError("NOT_FOUND", "User not found");
+
+    const next = {
+      name: patch.name ?? current.name,
+      role: patch.role ?? current.role,
+      teamId: patch.teamId !== undefined ? patch.teamId : current.teamId,
+      active: patch.active ?? current.active,
+    };
+
+    if (roleRequiresTeam(next.role) && !next.teamId) {
+      throw new ApiError("VALIDATION_FAILED", "Some fields are invalid", {
+        issues: [{ path: "teamId", message: "Team leads and members need a team" }],
+      });
+    }
+    if (patch.teamId) await assertTeamExists(patch.teamId, tx);
+
+    const losesAdmin = current.role === "admin" && current.active && (next.role !== "admin" || !next.active);
+    if (losesAdmin) {
+      const [{ count }] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(user)
+        .where(and(eq(user.role, "admin"), eq(user.active, true)));
+      if (count <= 1) throw new ApiError("CONFLICT", "There must be at least one active admin");
+    }
+
+    const [updated] = await tx.update(user).set(next).where(eq(user.id, id)).returning(userColumns);
+    if (!next.active) await tx.delete(session).where(eq(session.userId, id));
+    return updated;
+  });
+}
+
+export async function updateMe(id: string, patch: { name?: string; timeZone?: string }) {
+  const [updated] = await db.update(user).set(patch).where(eq(user.id, id)).returning(userColumns);
+  return updated;
+}
+```
+
+- [ ] **Step 5: Implement `src/app/api/v1/users/route.ts`**
+
+```ts
+import { ApiError } from "@/server/http/errors";
+import { handler, json } from "@/server/http/handler";
+import { assertCan, can } from "@/server/permissions/permissions";
+import { listUsersQuery } from "@/server/users/schemas";
+import { listUsers } from "@/server/users/service";
+
+export const GET = handler({ query: listUsersQuery }, async ({ user, query }) => {
+  assertCan(user, "users.view");
+  if (query.includeInactive && !can(user, "users.manage")) {
+    throw new ApiError("FORBIDDEN", "Only admins can see deactivated users");
+  }
+  return json({ users: await listUsers({ includeInactive: query.includeInactive }) });
+});
+```
+
+- [ ] **Step 6: Implement `src/app/api/v1/users/[id]/route.ts`**
+
+```ts
+import { handler, json } from "@/server/http/handler";
+import { assertCan } from "@/server/permissions/permissions";
+import { updateUserBody, userIdParams } from "@/server/users/schemas";
+import { updateUser } from "@/server/users/service";
+
+export const PATCH = handler({ params: userIdParams, body: updateUserBody }, async ({ user, params, body }) => {
+  assertCan(user, "users.manage");
+  return json({ user: await updateUser(user, params.id, body) });
+});
+```
+
+- [ ] **Step 7: Implement `src/app/api/v1/me/route.ts`**
+
+```ts
+import { handler, json } from "@/server/http/handler";
+import { updateMeBody } from "@/server/users/schemas";
+import { getUser, updateMe } from "@/server/users/service";
+
+export const GET = handler({}, async ({ user }) => json({ user: await getUser(user.id) }));
+
+export const PATCH = handler({ body: updateMeBody }, async ({ user, body }) => {
+  return json({ user: await updateMe(user.id, body) });
+});
+```
+
+- [ ] **Step 8: Run it to verify it passes**
+
+Run: `pnpm test:integration tests/integration/users.test.ts`
+Expected: 9 passed (2 for `/me`, 6 for the users API, 1 for the last-admin guard).
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add src/server/users/schemas.ts src/server/users/service.ts src/app/api/v1/users/ src/app/api/v1/me/ tests/integration/users.test.ts
+git commit -m 'feat(users): list and manage users, me endpoint, last-admin guard'
+```
+
+---
+
+### Task 12: Projects API
+
+**Files:**
+- Create: `src/server/projects/schemas.ts`, `src/server/projects/service.ts`, `src/app/api/v1/projects/route.ts`, `src/app/api/v1/projects/[id]/route.ts`
+- Test: `tests/integration/projects.test.ts`
+
+- [ ] **Step 1: Write the failing test `tests/integration/projects.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { PATCH } from "@/app/api/v1/projects/[id]/route";
+import { GET, POST } from "@/app/api/v1/projects/route";
+import { createTeam } from "@/server/teams/service";
+import { updateUser } from "@/server/users/service";
+import { call } from "./helpers/http";
+import { createUser, loginAs } from "./helpers/users";
+
+async function setup() {
+  const admin = await loginAs("admin");
+  const team = await createTeam("Development");
+  const dev = await createUser({ role: "member", teamId: team.id, name: "Dev" });
+  return { admin, team, dev };
+}
+
+describe("projects API", () => {
+  it("lets an admin create a project with a default assignee", async () => {
+    const { admin, team, dev } = await setup();
+    const res = await call(POST, {
+      method: "POST",
+      headers: admin.headers,
+      body: { name: "Shop app", clientName: "Acme", teamId: team.id, defaultAssigneeId: dev.id },
+    });
+    expect(res.status).toBe(201);
+    expect(res.body.project).toMatchObject({
+      name: "Shop app",
+      clientName: "Acme",
+      teamId: team.id,
+      defaultAssigneeId: dev.id,
+      archivedAt: null,
+    });
+  });
+
+  it("forbids non-admins from creating projects but lets them list", async () => {
+    const { team } = await setup();
+    const member = await loginAs("member", { teamId: team.id });
+    const create = await call(POST, {
+      method: "POST",
+      headers: member.headers,
+      body: { name: "X", clientName: "Y", teamId: team.id },
+    });
+    expect(create.status).toBe(403);
+    expect((await call(GET, { headers: member.headers })).status).toBe(200);
+  });
+
+  it("rejects an unknown team or an inactive default assignee", async () => {
+    const { admin, team, dev } = await setup();
+    const badTeam = await call(POST, {
+      method: "POST",
+      headers: admin.headers,
+      body: { name: "X", clientName: "Y", teamId: "00000000-0000-4000-8000-000000000000" },
+    });
+    expect(badTeam.status).toBe(422);
+
+    await updateUser({ ...admin.user, teamId: null }, dev.id, { active: false });
+    const inactive = await call(POST, {
+      method: "POST",
+      headers: admin.headers,
+      body: { name: "X", clientName: "Y", teamId: team.id, defaultAssigneeId: dev.id },
+    });
+    expect(inactive.status).toBe(422);
+  });
+
+  it("archives a project and hides it from the default list", async () => {
+    const { admin, team } = await setup();
+    const created = await call(POST, {
+      method: "POST",
+      headers: admin.headers,
+      body: { name: "Old site", clientName: "Beta", teamId: team.id },
+    });
+    const id = created.body.project.id;
+
+    const archived = await call(PATCH, { method: "PATCH", headers: admin.headers, params: { id }, body: { archived: true } });
+    expect(archived.body.project.archivedAt).not.toBeNull();
+
+    const visible = await call(GET, { headers: admin.headers });
+    expect(visible.body.projects).toHaveLength(0);
+
+    const all = await call(GET, { path: "/api/v1/projects?includeArchived=true", headers: admin.headers });
+    expect(all.body.projects).toHaveLength(1);
+
+    const restored = await call(PATCH, { method: "PATCH", headers: admin.headers, params: { id }, body: { archived: false } });
+    expect(restored.body.project.archivedAt).toBeNull();
+  });
+
+  it("returns 404 when updating an unknown project", async () => {
+    const { admin } = await setup();
+    const res = await call(PATCH, {
+      method: "PATCH",
+      headers: admin.headers,
+      params: { id: "00000000-0000-4000-8000-000000000000" },
+      body: { name: "X" },
+    });
+    expect(res.status).toBe(404);
+  });
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `pnpm test:integration tests/integration/projects.test.ts`
+Expected: FAIL — cannot resolve `@/app/api/v1/projects/route`.
+
+- [ ] **Step 3: Implement `src/server/projects/schemas.ts`**
+
+```ts
+import { z } from "@/server/http/zod";
+
+export const projectSchema = z
+  .object({
+    id: z.uuid(),
+    name: z.string(),
+    clientName: z.string(),
+    teamId: z.uuid(),
+    defaultAssigneeId: z.uuid().nullable(),
+    archivedAt: z.iso.datetime().nullable(),
+  })
+  .openapi("Project");
+
+export const projectIdParams = z.object({ id: z.uuid() });
+
+export const listProjectsQuery = z.object({
+  includeArchived: z
+    .enum(["true", "false"])
+    .optional()
+    .transform((v) => v === "true"),
+});
+
+export const createProjectBody = z
+  .object({
+    name: z.string().trim().min(1).max(100),
+    clientName: z.string().trim().min(1).max(100),
+    teamId: z.uuid(),
+    defaultAssigneeId: z.uuid().nullable().default(null),
+  })
+  .openapi("CreateProject");
+
+export const updateProjectBody = z
+  .object({
+    name: z.string().trim().min(1).max(100).optional(),
+    clientName: z.string().trim().min(1).max(100).optional(),
+    teamId: z.uuid().optional(),
+    defaultAssigneeId: z.uuid().nullable().optional(),
+    archived: z.boolean().optional(),
+  })
+  .refine((v) => Object.keys(v).length > 0, "Send at least one field")
+  .openapi("UpdateProject");
+```
+
+- [ ] **Step 4: Implement `src/server/projects/service.ts`**
+
+```ts
+import { and, asc, eq, isNull } from "drizzle-orm";
+import { db } from "@/db/client";
+import { projects, user } from "@/db/schema";
+import { ApiError } from "@/server/http/errors";
+import { assertTeamExists } from "@/server/teams/service";
+
+const projectColumns = {
+  id: projects.id,
+  name: projects.name,
+  clientName: projects.clientName,
+  teamId: projects.teamId,
+  defaultAssigneeId: projects.defaultAssigneeId,
+  archivedAt: projects.archivedAt,
+};
+
+async function assertActiveUser(userId: string): Promise<void> {
+  const [row] = await db.select({ active: user.active }).from(user).where(eq(user.id, userId));
+  if (!row?.active) {
+    throw new ApiError("VALIDATION_FAILED", "Some fields are invalid", {
+      issues: [{ path: "defaultAssigneeId", message: "Default assignee must be an active user" }],
+    });
+  }
+}
+
+export async function listProjects({ includeArchived }: { includeArchived: boolean }) {
+  const query = db.select(projectColumns).from(projects).orderBy(asc(projects.clientName), asc(projects.name));
+  return includeArchived ? query : query.where(isNull(projects.archivedAt));
+}
+
+export async function createProject(input: {
+  name: string;
+  clientName: string;
+  teamId: string;
+  defaultAssigneeId: string | null;
+}) {
+  await assertTeamExists(input.teamId);
+  if (input.defaultAssigneeId) await assertActiveUser(input.defaultAssigneeId);
+  const [project] = await db.insert(projects).values(input).returning(projectColumns);
+  return project;
+}
+
+export async function updateProject(
+  id: string,
+  patch: {
+    name?: string;
+    clientName?: string;
+    teamId?: string;
+    defaultAssigneeId?: string | null;
+    archived?: boolean;
+  },
+) {
+  const { archived, ...fields } = patch;
+  if (fields.teamId) await assertTeamExists(fields.teamId);
+  if (fields.defaultAssigneeId) await assertActiveUser(fields.defaultAssigneeId);
+
+  const values = {
+    ...fields,
+    ...(archived === undefined ? {} : { archivedAt: archived ? new Date() : null }),
+  };
+  const [project] = await db
+    .update(projects)
+    .set(values)
+    .where(and(eq(projects.id, id)))
+    .returning(projectColumns);
+  if (!project) throw new ApiError("NOT_FOUND", "Project not found");
+  return project;
+}
+```
+
+- [ ] **Step 5: Implement `src/app/api/v1/projects/route.ts`**
+
+```ts
+import { handler, json } from "@/server/http/handler";
+import { assertCan } from "@/server/permissions/permissions";
+import { createProjectBody, listProjectsQuery } from "@/server/projects/schemas";
+import { createProject, listProjects } from "@/server/projects/service";
+
+export const GET = handler({ query: listProjectsQuery }, async ({ user, query }) => {
+  assertCan(user, "projects.view");
+  return json({ projects: await listProjects({ includeArchived: query.includeArchived }) });
+});
+
+export const POST = handler({ body: createProjectBody }, async ({ user, body }) => {
+  assertCan(user, "projects.manage");
+  return json({ project: await createProject(body) }, 201);
+});
+```
+
+- [ ] **Step 6: Implement `src/app/api/v1/projects/[id]/route.ts`**
+
+```ts
+import { handler, json } from "@/server/http/handler";
+import { assertCan } from "@/server/permissions/permissions";
+import { projectIdParams, updateProjectBody } from "@/server/projects/schemas";
+import { updateProject } from "@/server/projects/service";
+
+export const PATCH = handler({ params: projectIdParams, body: updateProjectBody }, async ({ user, params, body }) => {
+  assertCan(user, "projects.manage");
+  return json({ project: await updateProject(params.id, body) });
+});
+```
+
+- [ ] **Step 7: Run it to verify it passes**
+
+Run: `pnpm test:integration tests/integration/projects.test.ts`
+Expected: 5 passed.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add src/server/projects/ src/app/api/v1/projects/ tests/integration/projects.test.ts
+git commit -m 'feat(projects): client projects with team and default assignee'
+```
+
+---
+
+### Task 13: Invites API
+
+**Files:**
+- Create: `src/server/invites/token.ts`, `src/server/invites/schemas.ts`, `src/server/invites/service.ts`, `src/server/invites/accept-limiter.ts`, `src/app/api/v1/invites/route.ts`, `src/app/api/v1/invites/[id]/route.ts`, `src/app/api/v1/invites/accept/route.ts`
+- Test: `tests/unit/invites/token.test.ts`, `tests/integration/invites.test.ts`
+
+- [ ] **Step 1: Write the failing test `tests/unit/invites/token.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { generateInviteToken, hashInviteToken } from "@/server/invites/token";
+
+describe("invite tokens", () => {
+  it("generates long, URL-safe, unique tokens", () => {
+    const a = generateInviteToken();
+    const b = generateInviteToken();
+    expect(a).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(a).not.toBe(b);
+  });
+
+  it("hashes deterministically to hex SHA-256, never returning the token", () => {
+    const token = generateInviteToken();
+    const hash = hashInviteToken(token);
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(hashInviteToken(token)).toBe(hash);
+    expect(hash).not.toContain(token);
+  });
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/invites/token.test.ts`
+Expected: FAIL — cannot resolve `@/server/invites/token`.
+
+- [ ] **Step 3: Implement `src/server/invites/token.ts`**
+
+```ts
+import { createHash, randomBytes } from "node:crypto";
+
+export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** 32 random bytes → 43-character base64url string. Only its hash is stored. */
+export function generateInviteToken(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+export function hashInviteToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+```
+
+- [ ] **Step 4: Run it to verify it passes**
+
+Run: `pnpm test:unit tests/unit/invites/token.test.ts`
+Expected: 2 passed.
+
+- [ ] **Step 5: Write the failing test `tests/integration/invites.test.ts`**
+
+```ts
+import { eq } from "drizzle-orm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { db } from "@/db/client";
+import { invites } from "@/db/schema";
+import type { EmailMessage } from "@/server/email/templates";
+import { createTeam } from "@/server/teams/service";
+import { call } from "./helpers/http";
+import { createUser, loginAs, signIn } from "./helpers/users";
+
+vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
+const { enqueueEmail } = await import("@/server/jobs/queue");
+const { GET, POST } = await import("@/app/api/v1/invites/route");
+const { DELETE } = await import("@/app/api/v1/invites/[id]/route");
+const { POST: ACCEPT } = await import("@/app/api/v1/invites/accept/route");
+const { acceptLimiter } = await import("@/server/invites/accept-limiter");
+const { GET: getMe } = await import("@/app/api/v1/me/route");
+
+function lastInviteToken(): string {
+  const message = vi.mocked(enqueueEmail).mock.calls.at(-1)?.[0] as EmailMessage;
+  const token = message.text.match(/\/invite\/([A-Za-z0-9_-]+)/)?.[1];
+  if (!token) throw new Error(`no invite link in: ${message.text}`);
+  return token;
+}
+
+beforeEach(() => {
+  vi.mocked(enqueueEmail).mockClear();
+  acceptLimiter.reset();
+});
+
+describe("invites API", () => {
+  it("admin invites a member, who accepts and can log in with the right role and team", async () => {
+    const admin = await loginAs("admin", { name: "Boss" });
+    const team = await createTeam("Development");
+
+    const created = await call(POST, {
+      method: "POST",
+      headers: admin.headers,
+      body: { email: "New.Dev@Example.com", role: "member", teamId: team.id },
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.invite).toMatchObject({ email: "new.dev@example.com", role: "member", teamId: team.id });
+    expect(JSON.stringify(created.body)).not.toMatch(/token/i);
+
+    const message = vi.mocked(enqueueEmail).mock.calls[0][0] as EmailMessage;
+    expect(message.to).toBe("new.dev@example.com");
+    expect(message.text).toContain("Boss");
+    expect(message.text).toContain("http://localhost:3000/invite/");
+
+    const accepted = await call(ACCEPT, {
+      method: "POST",
+      body: { token: lastInviteToken(), name: "New Dev", password: "a-strong-password" },
+    });
+    expect(accepted.status).toBe(201);
+    expect(accepted.body.user).toMatchObject({ email: "new.dev@example.com", name: "New Dev" });
+
+    const session = await signIn("new.dev@example.com", "a-strong-password");
+    const me = await call(getMe, { headers: { cookie: session.cookie } });
+    expect(me.body.user).toMatchObject({ role: "member", teamId: team.id });
+  });
+
+  it("lists pending invites for admins only", async () => {
+    const admin = await loginAs("admin");
+    await call(POST, { method: "POST", headers: admin.headers, body: { email: "a@x.com", role: "front_desk" } });
+
+    const list = await call(GET, { headers: admin.headers });
+    expect(list.body.invites).toHaveLength(1);
+    expect(list.body.invites[0]).toMatchObject({ email: "a@x.com", expired: false });
+
+    const member = await loginAs("member");
+    expect((await call(GET, { headers: member.headers })).status).toBe(403);
+  });
+
+  it("forbids non-admins from inviting", async () => {
+    const lead = await loginAs("team_lead");
+    const res = await call(POST, { method: "POST", headers: lead.headers, body: { email: "a@x.com", role: "front_desk" } });
+    expect(res.status).toBe(403);
+  });
+
+  it("requires a team for team leads and members", async () => {
+    const admin = await loginAs("admin");
+    const res = await call(POST, { method: "POST", headers: admin.headers, body: { email: "a@x.com", role: "team_lead" } });
+    expect(res.status).toBe(422);
+  });
+
+  it("refuses to invite an email that already has an account", async () => {
+    const admin = await loginAs("admin");
+    const existing = await createUser({ email: "taken@x.com" });
+    const res = await call(POST, { method: "POST", headers: admin.headers, body: { email: existing.email, role: "front_desk" } });
+    expect(res.status).toBe(409);
+  });
+
+  it("re-inviting replaces the old invite so its link stops working", async () => {
+    const admin = await loginAs("admin");
+    await call(POST, { method: "POST", headers: admin.headers, body: { email: "a@x.com", role: "front_desk" } });
+    const oldToken = lastInviteToken();
+    await call(POST, { method: "POST", headers: admin.headers, body: { email: "a@x.com", role: "front_desk" } });
+
+    const res = await call(ACCEPT, { method: "POST", body: { token: oldToken, name: "A", password: "a-strong-password" } });
+    expect(res.status).toBe(404);
+  });
+
+  it("an invite link works only once", async () => {
+    const admin = await loginAs("admin");
+    await call(POST, { method: "POST", headers: admin.headers, body: { email: "a@x.com", role: "front_desk" } });
+    const token = lastInviteToken();
+    const body = { token, name: "A", password: "a-strong-password" };
+
+    expect((await call(ACCEPT, { method: "POST", body })).status).toBe(201);
+    expect((await call(ACCEPT, { method: "POST", body })).status).toBe(404);
+  });
+
+  it("rejects an expired invite", async () => {
+    const admin = await loginAs("admin");
+    await call(POST, { method: "POST", headers: admin.headers, body: { email: "a@x.com", role: "front_desk" } });
+    const token = lastInviteToken();
+    await db.update(invites).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(invites.email, "a@x.com"));
+
+    const res = await call(ACCEPT, { method: "POST", body: { token, name: "A", password: "a-strong-password" } });
+    expect(res.status).toBe(404);
+  });
+
+  it("rejects a password shorter than 10 characters", async () => {
+    const res = await call(ACCEPT, { method: "POST", body: { token: "x".repeat(43), name: "A", password: "short" } });
+    expect(res.status).toBe(422);
+  });
+
+  it("revoking an invite stops its link working", async () => {
+    const admin = await loginAs("admin");
+    const created = await call(POST, { method: "POST", headers: admin.headers, body: { email: "a@x.com", role: "front_desk" } });
+    const token = lastInviteToken();
+
+    const revoked = await call(DELETE, { method: "DELETE", headers: admin.headers, params: { id: created.body.invite.id } });
+    expect(revoked.status).toBe(204);
+
+    const res = await call(ACCEPT, { method: "POST", body: { token, name: "A", password: "a-strong-password" } });
+    expect(res.status).toBe(404);
+  });
+
+  it("rate-limits invite acceptance by IP", async () => {
+    const body = { token: "x".repeat(43), name: "A", password: "a-strong-password" };
+    const headers = { "x-forwarded-for": "9.9.9.9" };
+    for (let i = 0; i < 10; i++) {
+      expect((await call(ACCEPT, { method: "POST", headers, body })).status).toBe(404);
+    }
+    expect((await call(ACCEPT, { method: "POST", headers, body })).status).toBe(429);
+  });
+});
+```
+
+- [ ] **Step 6: Run it to verify it fails**
+
+Run: `pnpm test:integration tests/integration/invites.test.ts`
+Expected: FAIL — cannot resolve `@/app/api/v1/invites/route`.
+
+- [ ] **Step 7: Implement `src/server/invites/schemas.ts`**
+
+```ts
+import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
+import { roleRequiresTeam, roles } from "@/lib/roles";
+import { z } from "@/server/http/zod";
+
+export const inviteSchema = z
+  .object({
+    id: z.uuid(),
+    email: z.email(),
+    role: z.enum(roles),
+    teamId: z.uuid().nullable(),
+    expiresAt: z.iso.datetime(),
+    createdAt: z.iso.datetime(),
+    expired: z.boolean(),
+  })
+  .openapi("Invite");
+
+export const inviteIdParams = z.object({ id: z.uuid() });
+
+export const createInviteBody = z
+  .object({
+    email: z.email().max(254),
+    role: z.enum(roles),
+    teamId: z.uuid().nullable().default(null),
+  })
+  .superRefine((value, ctx) => {
+    if (roleRequiresTeam(value.role) && !value.teamId) {
+      ctx.addIssue({ code: "custom", path: ["teamId"], message: "Team leads and members need a team" });
+    }
+  })
+  .openapi("CreateInvite");
+
+export const acceptInviteBody = z
+  .object({
+    token: z.string().min(20).max(200),
+    name: z.string().trim().min(1).max(80),
+    password: z.string().min(MIN_PASSWORD_LENGTH).max(MAX_PASSWORD_LENGTH),
+  })
+  .openapi("AcceptInvite");
+
+export const acceptedUserSchema = z
+  .object({ id: z.uuid(), email: z.email(), name: z.string() })
+  .openapi("AcceptedUser");
+```
+
+- [ ] **Step 8: Implement `src/server/invites/service.ts`**
+
+```ts
+import { and, desc, eq, gt, isNull } from "drizzle-orm";
+import { db } from "@/db/client";
+import { invites, user } from "@/db/schema";
+import { env } from "@/lib/env";
+import type { Role } from "@/lib/roles";
+import type { SessionUser } from "@/server/auth/session";
+import { inviteEmail } from "@/server/email/templates";
+import { ApiError } from "@/server/http/errors";
+import { enqueueEmail } from "@/server/jobs/queue";
+import { assertTeamExists } from "@/server/teams/service";
+import { createUserWithPassword } from "@/server/users/credentials";
+import { INVITE_TTL_MS, generateInviteToken, hashInviteToken } from "./token";
+
+type InviteRow = typeof invites.$inferSelect;
+
+function toInviteDto(row: InviteRow, now = new Date()) {
+  return {
+    id: row.id,
+    email: row.email,
+    role: row.role,
+    teamId: row.teamId,
+    expiresAt: row.expiresAt,
+    createdAt: row.createdAt,
+    expired: row.expiresAt <= now,
+  };
+}
+
+async function emailHasAccount(email: string): Promise<boolean> {
+  const [row] = await db.select({ id: user.id }).from(user).where(eq(user.email, email));
+  return Boolean(row);
+}
+
+export async function createInvite(
+  actor: SessionUser,
+  input: { email: string; role: Role; teamId: string | null },
+) {
+  const email = input.email.toLowerCase();
+  if (await emailHasAccount(email)) throw new ApiError("CONFLICT", "A user with this email already exists");
+  if (input.teamId) await assertTeamExists(input.teamId);
+
+  const token = generateInviteToken();
+  const row = await db.transaction(async (tx) => {
+    // Only one pending invite per email: a new invite replaces the old one and its link.
+    await tx.delete(invites).where(and(eq(invites.email, email), isNull(invites.acceptedAt)));
+    const [inserted] = await tx
+      .insert(invites)
+      .values({
+        email,
+        role: input.role,
+        teamId: input.teamId,
+        tokenHash: hashInviteToken(token),
+        expiresAt: new Date(Date.now() + INVITE_TTL_MS),
+        invitedBy: actor.id,
+      })
+      .returning();
+    return inserted;
+  });
+
+  await enqueueEmail(inviteEmail({ to: email, inviterName: actor.name, url: `${env().APP_URL}/invite/${token}` }));
+  return toInviteDto(row);
+}
+
+export async function listPendingInvites() {
+  const rows = await db.select().from(invites).where(isNull(invites.acceptedAt)).orderBy(desc(invites.createdAt));
+  const now = new Date();
+  return rows.map((r) => toInviteDto(r, now));
+}
+
+export async function revokeInvite(id: string): Promise<void> {
+  const deleted = await db
+    .delete(invites)
+    .where(and(eq(invites.id, id), isNull(invites.acceptedAt)))
+    .returning({ id: invites.id });
+  if (deleted.length === 0) throw new ApiError("NOT_FOUND", "Invite not found");
+}
+
+export async function acceptInvite(input: { token: string; name: string; password: string }) {
+  const tokenHash = hashInviteToken(input.token);
+  return db.transaction(async (tx) => {
+    // Claim the invite atomically: a second, concurrent accept finds nothing to update.
+    const [invite] = await tx
+      .update(invites)
+      .set({ acceptedAt: new Date() })
+      .where(and(eq(invites.tokenHash, tokenHash), isNull(invites.acceptedAt), gt(invites.expiresAt, new Date())))
+      .returning();
+    if (!invite) throw new ApiError("NOT_FOUND", "This invite link is invalid or has expired");
+
+    const [existing] = await tx.select({ id: user.id }).from(user).where(eq(user.email, invite.email));
+    if (existing) throw new ApiError("CONFLICT", "A user with this email already exists");
+
+    const created = await createUserWithPassword(tx, {
+      email: invite.email,
+      name: input.name,
+      role: invite.role,
+      teamId: invite.teamId,
+      password: input.password,
+    });
+    return { id: created.id, email: created.email, name: created.name };
+  });
+}
+```
+
+- [ ] **Step 9: Implement `src/app/api/v1/invites/route.ts`**
+
+```ts
+import { handler, json } from "@/server/http/handler";
+import { createInviteBody } from "@/server/invites/schemas";
+import { createInvite, listPendingInvites } from "@/server/invites/service";
+import { assertCan } from "@/server/permissions/permissions";
+
+export const GET = handler({}, async ({ user }) => {
+  assertCan(user, "invites.manage");
+  return json({ invites: await listPendingInvites() });
+});
+
+export const POST = handler({ body: createInviteBody }, async ({ user, body }) => {
+  assertCan(user, "invites.manage");
+  return json({ invite: await createInvite(user, body) }, 201);
+});
+```
+
+- [ ] **Step 10: Implement `src/app/api/v1/invites/[id]/route.ts`**
+
+```ts
+import { handler, noContent } from "@/server/http/handler";
+import { inviteIdParams } from "@/server/invites/schemas";
+import { revokeInvite } from "@/server/invites/service";
+import { assertCan } from "@/server/permissions/permissions";
+
+export const DELETE = handler({ params: inviteIdParams }, async ({ user, params }) => {
+  assertCan(user, "invites.manage");
+  await revokeInvite(params.id);
+  return noContent();
+});
+```
+
+- [ ] **Step 11: Implement `src/server/invites/accept-limiter.ts` and `src/app/api/v1/invites/accept/route.ts`**
+
+The limiter lives outside the route file because Next.js route files may export only HTTP methods and route config.
+
+```ts
+// src/server/invites/accept-limiter.ts
+import { createRateLimiter } from "@/server/http/rate-limit";
+
+/** 10 attempts per IP per 15 minutes. Shared by the route and its tests, which reset it. */
+export const acceptLimiter = createRateLimiter({ max: 10, windowMs: 15 * 60 * 1000 });
+```
+
+```ts
+// src/app/api/v1/invites/accept/route.ts
+import { handler, json } from "@/server/http/handler";
+import { clientIp } from "@/server/http/rate-limit";
+import { acceptLimiter } from "@/server/invites/accept-limiter";
+import { acceptInviteBody } from "@/server/invites/schemas";
+import { acceptInvite } from "@/server/invites/service";
+
+export const POST = handler({ auth: false, body: acceptInviteBody }, async ({ req, body }) => {
+  acceptLimiter.check(clientIp(req));
+  return json({ user: await acceptInvite(body) }, 201);
+});
+```
+
+Note: the limiter runs after body validation, so malformed requests (422) do not count; the test in Step 5 uses well-formed bodies.
+
+- [ ] **Step 12: Run it to verify it passes**
+
+Run: `pnpm test:integration tests/integration/invites.test.ts`
+Expected: 11 passed.
+
+- [ ] **Step 13: Commit**
+
+```bash
+git add src/server/invites/ src/app/api/v1/invites/ tests/unit/invites/ tests/integration/invites.test.ts
+git commit -m 'feat(invites): create, list, revoke and accept email invites'
+```
+
+---
+
+### Task 14: First-admin script
+
+**Files:**
+- Create: `scripts/create-admin.ts`
+
+- [ ] **Step 1: Implement `scripts/create-admin.ts`**
+
+```ts
+import "dotenv/config";
+import { createInterface } from "node:readline/promises";
+import { parseArgs } from "node:util";
+import { eq } from "drizzle-orm";
+import { closeDb, db } from "@/db/client";
+import { user } from "@/db/schema";
+import { MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
+import { createUserWithPassword } from "@/server/users/credentials";
+
+async function main() {
+  const { values } = parseArgs({ options: { email: { type: "string" }, name: { type: "string" } } });
+  if (!values.email || !values.name) {
+    console.error('Usage: pnpm create-admin --email you@company.com --name "Your Name"');
+    process.exit(1);
+  }
+
+  let password = process.env.ADMIN_PASSWORD;
+  if (!password) {
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    password = await rl.question(`Password (min ${MIN_PASSWORD_LENGTH} characters): `);
+    rl.close();
+  }
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    console.error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
+    process.exit(1);
+  }
+
+  const email = values.email.toLowerCase();
+  const [existing] = await db.select({ id: user.id }).from(user).where(eq(user.email, email));
+  if (existing) {
+    console.error(`A user with ${email} already exists.`);
+    process.exit(1);
+  }
+
+  const created = await createUserWithPassword(db, { email, name: values.name, role: "admin", teamId: null, password });
+  console.log(`Created admin ${created.email} (${created.id}).`);
+}
+
+main()
+  .catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  })
+  .finally(() => closeDb());
+```
+
+- [ ] **Step 2: Run it against the dev database**
+
+```bash
+pnpm db:migrate
+ADMIN_PASSWORD='dev-admin-password' pnpm create-admin --email admin@localhost --name "Dev Admin"
+```
+
+Expected: `Created admin admin@localhost (<uuid>).` Running the same command again prints `A user with admin@localhost already exists.` and exits with code 1.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add scripts/create-admin.ts
+git commit -m 'feat(users): create-admin bootstrap script'
+```
+
+---
+
+### Task 15: OpenAPI document, docs page and generated contract
+
+**Files:**
+- Create: `src/server/http/openapi.ts`, `src/server/http/openapi-document.ts`, `src/server/{health,teams,users,projects,invites}/openapi.ts`, `src/app/api/v1/openapi.json/route.ts`, `src/app/api/v1/docs/route.ts`, `scripts/generate-openapi.ts`, `openapi/openapi.json` (generated)
+- Test: `tests/unit/http/openapi-document.test.ts`
+
+- [ ] **Step 1: Write the failing test `tests/unit/http/openapi-document.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { buildOpenApiDocument } from "@/server/http/openapi-document";
+
+describe("OpenAPI document", () => {
+  const doc = buildOpenApiDocument();
+
+  it("is OpenAPI 3.1 with bearer auth", () => {
+    expect(doc.openapi).toBe("3.1.0");
+    expect(doc.components?.securitySchemes?.bearerAuth).toMatchObject({ type: "http", scheme: "bearer" });
+  });
+
+  it("documents every M1 endpoint", () => {
+    const operations = Object.entries(doc.paths ?? {}).flatMap(([path, item]) =>
+      Object.keys(item as object).map((method) => `${method.toUpperCase()} ${path}`),
+    );
+    expect(operations.sort()).toEqual(
+      [
+        "GET /api/v1/health",
+        "GET /api/v1/me",
+        "PATCH /api/v1/me",
+        "GET /api/v1/users",
+        "PATCH /api/v1/users/{id}",
+        "GET /api/v1/teams",
+        "POST /api/v1/teams",
+        "PATCH /api/v1/teams/{id}",
+        "GET /api/v1/projects",
+        "POST /api/v1/projects",
+        "PATCH /api/v1/projects/{id}",
+        "GET /api/v1/invites",
+        "POST /api/v1/invites",
+        "DELETE /api/v1/invites/{id}",
+        "POST /api/v1/invites/accept",
+      ].sort(),
+    );
+  });
+
+  it("documents the shared error body", () => {
+    expect(doc.components?.schemas?.Error).toBeDefined();
+  });
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/http/openapi-document.test.ts`
+Expected: FAIL — cannot resolve `@/server/http/openapi-document`.
+
+- [ ] **Step 3: Implement `src/server/http/openapi.ts`**
+
+```ts
+import { OpenAPIRegistry } from "@asteasolutions/zod-to-openapi";
+import type { z } from "zod";
+import { errorCodes } from "./errors";
+import { z as zod } from "./zod";
+
+export const registry = new OpenAPIRegistry();
+
+registry.registerComponent("securitySchemes", "bearerAuth", {
+  type: "http",
+  scheme: "bearer",
+  description: "Session token from the `set-auth-token` header of POST /api/auth/sign-in/email. Web uses a cookie instead.",
+});
+
+export const errorSchema = registry.register(
+  "Error",
+  zod.object({
+    error: zod.object({
+      code: zod.enum(errorCodes),
+      message: zod.string(),
+      details: zod.record(zod.string(), zod.unknown()),
+    }),
+  }),
+);
+
+const errorDescriptions: Record<number, string> = {
+  401: "Not logged in (UNAUTHENTICATED)",
+  403: "Not allowed (FORBIDDEN)",
+  404: "Not found (NOT_FOUND)",
+  409: "Conflicts with existing data (CONFLICT)",
+  422: "Invalid input (VALIDATION_FAILED)",
+  429: "Too many attempts (RATE_LIMITED)",
+};
+
+type Method = "get" | "post" | "patch" | "put" | "delete";
+
+export function documentRoute(route: {
+  method: Method;
+  path: string;
+  summary: string;
+  tag: string;
+  auth?: boolean;
+  params?: z.ZodObject;
+  query?: z.ZodObject;
+  body?: z.ZodType;
+  response: { status: number; description: string; schema?: z.ZodType };
+  errors: number[];
+}): void {
+  const success = route.response.schema
+    ? {
+        description: route.response.description,
+        content: { "application/json": { schema: route.response.schema } },
+      }
+    : { description: route.response.description };
+
+  registry.registerPath({
+    method: route.method,
+    path: route.path,
+    summary: route.summary,
+    tags: [route.tag],
+    security: route.auth === false ? [] : [{ bearerAuth: [] }],
+    request: {
+      params: route.params,
+      query: route.query,
+      body: route.body ? { content: { "application/json": { schema: route.body } } } : undefined,
+    },
+    responses: {
+      [route.response.status]: success,
+      ...Object.fromEntries(
+        route.errors.map((status) => [
+          status,
+          { description: errorDescriptions[status], content: { "application/json": { schema: errorSchema } } },
+        ]),
+      ),
+    },
+  });
+}
+```
+
+- [ ] **Step 4: Implement `src/server/health/openapi.ts`**
+
+```ts
+import { documentRoute } from "@/server/http/openapi";
+import { z } from "@/server/http/zod";
+
+documentRoute({
+  method: "get",
+  path: "/api/v1/health",
+  summary: "Health check (database reachable)",
+  tag: "System",
+  auth: false,
+  response: { status: 200, description: "OK", schema: z.object({ status: z.literal("ok") }) },
+  errors: [],
+});
+```
+
+- [ ] **Step 5: Implement `src/server/teams/openapi.ts`**
+
+```ts
+import { documentRoute } from "@/server/http/openapi";
+import { z } from "@/server/http/zod";
+import { teamBody, teamIdParams, teamSchema } from "./schemas";
+
+documentRoute({
+  method: "get",
+  path: "/api/v1/teams",
+  summary: "List teams",
+  tag: "Teams",
+  response: { status: 200, description: "Teams", schema: z.object({ teams: z.array(teamSchema) }) },
+  errors: [401],
+});
+
+documentRoute({
+  method: "post",
+  path: "/api/v1/teams",
+  summary: "Create a team (admin)",
+  tag: "Teams",
+  body: teamBody,
+  response: { status: 201, description: "Created", schema: z.object({ team: teamSchema }) },
+  errors: [401, 403, 409, 422],
+});
+
+documentRoute({
+  method: "patch",
+  path: "/api/v1/teams/{id}",
+  summary: "Rename a team (admin)",
+  tag: "Teams",
+  params: teamIdParams,
+  body: teamBody,
+  response: { status: 200, description: "Updated", schema: z.object({ team: teamSchema }) },
+  errors: [401, 403, 404, 409, 422],
+});
+```
+
+- [ ] **Step 6: Implement `src/server/users/openapi.ts`**
+
+```ts
+import { documentRoute } from "@/server/http/openapi";
+import { z } from "@/server/http/zod";
+import { listUsersQuery, updateMeBody, updateUserBody, userIdParams, userSchema } from "./schemas";
+
+documentRoute({
+  method: "get",
+  path: "/api/v1/me",
+  summary: "The logged-in user",
+  tag: "Users",
+  response: { status: 200, description: "Current user", schema: z.object({ user: userSchema }) },
+  errors: [401],
+});
+
+documentRoute({
+  method: "patch",
+  path: "/api/v1/me",
+  summary: "Update own name or time zone",
+  tag: "Users",
+  body: updateMeBody,
+  response: { status: 200, description: "Updated", schema: z.object({ user: userSchema }) },
+  errors: [401, 422],
+});
+
+documentRoute({
+  method: "get",
+  path: "/api/v1/users",
+  summary: "List users (includeInactive=true is admin only)",
+  tag: "Users",
+  query: listUsersQuery,
+  response: { status: 200, description: "Users", schema: z.object({ users: z.array(userSchema) }) },
+  errors: [401, 403],
+});
+
+documentRoute({
+  method: "patch",
+  path: "/api/v1/users/{id}",
+  summary: "Change a user's name, role, team or active status (admin)",
+  tag: "Users",
+  params: userIdParams,
+  body: updateUserBody,
+  response: { status: 200, description: "Updated", schema: z.object({ user: userSchema }) },
+  errors: [401, 403, 404, 409, 422],
+});
+```
+
+- [ ] **Step 7: Implement `src/server/projects/openapi.ts`**
+
+```ts
+import { documentRoute } from "@/server/http/openapi";
+import { z } from "@/server/http/zod";
+import { createProjectBody, listProjectsQuery, projectIdParams, projectSchema, updateProjectBody } from "./schemas";
+
+documentRoute({
+  method: "get",
+  path: "/api/v1/projects",
+  summary: "List client projects",
+  tag: "Projects",
+  query: listProjectsQuery,
+  response: { status: 200, description: "Projects", schema: z.object({ projects: z.array(projectSchema) }) },
+  errors: [401],
+});
+
+documentRoute({
+  method: "post",
+  path: "/api/v1/projects",
+  summary: "Create a client project (admin)",
+  tag: "Projects",
+  body: createProjectBody,
+  response: { status: 201, description: "Created", schema: z.object({ project: projectSchema }) },
+  errors: [401, 403, 422],
+});
+
+documentRoute({
+  method: "patch",
+  path: "/api/v1/projects/{id}",
+  summary: "Update or archive a client project (admin)",
+  tag: "Projects",
+  params: projectIdParams,
+  body: updateProjectBody,
+  response: { status: 200, description: "Updated", schema: z.object({ project: projectSchema }) },
+  errors: [401, 403, 404, 422],
+});
+```
+
+- [ ] **Step 8: Implement `src/server/invites/openapi.ts`**
+
+```ts
+import { documentRoute } from "@/server/http/openapi";
+import { z } from "@/server/http/zod";
+import { acceptInviteBody, acceptedUserSchema, createInviteBody, inviteIdParams, inviteSchema } from "./schemas";
+
+documentRoute({
+  method: "get",
+  path: "/api/v1/invites",
+  summary: "List pending invites (admin)",
+  tag: "Invites",
+  response: { status: 200, description: "Pending invites", schema: z.object({ invites: z.array(inviteSchema) }) },
+  errors: [401, 403],
+});
+
+documentRoute({
+  method: "post",
+  path: "/api/v1/invites",
+  summary: "Invite someone by email (admin). Replaces any pending invite for that email.",
+  tag: "Invites",
+  body: createInviteBody,
+  response: { status: 201, description: "Invite created and emailed", schema: z.object({ invite: inviteSchema }) },
+  errors: [401, 403, 409, 422],
+});
+
+documentRoute({
+  method: "delete",
+  path: "/api/v1/invites/{id}",
+  summary: "Revoke a pending invite (admin)",
+  tag: "Invites",
+  params: inviteIdParams,
+  response: { status: 204, description: "Revoked" },
+  errors: [401, 403, 404],
+});
+
+documentRoute({
+  method: "post",
+  path: "/api/v1/invites/accept",
+  summary: "Accept an invite and create the account (public). Then sign in normally.",
+  tag: "Invites",
+  auth: false,
+  body: acceptInviteBody,
+  response: { status: 201, description: "Account created", schema: z.object({ user: acceptedUserSchema }) },
+  errors: [404, 409, 422, 429],
+});
+```
+
+- [ ] **Step 9: Implement `src/server/http/openapi-document.ts`**
+
+```ts
+import { OpenApiGeneratorV31 } from "@asteasolutions/zod-to-openapi";
+import "@/server/health/openapi";
+import "@/server/teams/openapi";
+import "@/server/users/openapi";
+import "@/server/projects/openapi";
+import "@/server/invites/openapi";
+import { registry } from "./openapi";
+
+export function buildOpenApiDocument() {
+  return new OpenApiGeneratorV31(registry.definitions).generateDocument({
+    openapi: "3.1.0",
+    info: {
+      title: "Team Board API",
+      version: "1.0.0",
+      description: "Staff board API used by the web app and the Flutter apps. See docs/api-guide.md.",
+    },
+  });
+}
+```
+
+- [ ] **Step 10: Run the unit test to verify it passes**
+
+Run: `pnpm test:unit tests/unit/http/openapi-document.test.ts`
+Expected: 3 passed.
+
+- [ ] **Step 11: Create `src/app/api/v1/openapi.json/route.ts`**
+
+```ts
+import { buildOpenApiDocument } from "@/server/http/openapi-document";
+
+export const GET = () => Response.json(buildOpenApiDocument());
+```
+
+- [ ] **Step 12: Create `src/app/api/v1/docs/route.ts`**
+
+```ts
+const html = `<!doctype html>
+<html>
+  <head>
+    <title>Team Board API</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <script id="api-reference" data-url="/api/v1/openapi.json"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+  </body>
+</html>`;
+
+export const GET = () => new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+```
+
+- [ ] **Step 13: Create `scripts/generate-openapi.ts`**
+
+```ts
+import { mkdirSync, writeFileSync } from "node:fs";
+import { buildOpenApiDocument } from "@/server/http/openapi-document";
+
+mkdirSync("openapi", { recursive: true });
+writeFileSync("openapi/openapi.json", `${JSON.stringify(buildOpenApiDocument(), null, 2)}\n`);
+console.log("wrote openapi/openapi.json");
+```
+
+- [ ] **Step 14: Generate the contract and view the docs**
+
+```bash
+pnpm openapi:generate
+pnpm dev
+```
+
+Expected: `openapi/openapi.json` exists. `http://localhost:3000/api/v1/docs` shows the API reference with Teams, Users, Projects, Invites and System sections.
+
+- [ ] **Step 15: Commit**
+
+```bash
+git add src/server/http/openapi.ts src/server/http/openapi-document.ts src/server/*/openapi.ts \
+  src/app/api/v1/openapi.json/ src/app/api/v1/docs/ scripts/generate-openapi.ts openapi/ \
+  tests/unit/http/openapi-document.test.ts
+git commit -m 'feat(api): openapi document, docs page and generated contract'
+```
+
+---
+
+### Task 16: Web — shared UI, auth client and auth pages
+
+**Files:**
+- Create: `src/lib/auth-client.ts`, `src/lib/api-client.ts`, `src/components/ui.tsx`, `src/app/login/page.tsx`, `src/app/forgot-password/page.tsx`, `src/app/reset-password/page.tsx`, `src/app/invite/[token]/page.tsx`
+- Modify: `src/app/layout.tsx` (title), delete `src/app/page.tsx` (replaced by `(app)/page.tsx` in Task 17)
+
+These pages are covered by the Playwright test in Task 18.
+
+- [ ] **Step 1: Create `src/lib/auth-client.ts`**
+
+```ts
+import { createAuthClient } from "better-auth/react";
+
+export const authClient = createAuthClient();
+```
+
+- [ ] **Step 2: Create `src/lib/api-client.ts`**
+
+```ts
+export class ApiClientError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly details: Record<string, unknown>,
+  ) {
+    super(message);
+  }
+}
+
+/** Browser-side call to /api/v1 with the session cookie. Throws ApiClientError on non-2xx. */
+export async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+  const hasBody = init.body !== undefined;
+  const res = await fetch(`/api/v1${path}`, {
+    method: init.method ?? "GET",
+    headers: hasBody ? { "content-type": "application/json" } : undefined,
+    body: hasBody ? JSON.stringify(init.body) : undefined,
+    credentials: "same-origin",
+  });
+  if (res.status === 204) return undefined as T;
+  const data = await res.json();
+  if (!res.ok) {
+    throw new ApiClientError(
+      data?.error?.code ?? "INTERNAL",
+      data?.error?.message ?? "Request failed",
+      data?.error?.details ?? {},
+    );
+  }
+  return data as T;
+}
+
+/** First field-level message from a VALIDATION_FAILED error, else the error message. */
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiClientError) {
+    const issues = err.details.issues as { message: string }[] | undefined;
+    return issues?.[0]?.message ?? err.message;
+  }
+  return "Something went wrong. Try again.";
+}
+```
+
+- [ ] **Step 3: Create `src/components/ui.tsx`**
+
+```tsx
+"use client";
+
+import { useId } from "react";
+
+export const buttonClass =
+  "inline-flex items-center justify-center rounded-md bg-gray-900 px-4 py-2 text-sm font-medium text-white hover:bg-gray-700 disabled:opacity-50";
+export const secondaryButtonClass =
+  "inline-flex items-center justify-center rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm hover:bg-gray-50 disabled:opacity-50";
+const inputClass = "w-full rounded-md border border-gray-300 px-3 py-2 text-sm";
+
+export function AuthCard({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-gray-50 p-4">
+      <div className="w-full max-w-sm space-y-6 rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
+        <h1 className="text-xl font-semibold">{title}</h1>
+        {children}
+      </div>
+    </main>
+  );
+}
+
+export function Field({ label, ...props }: { label: string } & React.InputHTMLAttributes<HTMLInputElement>) {
+  const id = useId();
+  return (
+    <div className="space-y-1">
+      <label htmlFor={id} className="block text-sm font-medium">
+        {label}
+      </label>
+      <input id={id} className={inputClass} {...props} />
+    </div>
+  );
+}
+
+export function SelectField({
+  label,
+  children,
+  ...props
+}: { label: string } & React.SelectHTMLAttributes<HTMLSelectElement>) {
+  const id = useId();
+  return (
+    <div className="space-y-1">
+      <label htmlFor={id} className="block text-sm font-medium">
+        {label}
+      </label>
+      <select id={id} className={inputClass} {...props}>
+        {children}
+      </select>
+    </div>
+  );
+}
+
+export function ErrorText({ children }: { children: React.ReactNode }) {
+  if (!children) return null;
+  return (
+    <p role="alert" className="text-sm text-red-600">
+      {children}
+    </p>
+  );
+}
+```
+
+- [ ] **Step 4: Create `src/app/login/page.tsx`**
+
+```tsx
+"use client";
+
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
+import { AuthCard, ErrorText, Field, buttonClass } from "@/components/ui";
+import { authClient } from "@/lib/auth-client";
+
+export default function LoginPage() {
+  return (
+    <Suspense>
+      <LoginForm />
+    </Suspense>
+  );
+}
+
+function LoginForm() {
+  const router = useRouter();
+  const params = useSearchParams();
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+
+  async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setPending(true);
+    setError(null);
+    const form = new FormData(event.currentTarget);
+    const { error } = await authClient.signIn.email({
+      email: String(form.get("email")),
+      password: String(form.get("password")),
+    });
+    setPending(false);
+    if (error) {
+      setError(error.status === 429 ? "Too many attempts. Wait a minute and try again." : "Email or password is incorrect.");
+      return;
+    }
+    router.push("/");
+    router.refresh();
+  }
+
+  return (
+    <AuthCard title="Log in to Team Board">
+      {params.get("reset") === "1" && (
+        <p className="text-sm text-green-700">Password changed. Log in with your new password.</p>
+      )}
+      <form onSubmit={onSubmit} className="space-y-4">
+        <Field label="Email" name="email" type="email" autoComplete="email" required />
+        <Field label="Password" name="password" type="password" autoComplete="current-password" required />
+        <ErrorText>{error}</ErrorText>
+        <button type="submit" disabled={pending} className={`${buttonClass} w-full`}>
+          Log in
+        </button>
+      </form>
+      <Link href="/forgot-password" className="block text-sm text-gray-600 underline">
+        Forgot password?
+      </Link>
+    </AuthCard>
+  );
+}
+```
+
+- [ ] **Step 5: Create `src/app/forgot-password/page.tsx`**
+
+```tsx
+"use client";
+
+import Link from "next/link";
+import { useState } from "react";
+import { AuthCard, Field, buttonClass } from "@/components/ui";
+import { authClient } from "@/lib/auth-client";
+
+export default function ForgotPasswordPage() {
+  const [sent, setSent] = useState(false);
+  const [pending, setPending] = useState(false);
+
+  async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setPending(true);
+    const email = String(new FormData(event.currentTarget).get("email"));
+    // Always show the same message, whether or not the email has an account.
+    await authClient.requestPasswordReset({ email, redirectTo: "/reset-password" });
+    setPending(false);
+    setSent(true);
+  }
+
+  return (
+    <AuthCard title="Reset your password">
+      {sent ? (
+        <p className="text-sm">If that email has an account, we've sent a reset link. It expires in 1 hour.</p>
+      ) : (
+        <form onSubmit={onSubmit} className="space-y-4">
+          <Field label="Email" name="email" type="email" autoComplete="email" required />
+          <button type="submit" disabled={pending} className={`${buttonClass} w-full`}>
+            Send reset link
+          </button>
+        </form>
+      )}
+      <Link href="/login" className="block text-sm text-gray-600 underline">
+        Back to log in
+      </Link>
+    </AuthCard>
+  );
+}
+```
+
+- [ ] **Step 6: Create `src/app/reset-password/page.tsx`**
+
+```tsx
+"use client";
+
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
+import { AuthCard, ErrorText, Field, buttonClass } from "@/components/ui";
+import { authClient } from "@/lib/auth-client";
+import { MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
+
+export default function ResetPasswordPage() {
+  return (
+    <Suspense>
+      <ResetForm />
+    </Suspense>
+  );
+}
+
+function ResetForm() {
+  const router = useRouter();
+  const params = useSearchParams();
+  const token = params.get("token");
+  const [error, setError] = useState<string | null>(
+    params.get("error") ? "This reset link is invalid or has expired." : null,
+  );
+  const [pending, setPending] = useState(false);
+
+  async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const password = String(form.get("password"));
+    if (password !== String(form.get("confirm"))) {
+      setError("The passwords don't match.");
+      return;
+    }
+    setPending(true);
+    setError(null);
+    const { error } = await authClient.resetPassword({ newPassword: password, token: token ?? "" });
+    setPending(false);
+    if (error) {
+      setError("This reset link is invalid or has expired.");
+      return;
+    }
+    router.push("/login?reset=1");
+  }
+
+  if (!token) {
+    return (
+      <AuthCard title="Reset your password">
+        <ErrorText>{error ?? "This reset link is invalid or has expired."}</ErrorText>
+        <Link href="/forgot-password" className="block text-sm underline">
+          Request a new link
+        </Link>
+      </AuthCard>
+    );
+  }
+
+  return (
+    <AuthCard title="Choose a new password">
+      <form onSubmit={onSubmit} className="space-y-4">
+        <Field label="New password" name="password" type="password" minLength={MIN_PASSWORD_LENGTH} autoComplete="new-password" required />
+        <Field label="Confirm password" name="confirm" type="password" minLength={MIN_PASSWORD_LENGTH} autoComplete="new-password" required />
+        <ErrorText>{error}</ErrorText>
+        <button type="submit" disabled={pending} className={`${buttonClass} w-full`}>
+          Save password
+        </button>
+      </form>
+    </AuthCard>
+  );
+}
+```
+
+- [ ] **Step 7: Create `src/app/invite/[token]/page.tsx`**
+
+```tsx
+"use client";
+
+import { useParams, useRouter } from "next/navigation";
+import { useState } from "react";
+import { AuthCard, ErrorText, Field, buttonClass } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api-client";
+import { authClient } from "@/lib/auth-client";
+import { MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
+
+export default function AcceptInvitePage() {
+  const { token } = useParams<{ token: string }>();
+  const router = useRouter();
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+
+  async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const name = String(form.get("name"));
+    const password = String(form.get("password"));
+    if (password !== String(form.get("confirm"))) {
+      setError("The passwords don't match.");
+      return;
+    }
+    setPending(true);
+    setError(null);
+    try {
+      const { user } = await api<{ user: { email: string } }>("/invites/accept", {
+        method: "POST",
+        body: { token, name, password },
+      });
+      const { error } = await authClient.signIn.email({ email: user.email, password });
+      if (error) throw new Error("sign-in failed");
+      router.push("/");
+      router.refresh();
+    } catch (err) {
+      setPending(false);
+      setError(errorMessage(err));
+    }
+  }
+
+  return (
+    <AuthCard title="Create your Team Board account">
+      <form onSubmit={onSubmit} className="space-y-4">
+        <Field label="Your name" name="name" autoComplete="name" required />
+        <Field label="Password" name="password" type="password" minLength={MIN_PASSWORD_LENGTH} autoComplete="new-password" required />
+        <Field label="Confirm password" name="confirm" type="password" minLength={MIN_PASSWORD_LENGTH} autoComplete="new-password" required />
+        <p className="text-xs text-gray-500">At least {MIN_PASSWORD_LENGTH} characters.</p>
+        <ErrorText>{error}</ErrorText>
+        <button type="submit" disabled={pending} className={`${buttonClass} w-full`}>
+          Create account
+        </button>
+      </form>
+    </AuthCard>
+  );
+}
+```
+
+- [ ] **Step 8: Set the app title in `src/app/layout.tsx`**
+
+Replace the scaffold's `metadata` export with:
+
+```tsx
+export const metadata: Metadata = {
+  title: "Team Board",
+  description: "Team Board",
+};
+```
+
+- [ ] **Step 9: Remove the starter home page**
+
+```bash
+git rm src/app/page.tsx
+```
+
+- [ ] **Step 10: Type-check and lint**
+
+Run: `pnpm typecheck && pnpm lint`
+Expected: no errors. (The home route `/` returns 404 until Task 17.)
+
+- [ ] **Step 11: Commit**
+
+```bash
+git add src/lib/auth-client.ts src/lib/api-client.ts src/components/ui.tsx src/app/login/ \
+  src/app/forgot-password/ src/app/reset-password/ src/app/invite/ src/app/layout.tsx
+git commit -m 'feat(web): login, password reset and invite acceptance pages'
+```
+
+---
+
+### Task 17: Web — app shell, home and admin pages
+
+**Files:**
+- Create: `src/app/(app)/layout.tsx`, `src/app/(app)/page.tsx`, `src/app/(app)/sign-out-button.tsx`, `src/app/(app)/admin/layout.tsx`, `src/app/(app)/admin/users/{page,invite-form,pending-invites,users-table}.tsx`, `src/app/(app)/admin/teams/{page,teams-manager}.tsx`, `src/app/(app)/admin/projects/{page,projects-manager}.tsx`
+
+Server components read through the service functions; every change goes through `/api/v1` from client components, then `router.refresh()` re-renders the page.
+
+- [ ] **Step 1: Create `src/app/(app)/sign-out-button.tsx`**
+
+```tsx
+"use client";
+
+import { useRouter } from "next/navigation";
+import { secondaryButtonClass } from "@/components/ui";
+import { authClient } from "@/lib/auth-client";
+
+export function SignOutButton() {
+  const router = useRouter();
+  return (
+    <button
+      type="button"
+      className={secondaryButtonClass}
+      onClick={async () => {
+        await authClient.signOut();
+        router.push("/login");
+        router.refresh();
+      }}
+    >
+      Log out
+    </button>
+  );
+}
+```
+
+- [ ] **Step 2: Create `src/app/(app)/layout.tsx`**
+
+```tsx
+import Link from "next/link";
+import { headers } from "next/headers";
+import { redirect } from "next/navigation";
+import { getSessionUser } from "@/server/auth/session";
+import { SignOutButton } from "./sign-out-button";
+
+export default async function AppLayout({ children }: { children: React.ReactNode }) {
+  const user = await getSessionUser(await headers());
+  if (!user) redirect("/login");
+
+  return (
+    <div className="min-h-screen bg-gray-50">
+      <header className="flex items-center justify-between border-b border-gray-200 bg-white px-6 py-3">
+        <nav className="flex items-center gap-4 text-sm">
+          <Link href="/" className="font-semibold">
+            Team Board
+          </Link>
+          {user.role === "admin" && (
+            <>
+              <Link href="/admin/users">Users</Link>
+              <Link href="/admin/teams">Teams</Link>
+              <Link href="/admin/projects">Projects</Link>
+            </>
+          )}
+        </nav>
+        <div className="flex items-center gap-3 text-sm">
+          <span>{user.name}</span>
+          <SignOutButton />
+        </div>
+      </header>
+      <main className="mx-auto max-w-5xl p-6">{children}</main>
+    </div>
+  );
+}
+```
+
+- [ ] **Step 3: Create `src/app/(app)/page.tsx`**
+
+```tsx
+import { headers } from "next/headers";
+import { roleLabels } from "@/lib/roles";
+import { getSessionUser } from "@/server/auth/session";
+import { listTeams } from "@/server/teams/service";
+
+export default async function HomePage() {
+  const user = (await getSessionUser(await headers()))!;
+  const team = user.teamId ? (await listTeams()).find((t) => t.id === user.teamId) : undefined;
+
+  return (
+    <div className="space-y-4">
+      <h1 className="text-2xl font-semibold">Welcome, {user.name}</h1>
+      <p className="text-sm text-gray-600">
+        {roleLabels[user.role]}
+        {team ? ` · ${team.name}` : ""}
+      </p>
+      <section className="rounded-lg border border-dashed border-gray-300 bg-white p-6 text-sm text-gray-600">
+        Your team boards and the cards assigned to you will appear here.
+      </section>
+    </div>
+  );
+}
+```
+
+- [ ] **Step 4: Create `src/app/(app)/admin/layout.tsx`**
+
+```tsx
+import { headers } from "next/headers";
+import { redirect } from "next/navigation";
+import { getSessionUser } from "@/server/auth/session";
+
+export default async function AdminLayout({ children }: { children: React.ReactNode }) {
+  const user = await getSessionUser(await headers());
+  if (user?.role !== "admin") redirect("/");
+  return <>{children}</>;
+}
+```
+
+- [ ] **Step 5: Create `src/app/(app)/admin/users/invite-form.tsx`**
+
+```tsx
+"use client";
+
+import { useRouter } from "next/navigation";
+import { useState } from "react";
+import { ErrorText, Field, SelectField, buttonClass } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api-client";
+import { type Role, roleLabels, roleRequiresTeam, roles } from "@/lib/roles";
+
+export function InviteForm({ teams }: { teams: { id: string; name: string }[] }) {
+  const router = useRouter();
+  const [role, setRole] = useState<Role>("member");
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+
+  async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
+    const teamId = String(form.get("teamId") ?? "");
+    setPending(true);
+    setError(null);
+    try {
+      await api("/invites", {
+        method: "POST",
+        body: { email: String(form.get("email")), role, teamId: teamId || null },
+      });
+      formElement.reset();
+      setRole("member");
+      router.refresh();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <form
+      aria-label="Invite someone"
+      onSubmit={onSubmit}
+      className="grid gap-4 rounded-lg border border-gray-200 bg-white p-4 sm:grid-cols-4 sm:items-end"
+    >
+      <Field label="Email" name="email" type="email" required />
+      <SelectField label="Role" name="role" value={role} onChange={(e) => setRole(e.target.value as Role)}>
+        {roles.map((r) => (
+          <option key={r} value={r}>
+            {roleLabels[r]}
+          </option>
+        ))}
+      </SelectField>
+      <SelectField label="Team" name="teamId" required={roleRequiresTeam(role)} defaultValue="">
+        <option value="">{roleRequiresTeam(role) ? "Choose a team" : "No team"}</option>
+        {teams.map((t) => (
+          <option key={t.id} value={t.id}>
+            {t.name}
+          </option>
+        ))}
+      </SelectField>
+      <button type="submit" disabled={pending} className={buttonClass}>
+        Send invite
+      </button>
+      <div className="sm:col-span-4">
+        <ErrorText>{error}</ErrorText>
+      </div>
+    </form>
+  );
+}
+```
+
+- [ ] **Step 6: Create `src/app/(app)/admin/users/pending-invites.tsx`**
+
+```tsx
+"use client";
+
+import { useRouter } from "next/navigation";
+import { useState } from "react";
+import { ErrorText, secondaryButtonClass } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api-client";
+import { type Role, roleLabels } from "@/lib/roles";
+
+type Invite = { id: string; email: string; role: Role; expiresAt: Date | string; expired: boolean };
+
+export function PendingInvites({ invites }: { invites: Invite[] }) {
+  const router = useRouter();
+  const [error, setError] = useState<string | null>(null);
+
+  if (invites.length === 0) return null;
+
+  async function revoke(id: string) {
+    setError(null);
+    try {
+      await api(`/invites/${id}`, { method: "DELETE" });
+      router.refresh();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  return (
+    <section className="space-y-2">
+      <h2 className="text-lg font-semibold">Pending invites</h2>
+      <ErrorText>{error}</ErrorText>
+      <ul className="divide-y divide-gray-200 rounded-lg border border-gray-200 bg-white">
+        {invites.map((invite) => (
+          <li key={invite.id} className="flex items-center justify-between gap-4 px-4 py-2 text-sm">
+            <span>{invite.email}</span>
+            <span className="text-gray-600">{roleLabels[invite.role]}</span>
+            <span className={invite.expired ? "text-red-600" : "text-gray-600"}>
+              {invite.expired ? "Expired" : `Expires ${new Date(invite.expiresAt).toLocaleDateString()}`}
+            </span>
+            <button type="button" className={secondaryButtonClass} onClick={() => revoke(invite.id)}>
+              Revoke
+            </button>
+          </li>
+        ))}
+      </ul>
+      <p className="text-xs text-gray-500">To resend an invite, invite the same email again.</p>
+    </section>
+  );
+}
+```
+
+- [ ] **Step 7: Create `src/app/(app)/admin/users/users-table.tsx`**
+
+```tsx
+"use client";
+
+import { useRouter } from "next/navigation";
+import { useState } from "react";
+import { ErrorText, secondaryButtonClass } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api-client";
+import { type Role, roleLabels, roles } from "@/lib/roles";
+
+type User = { id: string; name: string; email: string; role: Role; teamId: string | null; active: boolean };
+type Team = { id: string; name: string };
+
+export function UsersTable({ users, teams, currentUserId }: { users: User[]; teams: Team[]; currentUserId: string }) {
+  const router = useRouter();
+  const [error, setError] = useState<string | null>(null);
+
+  async function update(id: string, body: Partial<Pick<User, "role" | "teamId" | "active">>) {
+    setError(null);
+    try {
+      await api(`/users/${id}`, { method: "PATCH", body });
+      router.refresh();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  return (
+    <section className="space-y-2">
+      <h2 className="text-lg font-semibold">People</h2>
+      <ErrorText>{error}</ErrorText>
+      <table className="w-full overflow-hidden rounded-lg border border-gray-200 bg-white text-sm">
+        <thead className="bg-gray-50 text-left">
+          <tr>
+            <th className="px-4 py-2">Name</th>
+            <th className="px-4 py-2">Email</th>
+            <th className="px-4 py-2">Role</th>
+            <th className="px-4 py-2">Team</th>
+            <th className="px-4 py-2">Status</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-gray-200">
+          {users.map((u) => {
+            const isSelf = u.id === currentUserId;
+            return (
+              <tr key={u.id} className={u.active ? "" : "text-gray-400"}>
+                <td className="px-4 py-2">{u.name}</td>
+                <td className="px-4 py-2">{u.email}</td>
+                <td className="px-4 py-2">
+                  <select
+                    aria-label={`Role for ${u.name}`}
+                    value={u.role}
+                    disabled={isSelf}
+                    onChange={(e) => update(u.id, { role: e.target.value as Role })}
+                    className="rounded border border-gray-300 px-2 py-1"
+                  >
+                    {roles.map((r) => (
+                      <option key={r} value={r}>
+                        {roleLabels[r]}
+                      </option>
+                    ))}
+                  </select>
+                </td>
+                <td className="px-4 py-2">
+                  <select
+                    aria-label={`Team for ${u.name}`}
+                    value={u.teamId ?? ""}
+                    onChange={(e) => update(u.id, { teamId: e.target.value || null })}
+                    className="rounded border border-gray-300 px-2 py-1"
+                  >
+                    <option value="">No team</option>
+                    {teams.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </td>
+                <td className="px-4 py-2">
+                  {isSelf ? (
+                    "You"
+                  ) : (
+                    <button
+                      type="button"
+                      className={secondaryButtonClass}
+                      onClick={() => update(u.id, { active: !u.active })}
+                    >
+                      {u.active ? "Deactivate" : "Reactivate"}
+                    </button>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+```
+
+- [ ] **Step 8: Create `src/app/(app)/admin/users/page.tsx`**
+
+```tsx
+import { headers } from "next/headers";
+import { getSessionUser } from "@/server/auth/session";
+import { listPendingInvites } from "@/server/invites/service";
+import { listTeams } from "@/server/teams/service";
+import { listUsers } from "@/server/users/service";
+import { InviteForm } from "./invite-form";
+import { PendingInvites } from "./pending-invites";
+import { UsersTable } from "./users-table";
+
+export default async function UsersPage() {
+  const me = (await getSessionUser(await headers()))!;
+  const [users, invites, teams] = await Promise.all([
+    listUsers({ includeInactive: true }),
+    listPendingInvites(),
+    listTeams(),
+  ]);
+
+  return (
+    <div className="space-y-8">
+      <h1 className="text-2xl font-semibold">Users</h1>
+      <InviteForm teams={teams} />
+      <PendingInvites invites={invites} />
+      <UsersTable users={users} teams={teams} currentUserId={me.id} />
+    </div>
+  );
+}
+```
+
+- [ ] **Step 9: Create `src/app/(app)/admin/teams/teams-manager.tsx`**
+
+```tsx
+"use client";
+
+import { useRouter } from "next/navigation";
+import { useState } from "react";
+import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api-client";
+
+type Team = { id: string; name: string };
+
+export function TeamsManager({ teams }: { teams: Team[] }) {
+  const router = useRouter();
+  const [error, setError] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+
+  async function run(action: () => Promise<unknown>) {
+    setError(null);
+    try {
+      await action();
+      setEditingId(null);
+      router.refresh();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <form
+        aria-label="Create team"
+        className="flex items-end gap-3 rounded-lg border border-gray-200 bg-white p-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const formElement = event.currentTarget;
+          const name = String(new FormData(formElement).get("name"));
+          void run(async () => {
+            await api("/teams", { method: "POST", body: { name } });
+            formElement.reset();
+          });
+        }}
+      >
+        <div className="flex-1">
+          <Field label="New team name" name="name" required maxLength={60} />
+        </div>
+        <button type="submit" className={buttonClass}>
+          Create team
+        </button>
+      </form>
+      <ErrorText>{error}</ErrorText>
+      <ul className="divide-y divide-gray-200 rounded-lg border border-gray-200 bg-white">
+        {teams.map((team) => (
+          <li key={team.id} className="flex items-center justify-between gap-3 px-4 py-2 text-sm">
+            {editingId === team.id ? (
+              <form
+                className="flex flex-1 gap-2"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const name = String(new FormData(event.currentTarget).get("name"));
+                  void run(() => api(`/teams/${team.id}`, { method: "PATCH", body: { name } }));
+                }}
+              >
+                <input
+                  name="name"
+                  aria-label={`New name for ${team.name}`}
+                  defaultValue={team.name}
+                  maxLength={60}
+                  required
+                  className="flex-1 rounded border border-gray-300 px-2 py-1"
+                />
+                <button type="submit" className={secondaryButtonClass}>
+                  Save
+                </button>
+                <button type="button" className={secondaryButtonClass} onClick={() => setEditingId(null)}>
+                  Cancel
+                </button>
+              </form>
+            ) : (
+              <>
+                <span>{team.name}</span>
+                <button type="button" className={secondaryButtonClass} onClick={() => setEditingId(team.id)}>
+                  Rename
+                </button>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+```
+
+- [ ] **Step 10: Create `src/app/(app)/admin/teams/page.tsx`**
+
+```tsx
+import { listTeams } from "@/server/teams/service";
+import { TeamsManager } from "./teams-manager";
+
+export default async function TeamsPage() {
+  const teams = await listTeams();
+  return (
+    <div className="space-y-6">
+      <h1 className="text-2xl font-semibold">Teams</h1>
+      <TeamsManager teams={teams} />
+    </div>
+  );
+}
+```
+
+- [ ] **Step 11: Create `src/app/(app)/admin/projects/projects-manager.tsx`**
+
+```tsx
+"use client";
+
+import { useRouter } from "next/navigation";
+import { useState } from "react";
+import { ErrorText, Field, SelectField, buttonClass, secondaryButtonClass } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api-client";
+
+type Project = {
+  id: string;
+  name: string;
+  clientName: string;
+  teamId: string;
+  defaultAssigneeId: string | null;
+  archivedAt: Date | string | null;
+};
+type Option = { id: string; name: string };
+
+export function ProjectsManager({ projects, teams, users }: { projects: Project[]; teams: Option[]; users: Option[] }) {
+  const router = useRouter();
+  const [error, setError] = useState<string | null>(null);
+  const teamName = (id: string) => teams.find((t) => t.id === id)?.name ?? "—";
+
+  async function run(action: () => Promise<unknown>) {
+    setError(null);
+    try {
+      await action();
+      router.refresh();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <form
+        aria-label="Create project"
+        className="grid gap-4 rounded-lg border border-gray-200 bg-white p-4 sm:grid-cols-5 sm:items-end"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const formElement = event.currentTarget;
+          const form = new FormData(formElement);
+          const defaultAssigneeId = String(form.get("defaultAssigneeId") ?? "");
+          void run(async () => {
+            await api("/projects", {
+              method: "POST",
+              body: {
+                name: String(form.get("name")),
+                clientName: String(form.get("clientName")),
+                teamId: String(form.get("teamId")),
+                defaultAssigneeId: defaultAssigneeId || null,
+              },
+            });
+            formElement.reset();
+          });
+        }}
+      >
+        <Field label="Project name" name="name" required maxLength={100} />
+        <Field label="Client" name="clientName" required maxLength={100} />
+        <SelectField label="Team" name="teamId" required defaultValue="">
+          <option value="" disabled>
+            Choose a team
+          </option>
+          {teams.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.name}
+            </option>
+          ))}
+        </SelectField>
+        <SelectField label="Default assignee" name="defaultAssigneeId" defaultValue="">
+          <option value="">Nobody</option>
+          {users.map((u) => (
+            <option key={u.id} value={u.id}>
+              {u.name}
+            </option>
+          ))}
+        </SelectField>
+        <button type="submit" className={buttonClass}>
+          Create project
+        </button>
+      </form>
+      <ErrorText>{error}</ErrorText>
+      <table className="w-full overflow-hidden rounded-lg border border-gray-200 bg-white text-sm">
+        <thead className="bg-gray-50 text-left">
+          <tr>
+            <th className="px-4 py-2">Client</th>
+            <th className="px-4 py-2">Project</th>
+            <th className="px-4 py-2">Team</th>
+            <th className="px-4 py-2">Default assignee</th>
+            <th className="px-4 py-2" />
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-gray-200">
+          {projects.map((p) => (
+            <tr key={p.id} className={p.archivedAt ? "text-gray-400" : ""}>
+              <td className="px-4 py-2">{p.clientName}</td>
+              <td className="px-4 py-2">{p.name}</td>
+              <td className="px-4 py-2">{teamName(p.teamId)}</td>
+              <td className="px-4 py-2">
+                <select
+                  aria-label={`Default assignee for ${p.name}`}
+                  value={p.defaultAssigneeId ?? ""}
+                  onChange={(e) =>
+                    run(() => api(`/projects/${p.id}`, { method: "PATCH", body: { defaultAssigneeId: e.target.value || null } }))
+                  }
+                  className="rounded border border-gray-300 px-2 py-1"
+                >
+                  <option value="">Nobody</option>
+                  {users.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name}
+                    </option>
+                  ))}
+                </select>
+              </td>
+              <td className="px-4 py-2 text-right">
+                <button
+                  type="button"
+                  className={secondaryButtonClass}
+                  onClick={() => run(() => api(`/projects/${p.id}`, { method: "PATCH", body: { archived: !p.archivedAt } }))}
+                >
+                  {p.archivedAt ? "Restore" : "Archive"}
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+```
+
+- [ ] **Step 12: Create `src/app/(app)/admin/projects/page.tsx`**
+
+```tsx
+import { listProjects } from "@/server/projects/service";
+import { listTeams } from "@/server/teams/service";
+import { listUsers } from "@/server/users/service";
+import { ProjectsManager } from "./projects-manager";
+
+export default async function ProjectsPage() {
+  const [projects, teams, users] = await Promise.all([
+    listProjects({ includeArchived: true }),
+    listTeams(),
+    listUsers({ includeInactive: false }),
+  ]);
+  return (
+    <div className="space-y-6">
+      <h1 className="text-2xl font-semibold">Client projects</h1>
+      <ProjectsManager projects={projects} teams={teams} users={users} />
+    </div>
+  );
+}
+```
+
+- [ ] **Step 13: Type-check, lint and try it by hand**
+
+```bash
+pnpm typecheck && pnpm lint
+pnpm worker   # in a second terminal
+pnpm dev
+```
+
+Expected: no type or lint errors. In the browser:
+1. Log in at `http://localhost:3000/login` as `admin@localhost` / `dev-admin-password` and see "Welcome, Dev Admin".
+2. Create a team "Development" on the Teams page.
+3. Invite yourself as a member on the Users page.
+4. Open Mailpit at `http://localhost:8025`, follow the invite link in a private window, create the account and land on Home.
+
+- [ ] **Step 14: Commit**
+
+```bash
+git add "src/app/(app)/"
+git commit -m 'feat(web): app shell, home and admin pages for users, teams, projects'
+```
+
+---
+
+### Task 18: End-to-end test
+
+**Files:**
+- Create: `playwright.config.ts`, `tests/e2e/env.ts`, `tests/e2e/global-setup.ts`, `tests/e2e/mailpit.ts`, `tests/e2e/auth.spec.ts`, `scripts/e2e-seed.ts`
+
+The e2e run uses the separate `teamboard_e2e` database (created by `docker/postgres/init.sql`) on port 3100, so it never touches your dev data. Stop your own `pnpm dev` first.
+
+- [ ] **Step 1: Install the browser**
+
+Run: `pnpm exec playwright install chromium`
+
+- [ ] **Step 2: Create `tests/e2e/env.ts`**
+
+```ts
+export const E2E_PORT = 3100;
+
+export const e2eEnv: Record<string, string> = {
+  DATABASE_URL: process.env.E2E_DATABASE_URL ?? "postgres://teamboard:teamboard@localhost:5432/teamboard_e2e",
+  APP_URL: `http://localhost:${E2E_PORT}`,
+  BETTER_AUTH_SECRET: "e2e-secret-e2e-secret-e2e-secret-e2e-secret",
+  SMTP_HOST: "localhost",
+  SMTP_PORT: "1025",
+  SMTP_SECURE: "false",
+  MAIL_FROM: "Team Board <noreply@e2e.local>",
+};
+
+export const MAILPIT_URL = process.env.MAILPIT_URL ?? "http://localhost:8025";
+export const ADMIN = { email: "admin@e2e.local", password: "e2e-admin-password", name: "E2E Admin" };
+```
+
+- [ ] **Step 3: Create `scripts/e2e-seed.ts`**
+
+```ts
+import { closeDb, db, pool } from "@/db/client";
+import { teams } from "@/db/schema";
+import { createUserWithPassword } from "@/server/users/credentials";
+
+const url = process.env.DATABASE_URL ?? "";
+if (!url.includes("_e2e")) {
+  console.error(`Refusing to reset a database whose URL does not contain "_e2e": ${url}`);
+  process.exit(1);
+}
+
+async function main() {
+  const { rows } = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public'");
+  if (rows.length) {
+    await pool.query(`truncate ${rows.map((r) => `"${r.tablename}"`).join(", ")} restart identity cascade`);
+  }
+  await db.insert(teams).values({ name: "Development" });
+  await createUserWithPassword(db, {
+    email: "admin@e2e.local",
+    name: "E2E Admin",
+    role: "admin",
+    teamId: null,
+    password: "e2e-admin-password",
+  });
+  console.log("e2e database seeded");
+}
+
+main()
+  .catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  })
+  .finally(() => closeDb());
+```
+
+- [ ] **Step 4: Create `tests/e2e/mailpit.ts`**
+
+```ts
+import { MAILPIT_URL } from "./env";
+
+export async function clearMailbox(): Promise<void> {
+  await fetch(`${MAILPIT_URL}/api/v1/messages`, { method: "DELETE" });
+}
+
+/** Polls Mailpit until an email to `to` arrives, then returns the first link matching `pattern`. */
+export async function waitForLink(to: string, pattern: RegExp, timeoutMs = 30_000): Promise<string> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const search = await fetch(`${MAILPIT_URL}/api/v1/search?query=${encodeURIComponent(`to:${to}`)}`);
+    const { messages } = (await search.json()) as { messages: { ID: string }[] };
+    if (messages?.length) {
+      const message = await fetch(`${MAILPIT_URL}/api/v1/message/${messages[0].ID}`);
+      const { Text } = (await message.json()) as { Text: string };
+      const link = Text.match(pattern)?.[0];
+      if (link) return link;
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error(`No email to ${to} with a link matching ${pattern}`);
+}
+```
+
+- [ ] **Step 5: Create `tests/e2e/global-setup.ts`**
+
+```ts
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { clearMailbox } from "./mailpit";
+import { e2eEnv } from "./env";
+
+export default async function globalSetup() {
+  const env = { ...process.env, ...e2eEnv };
+  execFileSync("pnpm", ["db:migrate"], { stdio: "inherit", env });
+  execFileSync("pnpm", ["exec", "tsx", "scripts/e2e-seed.ts"], { stdio: "inherit", env });
+  await clearMailbox();
+
+  const worker: ChildProcess = spawn("pnpm", ["worker"], { stdio: "inherit", env });
+
+  return async () => {
+    worker.kill("SIGTERM");
+  };
+}
+```
+
+- [ ] **Step 6: Create `playwright.config.ts`**
+
+```ts
+import { defineConfig, devices } from "@playwright/test";
+import { E2E_PORT, e2eEnv } from "./tests/e2e/env";
+
+export default defineConfig({
+  testDir: "tests/e2e",
+  globalSetup: "./tests/e2e/global-setup.ts",
+  fullyParallel: false,
+  workers: 1,
+  use: { baseURL: e2eEnv.APP_URL, trace: "retain-on-failure" },
+  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  webServer: {
+    command: `pnpm dev --port ${E2E_PORT}`,
+    url: `${e2eEnv.APP_URL}/api/v1/health`,
+    env: e2eEnv,
+    reuseExistingServer: false,
+    timeout: 120_000,
+  },
+});
+```
+
+- [ ] **Step 7: Write the test `tests/e2e/auth.spec.ts`**
+
+```ts
+import { expect, test } from "@playwright/test";
+import { ADMIN, E2E_PORT } from "./env";
+import { waitForLink } from "./mailpit";
+
+async function logIn(page: import("@playwright/test").Page, email: string, password: string) {
+  await page.goto("/login");
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Log in" }).click();
+}
+
+test("wrong password shows an error", async ({ page }) => {
+  await logIn(page, ADMIN.email, "not-the-password");
+  await expect(page.getByRole("alert")).toHaveText("Email or password is incorrect.");
+});
+
+test("logged-out visitors are sent to the login page", async ({ page }) => {
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/login$/);
+});
+
+test("admin invites a member, who accepts and lands on home", async ({ page, browser }) => {
+  const email = `member-${Date.now()}@e2e.local`;
+
+  await logIn(page, ADMIN.email, ADMIN.password);
+  await expect(page.getByRole("heading", { name: `Welcome, ${ADMIN.name}` })).toBeVisible();
+
+  await page.goto("/admin/users");
+  const form = page.getByRole("form", { name: "Invite someone" });
+  await form.getByLabel("Email").fill(email);
+  await form.getByLabel("Role").selectOption("member");
+  await form.getByLabel("Team").selectOption({ label: "Development" });
+  await form.getByRole("button", { name: "Send invite" }).click();
+  await expect(page.getByText(email)).toBeVisible();
+
+  const link = await waitForLink(email, new RegExp(`http://localhost:${E2E_PORT}/invite/[A-Za-z0-9_-]+`));
+
+  const inviteeContext = await browser.newContext();
+  const invitee = await inviteeContext.newPage();
+  await invitee.goto(link);
+  await invitee.getByLabel("Your name").fill("New Member");
+  await invitee.getByLabel("Password", { exact: true }).fill("a-strong-password");
+  await invitee.getByLabel("Confirm password").fill("a-strong-password");
+  await invitee.getByRole("button", { name: "Create account" }).click();
+
+  await expect(invitee.getByRole("heading", { name: "Welcome, New Member" })).toBeVisible();
+  await expect(invitee.getByText("Member · Development")).toBeVisible();
+  await inviteeContext.close();
+});
+```
+
+- [ ] **Step 8: Run it**
+
+```bash
+docker compose -f compose.dev.yaml up -d
+pnpm test:e2e
+```
+
+Expected: 3 passed.
+
+If the `teamboard_e2e` database does not exist (your dev Postgres volume was created before Task 1's `init.sql`), create it once:
+`docker compose -f compose.dev.yaml exec postgres createdb -U teamboard teamboard_e2e`
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add playwright.config.ts tests/e2e/ scripts/e2e-seed.ts
+git commit -m 'test(e2e): invite, accept and login flow'
+```
+
+---
+
+### Task 19: Production Docker setup and Nginx example
+
+**Files:**
+- Create: `Dockerfile`, `.dockerignore`, `compose.yaml`, `deploy/nginx/teamboard.conf`
+
+- [ ] **Step 1: Create `.dockerignore`**
+
+```gitignore
+node_modules
+.next
+.git
+.env
+.env.*
+!.env.example
+test-results
+playwright-report
+```
+
+- [ ] **Step 2: Create `Dockerfile`**
+
+```dockerfile
+FROM node:24-alpine AS base
+RUN corepack enable
+WORKDIR /app
+
+FROM base AS deps
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+
+FROM deps AS build
+COPY . .
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN pnpm build
+
+# Web server: Next.js standalone output.
+FROM node:24-alpine AS web
+WORKDIR /app
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
+COPY --from=build /app/.next/standalone ./
+COPY --from=build /app/.next/static ./.next/static
+COPY --from=build /app/public ./public
+USER node
+EXPOSE 3000
+CMD ["node", "server.js"]
+
+# Worker and one-off tasks (migrations, create-admin): full source and dependencies.
+FROM deps AS worker
+COPY . .
+ENV NODE_ENV=production
+USER node
+CMD ["pnpm", "worker"]
+```
+
+- [ ] **Step 3: Create `compose.yaml`**
+
+```yaml
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-teamboard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-teamboard}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-teamboard}"]
+      interval: 10s
+      retries: 5
+
+  web:
+    build: { context: ., target: web }
+    restart: unless-stopped
+    env_file: .env.production
+    depends_on:
+      postgres: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:3000:3000" # only Nginx on the same machine can reach it
+    mem_limit: 768m
+
+  worker:
+    build: { context: ., target: worker }
+    restart: unless-stopped
+    env_file: .env.production
+    depends_on:
+      postgres: { condition: service_healthy }
+    mem_limit: 384m
+
+volumes:
+  pgdata:
+```
+
+`.env.production` (not committed) holds the same variables as `.env.example`, with `DATABASE_URL=postgres://teamboard:<POSTGRES_PASSWORD>@postgres:5432/teamboard` and the production `APP_URL`.
+
+- [ ] **Step 4: Create `deploy/nginx/teamboard.conf`**
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name board.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/board.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/board.example.com/privkey.pem;
+
+    client_max_body_size 25m;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Live event streams (added in M4) must not be buffered.
+    location ~ ^/api/v1/.*/events$ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 1h;
+    }
+}
+
+server {
+    listen 80;
+    server_name board.example.com;
+    return 301 https://$host$request_uri;
+}
+```
+
+`X-Forwarded-For` is set to `$remote_addr` (not appended), so clients cannot spoof the IP used for rate limiting.
+
+- [ ] **Step 5: Build the images locally**
+
+Run: `docker compose build`
+Expected: both `web` and `worker` images build without errors.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add Dockerfile .dockerignore compose.yaml deploy/
+git commit -m 'chore(deploy): production docker images, compose and nginx example'
+```
+
+---
+
+### Task 20: CI workflow
+
+**Files:**
+- Create: `.github/workflows/ci.yml`
+
+- [ ] **Step 1: Create `.github/workflows/ci.yml`**
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test:unit
+      - run: pnpm test:integration
+      - name: OpenAPI contract is up to date
+        run: |
+          pnpm openapi:generate
+          git diff --exit-code openapi/openapi.json
+      - name: No breaking API changes
+        if: github.event_name == 'pull_request'
+        run: |
+          if git show origin/${{ github.base_ref }}:openapi/openapi.json > /tmp/base.json 2>/dev/null; then
+            docker run --rm -v /tmp:/base -v "$PWD/openapi:/rev" tufin/oasdiff \
+              breaking /base/base.json /rev/openapi.json --fail-on ERR
+          else
+            echo "No base contract yet; skipping."
+          fi
+
+  e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: teamboard
+          POSTGRES_PASSWORD: teamboard
+          POSTGRES_DB: teamboard_e2e
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U teamboard" --health-interval 5s --health-retries 10
+      mailpit:
+        image: axllent/mailpit:latest
+        ports: ["1025:1025", "8025:8025"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: playwright-report, path: playwright-report }
+```
+
+`pnpm/action-setup@v4` reads the pnpm version from the `packageManager` field. If `package.json` has none, add `"packageManager": "pnpm@9.15.0"` (the version installed on this machine).
+
+- [ ] **Step 2: Validate the YAML locally**
+
+Run: `node -e "require('node:fs').readFileSync('.github/workflows/ci.yml','utf8')" && echo ok`
+Expected: `ok`. The workflow is fully checked on the first push to GitHub.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add .github/workflows/ci.yml package.json
+git commit -m 'chore(ci): lint, types, unit, integration, contract and e2e checks'
+```
+
+---
+
+### Task 21: API guide for the Flutter developer and README
+
+**Files:**
+- Create: `docs/api-guide.md`
+- Modify: `README.md`
+
+- [ ] **Step 1: Create `docs/api-guide.md`**
+
+````markdown
+# Team Board API guide (for the Flutter apps)
+
+## Base URLs
+
+- Test server: `https://<test-server>/` (ask the server developer for the address and test accounts)
+- API: `/api/v1/...`
+- OpenAPI contract: `/api/v1/openapi.json` (also committed as `openapi/openapi.json`)
+- Interactive docs: `/api/v1/docs`
+
+## Generate the Dart client
+
+```bash
+npx @openapitools/openapi-generator-cli generate \
+  -i https://<test-server>/api/v1/openapi.json \
+  -g dart-dio -o lib/api
+```
+
+Regenerate whenever `openapi/openapi.json` changes. `/api/v1` never has breaking changes; CI blocks them.
+
+## Logging in (bearer tokens)
+
+Login is handled by Better Auth under `/api/auth` (not in the OpenAPI file).
+
+1. `POST /api/auth/sign-in/email` with JSON `{ "email": "...", "password": "..." }`.
+2. On success (200), read the **`set-auth-token`** response header. Store it with `flutter_secure_storage`.
+3. Send `Authorization: Bearer <token>` on every request to `/api/v1/...` and `/api/auth/...`.
+4. `GET /api/v1/me` returns the current user (`id`, `name`, `email`, `role`, `teamId`, `active`, `timeZone`).
+5. Log out: `POST /api/auth/sign-out` with the bearer header. The token stops working.
+
+Wrong email or password returns 401. More than 5 attempts a minute returns 429.
+
+## Password reset
+
+1. `POST /api/auth/request-password-reset` with `{ "email": "...", "redirectTo": "/reset-password" }`. Always returns 200.
+2. The user gets an email with a link that opens the web page `/reset-password?token=...`. Resetting happens on the web for now.
+
+## Accepting an invite
+
+Invite emails link to the web page `/invite/<token>`. If the app handles that link:
+
+1. `POST /api/v1/invites/accept` with `{ "token": "<token>", "name": "...", "password": "..." }` (password at least 10 characters).
+2. On 201, sign in normally with the email from the response and the chosen password.
+
+Errors: 404 (link invalid, used or expired), 409 (email already has an account), 422 (invalid fields), 429 (too many attempts).
+
+## Errors
+
+Every error response has this body:
+
+```json
+{ "error": { "code": "FORBIDDEN", "message": "Human readable", "details": {} } }
+```
+
+| HTTP | code | Meaning |
+|---|---|---|
+| 401 | UNAUTHENTICATED | No valid session or token: send the user to login |
+| 403 | FORBIDDEN | Logged in but not allowed |
+| 404 | NOT_FOUND | Does not exist |
+| 409 | CONFLICT | Clashes with existing data, or an edit based on an old version |
+| 413 | PAYLOAD_TOO_LARGE | Upload too big |
+| 422 | VALIDATION_FAILED | `details.issues` is a list of `{ path, message }` per field |
+| 429 | RATE_LIMITED | Too many attempts; `details.retryAfterSeconds` when known |
+| 500 | INTERNAL | Server error |
+
+## Roles
+
+`admin`, `team_lead`, `member`, `front_desk`. Team leads and members always have a `teamId`. Hide actions the user's role cannot do, but the server is the authority.
+
+## Endpoints available now (M1)
+
+| Method and path | Who |
+|---|---|
+| `GET /api/v1/me`, `PATCH /api/v1/me` | anyone logged in |
+| `GET /api/v1/users` | anyone logged in |
+| `PATCH /api/v1/users/{id}` | admin |
+| `GET /api/v1/teams` | anyone logged in |
+| `POST /api/v1/teams`, `PATCH /api/v1/teams/{id}` | admin |
+| `GET /api/v1/projects` | anyone logged in |
+| `POST /api/v1/projects`, `PATCH /api/v1/projects/{id}` | admin |
+| `GET /api/v1/invites`, `POST /api/v1/invites`, `DELETE /api/v1/invites/{id}` | admin |
+| `POST /api/v1/invites/accept` | public |
+
+Boards and cards arrive in M2–M3; live events and push notifications in M4.
+
+## Asking for API changes
+
+Open a GitHub issue in the server repo with the screen, what data you need, and an example request and response.
+````
+
+- [ ] **Step 2: Replace `README.md`**
+
+````markdown
+# Team Board
+
+Self-hosted, Trello-like board for the team. Server, API and web app. Spec: `docs/superpowers/specs/2026-12-27-team-board-design.md`. Flutter developers: see `docs/api-guide.md`.
+
+## Local development
+
+Requirements: Node 24, pnpm, Docker.
+
+```bash
+cp .env.example .env          # then set BETTER_AUTH_SECRET to a long random string
+docker compose -f compose.dev.yaml up -d   # Postgres :5432, Mailpit :1025 / UI :8025
+pnpm install
+pnpm db:migrate
+ADMIN_PASSWORD='choose-a-password' pnpm create-admin --email you@company.com --name "Your Name"
+pnpm worker                   # second terminal: sends emails
+pnpm dev                      # http://localhost:3000
+```
+
+Emails in development go to Mailpit: http://localhost:8025.
+
+## Tests
+
+```bash
+pnpm test:unit
+pnpm test:integration   # needs Docker (Testcontainers)
+pnpm test:e2e           # needs compose.dev.yaml running; stop your own `pnpm dev` first
+```
+
+## API contract
+
+After changing any API schema, run `pnpm openapi:generate` and commit `openapi/openapi.json`. CI fails if it is out of date or has breaking changes.
+
+## Production
+
+```bash
+cp .env.example .env.production   # set real values; DATABASE_URL host is `postgres`
+POSTGRES_PASSWORD=... docker compose up -d --build
+docker compose run --rm worker pnpm db:migrate
+docker compose run --rm -it worker pnpm create-admin --email you@company.com --name "Your Name"
+```
+
+Put Nginx in front using `deploy/nginx/teamboard.conf`. Back up the `pgdata` volume nightly to off-site storage.
+````
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add docs/api-guide.md README.md
+git commit -m 'docs: api guide for flutter apps and project readme'
+```
+
+---
+
+### Task 22: Full verification
+
+- [ ] **Step 1: Run every check**
+
+```bash
+pnpm lint && pnpm typecheck && pnpm test:unit && pnpm test:integration && pnpm test:e2e && pnpm build
+```
+
+Expected: all pass, and `pnpm build` finishes without needing a `.env` for the routes (auth and env are lazy).
+
+- [ ] **Step 2: Check the OpenAPI contract is current**
+
+Run: `pnpm openapi:generate && git diff --exit-code openapi/openapi.json`
+Expected: no diff.
+
+- [ ] **Step 3: Hand-off checklist for the Flutter developer (M1)**
+
+- Test server running with the production compose setup.
+- One test account per role: admin, team lead, member, front desk.
+- Send her: the spec, `docs/api-guide.md`, the test server URL, `/api/v1/docs`, and the test accounts.
+````
