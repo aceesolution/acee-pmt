@@ -107,7 +107,7 @@ tests/
   integration/
     global-setup.ts                  starts Postgres, runs migrations
     setup.ts                         truncates tables between tests
-    helpers/{db,users,http}.ts
+    helpers/{db,test-database,users,http}.ts
     *.test.ts
   e2e/
     env.ts, global-setup.ts, mailpit.ts, auth.spec.ts
@@ -545,8 +545,8 @@ git commit -m 'feat(roles): role list, labels and team requirement'
 
 **Files:**
 - Create: `drizzle.config.ts`, `src/db/client.ts`, `src/db/errors.ts`, `src/db/schema/{columns,teams,auth,invites,projects,index}.ts`, `drizzle/*` (generated)
-- Create: `tests/integration/global-setup.ts`, `tests/integration/setup.ts`, `tests/integration/helpers/db.ts`
-- Test: `tests/integration/db.test.ts`, `tests/unit/db/errors.test.ts`
+- Create: `tests/integration/global-setup.ts`, `tests/integration/setup.ts`, `tests/integration/helpers/{db,test-database}.ts`
+- Test: `tests/integration/{db,invites-schema,email-case,team-deletion,reset-db}.test.ts`, `tests/unit/db/errors.test.ts`
 
 - [ ] **Step 1: Create `src/db/schema/columns.ts`**
 
@@ -583,22 +583,27 @@ export const teams = pgTable("teams", {
 Better Auth finds these tables by the export names `user`, `session`, `account`, `verification`, and their fields by the JS property names below. Do not rename them.
 
 ```ts
-import { boolean, index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { boolean, check, index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { roleEnum, timestamps } from "./columns";
 import { teams } from "./teams";
 
-export const user = pgTable("users", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  name: text("name").notNull(),
-  email: text("email").notNull().unique(),
-  emailVerified: boolean("email_verified").notNull().default(false),
-  image: text("image"),
-  role: roleEnum("role").notNull().default("member"),
-  teamId: uuid("team_id").references(() => teams.id, { onDelete: "set null" }),
-  active: boolean("active").notNull().default(true),
-  timeZone: text("time_zone"),
-  ...timestamps,
-});
+export const user = pgTable(
+  "users",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    email: text("email").notNull().unique(),
+    emailVerified: boolean("email_verified").notNull().default(false),
+    image: text("image"),
+    role: roleEnum("role").notNull().default("member"),
+    teamId: uuid("team_id").references(() => teams.id, { onDelete: "restrict" }),
+    active: boolean("active").notNull().default(true),
+    timeZone: text("time_zone"),
+    ...timestamps,
+  },
+  (t) => [check("users_email_lowercase", sql`${t.email} = lower(${t.email})`)],
+);
 
 export const session = pgTable(
   "sessions",
@@ -653,7 +658,8 @@ export const verification = pgTable(
 - [ ] **Step 4: Create `src/db/schema/invites.ts`**
 
 ```ts
-import { index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { check, pgTable, text, timestamp, uuid, uniqueIndex } from "drizzle-orm/pg-core";
 import { user } from "./auth";
 import { roleEnum, timestamps } from "./columns";
 import { teams } from "./teams";
@@ -664,7 +670,7 @@ export const invites = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     email: text("email").notNull(),
     role: roleEnum("role").notNull(),
-    teamId: uuid("team_id").references(() => teams.id, { onDelete: "set null" }),
+    teamId: uuid("team_id").references(() => teams.id, { onDelete: "restrict" }),
     tokenHash: text("token_hash").notNull().unique(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
     invitedBy: uuid("invited_by")
@@ -673,7 +679,10 @@ export const invites = pgTable(
     acceptedAt: timestamp("accepted_at", { withTimezone: true }),
     ...timestamps,
   },
-  (t) => [index("invites_email_idx").on(t.email)],
+  (t) => [
+    uniqueIndex("invites_pending_email_unique").on(t.email).where(sql`accepted_at is null`),
+    check("invites_email_lowercase", sql`${t.email} = lower(${t.email})`),
+  ],
 );
 ```
 
@@ -723,9 +732,19 @@ import * as schema from "./schema";
 
 const globalForDb = globalThis as unknown as { teamBoardPool?: Pool };
 
+function createPool(): Pool {
+  const created = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    max: 10,
+    connectionTimeoutMillis: 5000,
+  });
+  // Without a listener, an error on an idle client (database restart, network drop) kills the process.
+  created.on("error", (err) => console.error(err.message));
+  return created;
+}
+
 // The pool connects lazily on the first query, so importing this file during `next build` is safe.
-export const pool =
-  globalForDb.teamBoardPool ?? new Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
+export const pool = globalForDb.teamBoardPool ?? createPool();
 if (process.env.NODE_ENV !== "production") globalForDb.teamBoardPool = pool;
 
 export const db = drizzle(pool, { schema });
@@ -763,6 +782,20 @@ describe("database error helpers", () => {
     expect(isUniqueViolation(new Error("boom"))).toBe(false);
     expect(isUniqueViolation(null)).toBe(false);
   });
+
+  it("matches a named constraint on the error or its cause", () => {
+    expect(isUniqueViolation({ code: "23505", constraint: "a_unique" }, "a_unique")).toBe(true);
+    expect(isUniqueViolation({ cause: { code: "23505", constraint: "a_unique" } }, "a_unique")).toBe(true);
+  });
+
+  it("returns false when a different or unknown constraint failed", () => {
+    expect(isUniqueViolation({ cause: { code: "23505", constraint: "b_unique" } }, "a_unique")).toBe(false);
+    expect(isUniqueViolation({ code: "23505" }, "a_unique")).toBe(false);
+  });
+
+  it("returns false for a named constraint that failed for another reason", () => {
+    expect(isUniqueViolation({ code: "23514", constraint: "a_unique" }, "a_unique")).toBe(false);
+  });
 });
 ```
 
@@ -774,22 +807,30 @@ Expected: FAIL — cannot resolve `@/db/errors`.
 - [ ] **Step 10: Implement `src/db/errors.ts`**
 
 ```ts
-function pgCode(err: unknown): string | undefined {
+type PgError = { code?: unknown; constraint?: unknown };
+
+/** The pg error itself, or the one Drizzle wraps in `cause`. */
+function pgError(err: unknown): PgError | undefined {
   if (typeof err !== "object" || err === null) return undefined;
-  const e = err as { code?: unknown; cause?: { code?: unknown } };
-  if (typeof e.code === "string") return e.code;
-  if (typeof e.cause?.code === "string") return e.cause.code;
+  const e = err as PgError & { cause?: PgError };
+  if (typeof e.code === "string") return e;
+  if (typeof e.cause?.code === "string") return e.cause;
   return undefined;
 }
 
-export const isUniqueViolation = (err: unknown) => pgCode(err) === "23505";
-export const isForeignKeyViolation = (err: unknown) => pgCode(err) === "23503";
+/** With `constraint`, true only if that constraint is the one that failed. */
+export function isUniqueViolation(err: unknown, constraint?: string): boolean {
+  const e = pgError(err);
+  return e?.code === "23505" && (constraint === undefined || e.constraint === constraint);
+}
+
+export const isForeignKeyViolation = (err: unknown) => pgError(err)?.code === "23503";
 ```
 
 - [ ] **Step 11: Run it to verify it passes**
 
 Run: `pnpm test:unit tests/unit/db/errors.test.ts`
-Expected: 4 passed.
+Expected: 7 passed.
 
 - [ ] **Step 12: Create `drizzle.config.ts`**
 
@@ -814,18 +855,27 @@ pnpm db:generate --name init
 pnpm db:migrate
 ```
 
-Expected: `drizzle/0000_init.sql` is created and contains `CREATE TYPE "public"."role"`, `CREATE TABLE "users"`, `"sessions"`, `"accounts"`, `"verifications"`, `"teams"`, `"invites"`, `"projects"`. `db:migrate` finishes without errors.
+Expected: `drizzle/0000_init.sql` is created and contains `CREATE TYPE "public"."role"`, `CREATE TABLE "users"`, `"sessions"`, `"accounts"`, `"verifications"`, `"teams"`, `"invites"`, `"projects"`. It also contains the unique index `invites_pending_email_unique`, the checks `users_email_lowercase` and `invites_email_lowercase`, and `ON DELETE restrict` on `users.team_id` and `invites.team_id`. `db:migrate` finishes without errors.
 
-- [ ] **Step 14: Create `tests/integration/global-setup.ts`**
+- [ ] **Step 14: Create `tests/integration/helpers/test-database.ts` and `tests/integration/global-setup.ts`**
+
+```ts
+/** Only global-setup creates a database with this name; resetDb truncates nothing else. */
+export const TEST_DATABASE_NAME = "teamboard_vitest_throwaway";
+```
+
 
 ```ts
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { execFileSync } from "node:child_process";
+import { TEST_DATABASE_NAME } from "./helpers/test-database";
 
 let container: StartedPostgreSqlContainer | undefined;
 
 export async function setup() {
-  container = await new PostgreSqlContainer("postgres:16-alpine").start();
+  container = await new PostgreSqlContainer("postgres:16-alpine")
+    .withDatabase(TEST_DATABASE_NAME)
+    .start();
   process.env.DATABASE_URL = container.getConnectionUri();
   process.env.APP_URL = "http://localhost:3000";
   process.env.BETTER_AUTH_SECRET = "integration-test-secret-integration-test";
@@ -844,15 +894,30 @@ export async function teardown() {
 
 ```ts
 import { pool } from "@/db/client";
+import { TEST_DATABASE_NAME } from "./test-database";
 
-/** Empties every table in the public schema. Migrations live in the `drizzle` schema and are untouched. */
-export async function resetDb(): Promise<void> {
-  const { rows } = await pool.query<{ tablename: string }>(
-    "select tablename from pg_tables where schemaname = 'public'",
-  );
-  if (rows.length === 0) return;
-  const tables = rows.map((r) => `"${r.tablename}"`).join(", ");
-  await pool.query(`truncate ${tables} restart identity cascade`);
+/**
+ * Empties every table in the public schema. Migrations live in the `drizzle` schema and are untouched.
+ * Refuses to run against any database but the Testcontainers one started by global-setup.
+ */
+export async function resetDb(target = pool): Promise<void> {
+  const client = await target.connect();
+  try {
+    // Ask the live connection, not DATABASE_URL, and truncate on that same connection.
+    const current = await client.query<{ name: string }>("select current_database() as name");
+    const { name } = current.rows[0];
+    if (name !== TEST_DATABASE_NAME) {
+      throw new Error(`Refusing to truncate database "${name}": expected "${TEST_DATABASE_NAME}"`);
+    }
+    const { rows } = await client.query<{ tablename: string }>(
+      "select tablename from pg_tables where schemaname = 'public'",
+    );
+    if (rows.length === 0) return;
+    const tables = rows.map((r) => `"${r.tablename}"`).join(", ");
+    await client.query(`truncate ${tables} restart identity cascade`);
+  } finally {
+    client.release();
+  }
 }
 ```
 
@@ -872,7 +937,9 @@ afterAll(async () => {
 });
 ```
 
-- [ ] **Step 17: Write the integration test `tests/integration/db.test.ts`**
+- [ ] **Step 17: Write the integration tests**
+
+`tests/integration/db.test.ts`:
 
 ```ts
 import { describe, expect, it } from "vitest";
@@ -896,10 +963,167 @@ describe("database migrations", () => {
 });
 ```
 
+`tests/integration/invites-schema.test.ts`:
+
+```ts
+import { eq } from "drizzle-orm";
+import { describe, expect, it } from "vitest";
+import { db } from "@/db/client";
+import { isUniqueViolation } from "@/db/errors";
+import { invites, user } from "@/db/schema";
+
+async function createInviter(): Promise<string> {
+  const [row] = await db.insert(user).values({ name: "Admin", email: "admin@test.local" }).returning();
+  return row.id;
+}
+
+function invite(invitedBy: string, tokenHash: string) {
+  return db.insert(invites).values({
+    email: "new@test.local",
+    role: "front_desk",
+    tokenHash,
+    invitedBy,
+    expiresAt: new Date(Date.now() + 60_000),
+  });
+}
+
+describe("pending invites", () => {
+  it("rejects a second pending invite for the same email", async () => {
+    const inviter = await createInviter();
+    await invite(inviter, "first");
+
+    const error = await invite(inviter, "second").then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+
+    expect(isUniqueViolation(error, "invites_pending_email_unique")).toBe(true);
+    expect(isUniqueViolation(error, "invites_token_hash_unique")).toBe(false);
+  });
+
+  it("allows a new invite once the first is accepted", async () => {
+    const inviter = await createInviter();
+    await invite(inviter, "first");
+    await db.update(invites).set({ acceptedAt: new Date() }).where(eq(invites.tokenHash, "first"));
+
+    await invite(inviter, "second");
+
+    expect(await db.select().from(invites)).toHaveLength(2);
+  });
+});
+```
+
+`tests/integration/email-case.test.ts`:
+
+```ts
+import { describe, expect, it } from "vitest";
+import { db } from "@/db/client";
+import { invites, user } from "@/db/schema";
+
+describe("email case", () => {
+  it("rejects a user email that is not lowercase", async () => {
+    await expect(db.insert(user).values({ name: "A", email: "A@test.local" })).rejects.toMatchObject({
+      cause: { constraint: "users_email_lowercase" },
+    });
+  });
+
+  it("rejects an invite email that is not lowercase", async () => {
+    const [inviter] = await db.insert(user).values({ name: "A", email: "a@test.local" }).returning();
+
+    await expect(
+      db.insert(invites).values({
+        email: "New@test.local",
+        role: "front_desk",
+        tokenHash: "hash",
+        invitedBy: inviter.id,
+        expiresAt: new Date(Date.now() + 60_000),
+      }),
+    ).rejects.toMatchObject({ cause: { constraint: "invites_email_lowercase" } });
+  });
+});
+```
+
+`tests/integration/team-deletion.test.ts`:
+
+```ts
+import { eq } from "drizzle-orm";
+import { describe, expect, it } from "vitest";
+import { db } from "@/db/client";
+import { invites, teams, user } from "@/db/schema";
+
+async function createTeam(): Promise<string> {
+  const [team] = await db.insert(teams).values({ name: "Development" }).returning();
+  return team.id;
+}
+
+const deleteTeam = (id: string) => db.delete(teams).where(eq(teams.id, id));
+
+describe("team deletion", () => {
+  it("is refused while a user belongs to the team", async () => {
+    const teamId = await createTeam();
+    await db.insert(user).values({ name: "M", email: "m@test.local", teamId });
+
+    await expect(deleteTeam(teamId)).rejects.toMatchObject({
+      cause: { code: "23503", constraint: "users_team_id_teams_id_fk" },
+    });
+  });
+
+  it("is refused while an invite points at the team", async () => {
+    const teamId = await createTeam();
+    const [inviter] = await db.insert(user).values({ name: "A", email: "a@test.local" }).returning();
+    await db.insert(invites).values({
+      email: "new@test.local",
+      role: "member",
+      teamId,
+      tokenHash: "hash",
+      invitedBy: inviter.id,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
+    await expect(deleteTeam(teamId)).rejects.toMatchObject({
+      cause: { code: "23503", constraint: "invites_team_id_teams_id_fk" },
+    });
+  });
+});
+```
+
+`tests/integration/reset-db.test.ts`:
+
+```ts
+import { Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { resetDb } from "./helpers/db";
+
+describe("resetDb", () => {
+  let other: Pool;
+
+  beforeAll(async () => {
+    // Another database on the same throwaway Testcontainers server.
+    const url = new URL(process.env.DATABASE_URL!);
+    url.pathname = "/postgres";
+    other = new Pool({ connectionString: url.toString() });
+    await other.query("create table keep_me (id int)");
+    await other.query("insert into keep_me values (1)");
+  });
+
+  afterAll(async () => {
+    await other.query("drop table keep_me");
+    await other.end();
+  });
+
+  it("refuses to truncate a database that global-setup did not create", async () => {
+    await expect(resetDb(other)).rejects.toThrow(/Refusing to truncate database "postgres"/);
+
+    const { rows } = await other.query("select id from keep_me");
+    expect(rows).toHaveLength(1);
+  });
+});
+```
+
 - [ ] **Step 18: Run the integration test**
 
-Run: `pnpm test:integration tests/integration/db.test.ts`
-Expected: Testcontainers pulls `postgres:16-alpine` (first run only), migrations apply, 1 passed.
+Run: `pnpm test:integration`
+Expected: Testcontainers pulls `postgres:16-alpine` (first run only), migrations apply, 8 passed.
 
 - [ ] **Step 19: Commit**
 
