@@ -233,3 +233,38 @@ describe("bearer tokens", () => {
     expect(await getSessionUser(new Headers(headers))).toBeNull();
   });
 });
+
+describe("password reset", () => {
+  it("answers without waiting for the email to be queued", async () => {
+    const u = await createUser();
+    vi.mocked(enqueueEmail).mockImplementationOnce(() => new Promise<void>(() => {}));
+
+    const res = await authPost("/request-password-reset", { email: u.email, redirectTo: "/reset-password" });
+
+    expect(res.status).toBe(200);
+    expect(enqueueEmail).toHaveBeenCalledTimes(1);
+  }, 5_000);
+
+  it("logs a queueing failure without the address or the link", async () => {
+    const u = await createUser();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(enqueueEmail).mockImplementationOnce(async (message) => {
+      // Database errors can carry the values of the failed statement.
+      throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED", detail: message });
+    });
+
+    const res = await authPost("/request-password-reset", { email: u.email, redirectTo: "/reset-password" });
+    expect(res.status).toBe(200);
+
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith("password reset email could not be queued", {
+        message: "connection refused",
+        code: "ECONNREFUSED",
+      }),
+    );
+    const logged = JSON.stringify(log.mock.calls);
+    expect(logged).not.toContain(u.email);
+    expect(logged).not.toContain("reset-password/");
+    log.mockRestore();
+  });
+});

@@ -9,6 +9,7 @@ import { env } from "@/lib/env";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import { resetPasswordEmail } from "@/server/email/templates";
 import { ApiError } from "@/server/http/errors";
+import { errorSummary } from "@/server/jobs/error-summary";
 import { enqueueEmail } from "@/server/jobs/queue";
 import { emailKey, emailLimiters } from "./email-limits";
 
@@ -71,7 +72,11 @@ function createAuth() {
         verification: schema.verification,
       },
     }),
-    advanced: { database: { generateId: "uuid" } },
+    advanced: {
+      database: { generateId: "uuid" },
+      // The reply must not wait for the email, or its timing would show which addresses exist.
+      backgroundTasks: { handler: (promise) => void promise },
+    },
     disabledPaths: DISABLED_PATHS,
     // Reset tokens are stored hashed, so a leaked database cannot be used to reset passwords.
     verification: { storeIdentifier: "hashed" },
@@ -83,7 +88,12 @@ function createAuth() {
       resetPasswordTokenExpiresIn: 60 * 60,
       revokeSessionsOnPasswordReset: true,
       sendResetPassword: async ({ user, url }) => {
-        await enqueueEmail(resetPasswordEmail({ to: user.email, name: user.name, url }));
+        try {
+          await enqueueEmail(resetPasswordEmail({ to: user.email, name: user.name, url }));
+        } catch (err) {
+          // Only the summary: the whole error can carry the address and the reset link.
+          console.error("password reset email could not be queued", errorSummary(err));
+        }
       },
     },
     user: {
