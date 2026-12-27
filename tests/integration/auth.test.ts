@@ -6,7 +6,7 @@ import { GET, POST } from "@/app/api/auth/[...all]/route";
 import { getAuth } from "@/server/auth/auth";
 import { getSessionUser } from "@/server/auth/session";
 import type { EmailMessage } from "@/server/email/templates";
-import { authPost, readUser, requestResetToken } from "./helpers/auth-http";
+import { authPost, lastResetToken, readUser, requestResetToken } from "./helpers/auth-http";
 import { call } from "./helpers/http";
 import { createUser, loginAs, signIn } from "./helpers/users";
 
@@ -234,7 +234,56 @@ describe("bearer tokens", () => {
   });
 });
 
+describe("origin check", () => {
+  it("refuses a cookie POST from a foreign origin", async () => {
+    const { headers } = await loginAs("member");
+
+    const res = await authPost("/sign-out", {}, { ...headers, origin: "https://evil.example" });
+
+    expect(res.status).toBe(403);
+    expect(await getSessionUser(new Headers(headers))).not.toBeNull();
+    expect((await authPost("/sign-out", {}, headers)).status).toBe(200);
+    expect(await getSessionUser(new Headers(headers))).toBeNull();
+  });
+});
+
 describe("password reset", () => {
+  it("refuses an expired reset link", async () => {
+    const u = await createUser();
+    const token = await requestResetToken(u.email);
+    const openLink = () =>
+      call(GET, { path: `/api/auth/reset-password/${token}?callbackURL=%2Freset-password` });
+    expect((await openLink()).headers.get("location")).toContain(`token=${token}`);
+
+    await db.update(verification).set({ expiresAt: new Date(Date.now() - 1000) });
+
+    expect((await openLink()).headers.get("location")).toContain("error=INVALID_TOKEN");
+    const res = await authPost("/reset-password", { newPassword: "a-brand-new-password", token });
+    expect(res.status).toBe(400);
+    await expect(signIn(u.email, u.password)).resolves.toBeTruthy();
+  });
+
+  it("refuses passwords that are too short or too long, and keeps the token usable", async () => {
+    const u = await createUser();
+    const token = await requestResetToken(u.email);
+    const reset = (newPassword: string) => authPost("/reset-password", { newPassword, token });
+
+    expect(await reset("x".repeat(9))).toMatchObject({ status: 400, body: { code: "PASSWORD_TOO_SHORT" } });
+    expect(await reset("x".repeat(129))).toMatchObject({ status: 400, body: { code: "PASSWORD_TOO_LONG" } });
+    expect((await reset("x".repeat(10))).status).toBe(200);
+  });
+
+  it("accepts a mixed-case email for signing in and resetting", async () => {
+    const u = await createUser({ email: "mixed.case@test.local" });
+    const email = "Mixed.Case@TEST.local";
+
+    expect((await authPost("/sign-in/email", { email, password: u.password })).status).toBe(200);
+    await authPost("/request-password-reset", { email, redirectTo: "/reset-password" });
+    const token = lastResetToken();
+    expect((await authPost("/reset-password", { newPassword: "a-brand-new-password", token })).status).toBe(200);
+    expect((await authPost("/sign-in/email", { email, password: "a-brand-new-password" })).status).toBe(200);
+  });
+
   it("answers without waiting for the email to be queued", async () => {
     const u = await createUser();
     vi.mocked(enqueueEmail).mockImplementationOnce(() => new Promise<void>(() => {}));

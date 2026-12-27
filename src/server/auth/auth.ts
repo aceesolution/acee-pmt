@@ -74,6 +74,8 @@ function createAuth() {
     }),
     advanced: {
       database: { generateId: "uuid" },
+      // Set explicitly: Better Auth turns the origin check off by itself under NODE_ENV=test.
+      disableOriginCheck: false,
       // The reply must not wait for the email, or its timing would show which addresses exist.
       backgroundTasks: { handler: (promise) => void promise },
     },
