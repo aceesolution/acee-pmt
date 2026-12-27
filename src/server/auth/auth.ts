@@ -71,7 +71,8 @@ function createAuth() {
         "/request-password-reset": { window: 300, max: 3 },
       },
     },
-    plugins: [bearer()],
+    // Signed, so that a session token read from the database cannot be used on its own.
+    plugins: [bearer({ requireSignature: true })],
   });
 }
 

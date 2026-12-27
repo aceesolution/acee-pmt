@@ -6,35 +6,12 @@ import { GET, POST } from "@/app/api/auth/[...all]/route";
 import { getAuth } from "@/server/auth/auth";
 import { getSessionUser } from "@/server/auth/session";
 import type { EmailMessage } from "@/server/email/templates";
+import { authPost, readUser, requestResetToken } from "./helpers/auth-http";
 import { call } from "./helpers/http";
 import { createUser, loginAs, signIn } from "./helpers/users";
 
 vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
 const { enqueueEmail } = await import("@/server/jobs/queue");
-
-/** Sends a request through the public route, the way a browser or app would. */
-function authPost(path: string, body: unknown, headers: Record<string, string> = {}) {
-  return call(POST, {
-    method: "POST",
-    path: `/api/auth${path}`,
-    headers: { origin: "http://localhost:3000", ...headers },
-    body,
-  });
-}
-
-/** Asks for a reset for `email` and returns the token from the queued email. */
-async function requestResetToken(email: string) {
-  await getAuth().api.requestPasswordReset({ body: { email, redirectTo: "/reset-password" } });
-  const message = vi.mocked(enqueueEmail).mock.calls.at(-1)?.[0] as EmailMessage;
-  const token = message.text.match(/reset-password\/([^?\s]+)/)?.[1];
-  expect(token).toBeTruthy();
-  return token!;
-}
-
-async function readUser(id: string) {
-  const [row] = await db.select().from(user).where(eq(user.id, id));
-  return row;
-}
 
 beforeEach(() => {
   vi.mocked(enqueueEmail).mockClear();
@@ -221,5 +198,30 @@ describe("session renewal", () => {
     expect(await readExpiry()).toBeGreaterThan(Date.now() + 6 * day);
     const renewed = res.headers.getSetCookie().find((c) => c.includes("session_token="));
     expect(renewed).toContain("Max-Age=604800");
+  });
+});
+
+describe("bearer tokens", () => {
+  it("accepts the signed token from set-auth-token and refuses the raw one", async () => {
+    const u = await createUser();
+    const res = await authPost("/sign-in/email", { email: u.email, password: u.password });
+    const signed = res.headers.get("set-auth-token")!;
+    const raw = (res.body as { token: string }).token;
+    expect(signed).not.toBe(raw);
+
+    const read = (token: string) => getSessionUser(new Headers({ authorization: `Bearer ${token}` }));
+    expect((await read(signed))?.id).toBe(u.id);
+    expect(await read(raw)).toBeNull();
+  });
+
+  it("signs out with only the bearer token", async () => {
+    const u = await createUser();
+    const { token } = await signIn(u.email, u.password);
+    const headers = { authorization: `Bearer ${token}` };
+
+    const res = await call(POST, { method: "POST", path: "/api/auth/sign-out", headers, body: {} });
+
+    expect(res.status).toBe(200);
+    expect(await getSessionUser(new Headers(headers))).toBeNull();
   });
 });
