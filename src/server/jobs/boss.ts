@@ -1,5 +1,6 @@
 import { PgBoss, type QueueOptions } from "pg-boss";
 import { env } from "@/lib/env";
+import { errorSummary } from "./error-summary";
 
 export const QUEUES = { email: "email" } as const;
 
@@ -14,7 +15,7 @@ let starting: Promise<PgBoss> | undefined;
 async function startBoss(): Promise<PgBoss> {
   // pg-boss only runs its cleanup once a day by default, which would outlast the limit above.
   const boss = new PgBoss({ connectionString: env().DATABASE_URL, maintenanceIntervalSeconds: 60 });
-  boss.on("error", (err) => console.error("pg-boss error", err));
+  boss.on("error", (err) => console.error("pg-boss error", errorSummary(err)));
   try {
     await boss.start();
     for (const [key, name] of Object.entries(QUEUES)) {
@@ -25,7 +26,7 @@ async function startBoss(): Promise<PgBoss> {
     }
   } catch (err) {
     // Close whatever did start; the start error is the one worth reporting.
-    await boss.stop().catch((stopErr) => console.error("pg-boss stop failed", stopErr));
+    await boss.stop().catch((stopErr) => console.error("pg-boss stop failed", errorSummary(stopErr)));
     throw err;
   }
   return boss;
