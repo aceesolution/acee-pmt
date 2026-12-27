@@ -94,5 +94,5 @@ ALTER TABLE "projects" ADD CONSTRAINT "projects_default_assignee_id_users_id_fk"
 CREATE INDEX "accounts_user_id_idx" ON "accounts" USING btree ("user_id");--> statement-breakpoint
 CREATE INDEX "sessions_user_id_idx" ON "sessions" USING btree ("user_id");--> statement-breakpoint
 CREATE INDEX "verifications_identifier_idx" ON "verifications" USING btree ("identifier");--> statement-breakpoint
-CREATE INDEX "invites_email_idx" ON "invites" USING btree ("email");--> statement-breakpoint
+CREATE UNIQUE INDEX "invites_pending_email_unique" ON "invites" USING btree ("email") WHERE accepted_at is null;--> statement-breakpoint
 CREATE INDEX "projects_team_id_idx" ON "projects" USING btree ("team_id");

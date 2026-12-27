@@ -1,4 +1,5 @@
-import { index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { pgTable, text, timestamp, uuid, uniqueIndex } from "drizzle-orm/pg-core";
 import { user } from "./auth";
 import { roleEnum, timestamps } from "./columns";
 import { teams } from "./teams";
@@ -18,5 +19,5 @@ export const invites = pgTable(
     acceptedAt: timestamp("accepted_at", { withTimezone: true }),
     ...timestamps,
   },
-  (t) => [index("invites_email_idx").on(t.email)],
+  (t) => [uniqueIndex("invites_pending_email_unique").on(t.email).where(sql`accepted_at is null`)],
 );

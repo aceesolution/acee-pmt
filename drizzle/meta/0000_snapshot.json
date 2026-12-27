@@ -1,5 +1,5 @@
 {
-  "id": "d76b6351-da52-4d8d-9c2f-7b258983d72f",
+  "id": "8df3fc16-b168-4ff1-a577-de3356732a0f",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -524,8 +524,8 @@
         }
       },
       "indexes": {
-        "invites_email_idx": {
-          "name": "invites_email_idx",
+        "invites_pending_email_unique": {
+          "name": "invites_pending_email_unique",
           "columns": [
             {
               "expression": "email",
@@ -534,7 +534,8 @@
               "nulls": "last"
             }
           ],
-          "isUnique": false,
+          "isUnique": true,
+          "where": "accepted_at is null",
           "concurrently": false,
           "method": "btree",
           "with": {}
