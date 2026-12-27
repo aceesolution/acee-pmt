@@ -12,7 +12,15 @@ export async function startEmailWorker(boss: PgBoss, mailer: Mailer): Promise<vo
         console.log("email expired, not sent", { id: job.id, kind: message.kind });
         continue;
       }
-      await mailer.send(message);
+      try {
+        await mailer.send(message);
+      } catch (err) {
+        // Codes only: an SMTP error message can quote the recipient or the message.
+        const { code, responseCode } = err as { code?: string; responseCode?: number };
+        const { id, retryCount } = job;
+        console.error("email send failed", { id, kind: message.kind, retryCount, code, responseCode });
+        throw err; // pg-boss retries it
+      }
     }
   });
 }

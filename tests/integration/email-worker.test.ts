@@ -100,4 +100,25 @@ describe("email worker", () => {
     expect(send).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledWith("email expired, not sent", { id, kind: "invite" });
   });
+
+  it("leaves a failed job to be retried and logs nothing private", async () => {
+    const logs = (["log", "info", "warn", "error"] as const).map((method) =>
+      vi.spyOn(console, method).mockImplementation(() => {}),
+    );
+    // SMTP errors can quote the recipient and the message back.
+    const failure = Object.assign(new Error("550 secret.person@x.com rejected ?token=secret-token"), {
+      code: "EENVELOPE",
+      responseCode: 421,
+    });
+    await enqueueEmail(message());
+    const { id } = await storedJob();
+
+    await startEmailWorker(await getBoss(), { send: () => Promise.reject(failure) });
+
+    await waitFor(async () => (await storedJob()).state === "retry");
+    const calls = logs.flatMap((spy) => spy.mock.calls);
+    expect(calls).toEqual([
+      ["email send failed", { id, kind: "reset", retryCount: 0, code: "EENVELOPE", responseCode: 421 }],
+    ]);
+  });
 });
