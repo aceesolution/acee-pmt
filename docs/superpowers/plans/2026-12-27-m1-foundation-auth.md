@@ -4201,6 +4201,8 @@ git commit -m 'feat(teams): list, create and rename teams'
 - Create: `src/server/users/schemas.ts`, `src/server/users/service.ts`, `src/app/api/v1/users/route.ts`, `src/app/api/v1/users/[id]/route.ts`, `src/app/api/v1/me/route.ts`
 - Test: `tests/integration/users.test.ts`
 
+The rules for every field are in the design spec under "Validation rules", "Users".
+
 - [ ] **Step 1: Write the failing test `tests/integration/users.test.ts`**
 
 ```ts
@@ -4210,11 +4212,24 @@ import { GET as getMe, PATCH as patchMe } from "@/app/api/v1/me/route";
 import { PATCH as patchUser } from "@/app/api/v1/users/[id]/route";
 import { GET as listUsers } from "@/app/api/v1/users/route";
 import { db } from "@/db/client";
-import { user } from "@/db/schema";
+import { session, teams, user } from "@/db/schema";
 import { createTeam } from "@/server/teams/service";
 import { updateUser } from "@/server/users/service";
+import { readUser } from "./helpers/auth-http";
 import { call } from "./helpers/http";
 import { createUser, loginAs } from "./helpers/users";
+
+const UNKNOWN_ID = "00000000-0000-4000-8000-000000000000";
+const NEEDS_TEAM = [{ path: "teamId", message: "Team leads and members need a team" }];
+
+type Headers = Record<string, string>;
+
+const patch = (headers: Headers, id: string, body: unknown) =>
+  call(patchUser, { method: "PATCH", headers, params: { id }, body });
+const updateOwn = (headers: Headers, body: unknown) => call(patchMe, { method: "PATCH", headers, body });
+
+const sessionCount = async (userId: string) =>
+  (await db.select().from(session).where(eq(session.userId, userId))).length;
 
 describe("GET /api/v1/me", () => {
   it("returns the signed-in user via cookie or bearer token", async () => {
@@ -4226,26 +4241,146 @@ describe("GET /api/v1/me", () => {
     expect(viaBearer.body.user.id).toBe(user.id);
   });
 
-  it("updates own name and time zone, and rejects an unknown time zone", async () => {
-    const { headers } = await loginAs("member");
-    const ok = await call(patchMe, {
-      method: "PATCH",
-      headers,
-      body: { name: "Hari", timeZone: "Asia/Kolkata" },
-    });
-    expect(ok.body.user).toMatchObject({ name: "Hari", timeZone: "Asia/Kolkata" });
-
-    const bad = await call(patchMe, { method: "PATCH", headers, body: { timeZone: "Mars/Olympus" } });
-    expect(bad.status).toBe(422);
+  it("requires a session", async () => {
+    expect((await call(getMe)).status).toBe(401);
   });
 });
 
-describe("users API", () => {
+describe("PATCH /api/v1/me", () => {
+  it("updates own name and time zone, and rejects an unknown time zone", async () => {
+    const { headers } = await loginAs("member");
+    const ok = await updateOwn(headers, { name: "Hari", timeZone: "Asia/Kolkata" });
+    expect(ok.body.user).toMatchObject({ name: "Hari", timeZone: "Asia/Kolkata" });
+
+    const bad = await updateOwn(headers, { timeZone: "Mars/Olympus" });
+    expect(bad.status).toBe(422);
+  });
+
+  // Intl reports "Asia/Katmandu" for "Asia/Kathmandu", so this also shows the value is not rewritten.
+  it.each(["UTC", "Asia/Kathmandu"])("stores the time zone %s as sent", async (timeZone) => {
+    const me = await loginAs("member");
+    const res = await updateOwn(me.headers, { timeZone });
+    expect(res.status).toBe(200);
+    expect(res.body.user.timeZone).toBe(timeZone);
+    expect((await readUser(me.user.id)).timeZone).toBe(timeZone);
+  });
+
+  it.each([
+    ["an unknown name", "Mars/Olympus"],
+    ["an empty string", ""],
+    ["a positive offset", "+05:45"],
+    ["a negative offset", "-08:00"],
+    ["an offset without a colon", "+0545"],
+    ["an hour-only offset", "+05"],
+    ["an offset with a minus sign", "\u221205:00"],
+  ])("rejects %s as a time zone", async (_label, timeZone) => {
+    const me = await loginAs("member");
+    const res = await updateOwn(me.headers, { timeZone });
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toEqual([{ path: "timeZone", message: "Unknown time zone" }]);
+    expect((await readUser(me.user.id)).timeZone).toBeNull();
+  });
+
+  it.each([
+    ["a null time zone", null],
+    ["a numeric time zone", 5],
+  ])("rejects %s with 422", async (_label, timeZone) => {
+    const me = await loginAs("member");
+    await updateOwn(me.headers, { timeZone: "UTC" });
+    const res = await updateOwn(me.headers, { timeZone });
+    expect(res.status).toBe(422);
+    expect((await readUser(me.user.id)).timeZone).toBe("UTC");
+  });
+
+  it("changes only the name when role, team, active and email are sent with it", async () => {
+    const me = await loginAs("member");
+    const team = await createTeam("Development");
+    const before = await readUser(me.user.id);
+
+    const res = await updateOwn(me.headers, {
+      name: "Hari",
+      role: "admin",
+      teamId: team.id,
+      active: false,
+      email: "other@example.com",
+    });
+
+    expect(res.status).toBe(200);
+    const after = await readUser(me.user.id);
+    expect(after).toEqual({ ...before, name: "Hari", updatedAt: after.updatedAt });
+  });
+
+  it.each([
+    ["an empty body", {}],
+    ["a body with only fields it does not take", { role: "admin" }],
+  ])("rejects %s with 422", async (_label, body) => {
+    const me = await loginAs("member");
+    const res = await updateOwn(me.headers, body);
+    expect(res.status).toBe(422);
+    expect((await readUser(me.user.id)).role).toBe("member");
+  });
+
+  it("requires a session", async () => {
+    expect((await updateOwn({}, { name: "Hari" })).status).toBe(401);
+  });
+});
+
+describe.each(["PATCH /users/[id]", "PATCH /me"] as const)("user name rules on %s", (route) => {
+  /** Renames a user called "Original" who is a member without a team. */
+  async function send(name: unknown) {
+    if (route === "PATCH /me") {
+      const me = await loginAs("member", { name: "Original" });
+      return { id: me.user.id, res: await updateOwn(me.headers, { name }) };
+    }
+    const admin = await loginAs("admin");
+    const target = await createUser({ name: "Original" });
+    return { id: target.id, res: await patch(admin.headers, target.id, { name }) };
+  }
+
+  it.each([
+    ["a plain name", "Sita Rai", "Sita Rai"],
+    ["surrounding spaces, stored trimmed", "  Sita  ", "Sita"],
+    ["80 characters", "a".repeat(80), "a".repeat(80)],
+    ["80 characters inside spaces", `  ${"a".repeat(80)}  `, "a".repeat(80)],
+    ["Nepali text", "सीता", "सीता"],
+    ["a zero-width joiner", "क्\u200dष", "क्\u200dष"],
+  ])("accepts %s", async (_label, name, stored) => {
+    const { id, res } = await send(name);
+    expect(res.status).toBe(200);
+    expect(res.body.user.name).toBe(stored);
+    expect((await readUser(id)).name).toBe(stored);
+  });
+
+  const required = "Enter a name";
+  const tooLong = "Use 80 characters or fewer";
+  const control = "Remove line breaks, tabs and other control characters";
+  const noLetter = "Include at least one letter or number";
+
+  it.each([
+    ["a null name", null, required],
+    ["a numeric name", 5, required],
+    ["an empty name", "", required],
+    ["a blank name", "   ", required],
+    ["81 characters", "a".repeat(81), tooLong],
+    ["a NUL inside the name", "Si\u0000ta", control],
+    ["a newline inside the name", "Si\nta", control],
+    ["a tab inside the name", "Si\tta", control],
+    ["punctuation only", "---", noLetter],
+    ["a zero-width space only", "\u200b", noLetter],
+  ])("rejects %s with 422", async (_label, name, message) => {
+    const { id, res } = await send(name);
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toEqual([{ path: "name", message }]);
+    expect((await readUser(id)).name).toBe("Original");
+  });
+});
+
+describe("GET /api/v1/users", () => {
   it("lists active users for any staff member; inactive ones only for admins", async () => {
     const admin = await loginAs("admin");
     const member = await loginAs("member");
     const inactive = await createUser({ name: "Gone" });
-    await call(patchUser, { method: "PATCH", headers: admin.headers, params: { id: inactive.id }, body: { active: false } });
+    await patch(admin.headers, inactive.id, { active: false });
 
     const asMember = await call(listUsers, { headers: member.headers });
     expect(asMember.body.users.map((u: { id: string }) => u.id)).not.toContain(inactive.id);
@@ -4257,46 +4392,187 @@ describe("users API", () => {
     expect(asAdmin.body.users.map((u: { id: string }) => u.id)).toContain(inactive.id);
   });
 
+  it("returns only the public fields, ordered by name", async () => {
+    const me = await loginAs("front_desk", { name: "Bina" });
+    await createUser({ name: "Anil" });
+
+    const res = await call(listUsers, { path: "/api/v1/users?includeInactive=false", headers: me.headers });
+
+    expect(res.body.users.map((u: { name: string }) => u.name)).toEqual(["Anil", "Bina"]);
+    expect(Object.keys(res.body.users[0]).sort()).toEqual(
+      ["active", "email", "id", "image", "name", "role", "teamId", "timeZone"],
+    );
+  });
+
+  it("rejects an includeInactive value other than true or false", async () => {
+    const admin = await loginAs("admin");
+    const res = await call(listUsers, { path: "/api/v1/users?includeInactive=yes", headers: admin.headers });
+    expect(res.status).toBe(422);
+  });
+
+  it("requires a session", async () => {
+    expect((await call(listUsers)).status).toBe(401);
+  });
+});
+
+describe("PATCH /api/v1/users/[id]", () => {
   it("lets an admin change role and team", async () => {
     const admin = await loginAs("admin");
     const team = await createTeam("Development");
     const target = await createUser({ role: "front_desk" });
 
-    const res = await call(patchUser, {
-      method: "PATCH",
-      headers: admin.headers,
-      params: { id: target.id },
-      body: { role: "team_lead", teamId: team.id },
-    });
+    const res = await patch(admin.headers, target.id, { role: "team_lead", teamId: team.id });
     expect(res.status).toBe(200);
     expect(res.body.user).toMatchObject({ role: "team_lead", teamId: team.id });
   });
 
-  it("requires a team for team leads and members", async () => {
+  it("lets an admin change the role of a user who already has a team", async () => {
+    const admin = await loginAs("admin");
+    const team = await createTeam("Development");
+    const target = await createUser({ teamId: team.id });
+
+    const res = await patch(admin.headers, target.id, { role: "team_lead" });
+    expect(res.status).toBe(200);
+    expect(res.body.user).toMatchObject({ role: "team_lead", teamId: team.id });
+  });
+
+  it("lets an admin clear the team while moving a user to a role without one", async () => {
+    const admin = await loginAs("admin");
+    const team = await createTeam("Development");
+    const target = await createUser({ teamId: team.id });
+
+    const res = await patch(admin.headers, target.id, { role: "front_desk", teamId: null });
+    expect(res.status).toBe(200);
+    expect(res.body.user).toMatchObject({ role: "front_desk", teamId: null });
+  });
+
+  it.each(["member", "team_lead"] as const)("requires a team when the role becomes %s", async (role) => {
     const admin = await loginAs("admin");
     const target = await createUser({ role: "front_desk" });
-    const res = await call(patchUser, {
-      method: "PATCH",
-      headers: admin.headers,
-      params: { id: target.id },
-      body: { role: "member" },
-    });
+    const res = await patch(admin.headers, target.id, { role });
     expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toEqual(NEEDS_TEAM);
+    expect((await readUser(target.id)).role).toBe("front_desk");
   });
 
-  it("forbids non-admins from changing users", async () => {
-    const lead = await loginAs("team_lead");
+  it("refuses to clear a member's team", async () => {
+    const admin = await loginAs("admin");
+    const team = await createTeam("Development");
+    const target = await createUser({ teamId: team.id });
+    const res = await patch(admin.headers, target.id, { teamId: null });
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toEqual(NEEDS_TEAM);
+    expect((await readUser(target.id)).teamId).toBe(team.id);
+  });
+
+  it("deactivates, reactivates and renames a member who has no team", async () => {
+    const admin = await loginAs("admin");
     const target = await createUser();
-    const res = await call(patchUser, { method: "PATCH", headers: lead.headers, params: { id: target.id }, body: { name: "X" } });
-    expect(res.status).toBe(403);
+
+    for (const body of [{ active: false }, { active: true }, { name: "Renamed" }]) {
+      const res = await patch(admin.headers, target.id, body);
+      expect(res.status).toBe(200);
+      expect(res.body.user).toMatchObject(body);
+    }
   });
 
+  it.each([
+    ["an unknown teamId", UNKNOWN_ID],
+    ["a teamId that is not a UUID", "media"],
+  ])("rejects %s with 422", async (_label, teamId) => {
+    const admin = await loginAs("admin");
+    const target = await createUser();
+    const res = await patch(admin.headers, target.id, { teamId });
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toEqual([expect.objectContaining({ path: "teamId" })]);
+    expect(await db.select().from(teams)).toEqual([]);
+    expect((await readUser(target.id)).teamId).toBeNull();
+  });
+
+  it.each([
+    ["an unknown role", "role", { role: "owner" }],
+    ["a null role", "role", { role: null }],
+    ["a text active flag", "active", { active: "false" }],
+    ["a null active flag", "active", { active: null }],
+  ])("rejects %s with 422", async (_label, path, body) => {
+    const admin = await loginAs("admin");
+    const target = await createUser();
+    const res = await patch(admin.headers, target.id, body);
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toEqual([expect.objectContaining({ path })]);
+    expect(await readUser(target.id)).toMatchObject({ role: "member", active: true });
+  });
+
+  it.each([
+    ["an empty body", {}],
+    ["a body with only fields it does not take", { email: "other@example.com" }],
+  ])("rejects %s with 422", async (_label, body) => {
+    const admin = await loginAs("admin");
+    const target = await createUser();
+    expect((await patch(admin.headers, target.id, body)).status).toBe(422);
+  });
+
+  it("returns 404 for an unknown user id", async () => {
+    const admin = await loginAs("admin");
+    expect((await patch(admin.headers, UNKNOWN_ID, { name: "X" })).status).toBe(404);
+  });
+
+  it("returns 422 for a user id that is not a UUID", async () => {
+    const admin = await loginAs("admin");
+    expect((await patch(admin.headers, "not-a-uuid", { name: "X" })).status).toBe(422);
+  });
+
+  it("requires a session", async () => {
+    const target = await createUser();
+    expect((await patch({}, target.id, { active: false })).status).toBe(401);
+    expect((await readUser(target.id)).active).toBe(true);
+  });
+
+  it.each(["team_lead", "member", "front_desk"] as const)("forbids a %s from changing users", async (role) => {
+    const actor = await loginAs(role);
+    const target = await createUser();
+
+    expect((await patch(actor.headers, target.id, { name: "X" })).status).toBe(403);
+    expect((await patch(actor.headers, target.id, { role: "admin" })).status).toBe(403);
+    expect((await patch(actor.headers, actor.user.id, { role: "admin" })).status).toBe(403);
+
+    expect(await readUser(target.id)).toMatchObject({ name: "Test User", role: "member" });
+    expect((await readUser(actor.user.id)).role).toBe(role);
+  });
+
+  // UUIDs match in either case in PostgreSQL, so the self and last-admin checks must too.
+  describe.each([
+    ["as stored", (id: string) => id],
+    ["in upper case", (id: string) => id.toUpperCase()],
+  ])("on the admin's own id %s", (_label, spell) => {
+    it.each([
+      ["deactivate themselves", { active: false }],
+      ["change their own role", { role: "front_desk" }],
+    ])("does not let an admin %s", async (_action, body) => {
+      // The only admin, so getting past the self check would leave none.
+      const admin = await loginAs("admin");
+      const res = await patch(admin.headers, spell(admin.user.id), body);
+      expect(res.status).toBe(422);
+      expect(await readUser(admin.user.id)).toMatchObject({ role: "admin", active: true });
+    });
+  });
+
+  it("lets an admin rename themselves and resend their own role", async () => {
+    const admin = await loginAs("admin");
+    const res = await patch(admin.headers, admin.user.id, { name: "Boss", role: "admin", active: true });
+    expect(res.status).toBe(200);
+    expect(res.body.user).toMatchObject({ name: "Boss", role: "admin" });
+  });
+});
+
+describe("sessions on activation changes", () => {
   it("deactivating a user ends their sessions", async () => {
     const admin = await loginAs("admin");
     const target = await loginAs("member");
-    await call(patchUser, { method: "PATCH", headers: admin.headers, params: { id: target.user.id }, body: { active: false } });
+    await patch(admin.headers, target.user.id, { active: false });
 
     expect((await call(getMe, { headers: target.headers })).status).toBe(401);
+    expect(await sessionCount(target.user.id)).toBe(0);
   });
 
   it("reactivating a user does not bring back an old session", async () => {
@@ -4305,15 +4581,17 @@ describe("users API", () => {
     // Deactivate directly, so that the old session row survives until the reactivation.
     await db.update(user).set({ active: false }).where(eq(user.id, target.user.id));
 
-    await call(patchUser, { method: "PATCH", headers: admin.headers, params: { id: target.user.id }, body: { active: true } });
+    await patch(admin.headers, target.user.id, { active: true });
 
     expect((await call(getMe, { headers: target.headers })).status).toBe(401);
   });
 
-  it("stops admins from changing their own role or deactivating themselves", async () => {
+  it("keeps sessions when the active flag does not change", async () => {
     const admin = await loginAs("admin");
-    const res = await call(patchUser, { method: "PATCH", headers: admin.headers, params: { id: admin.user.id }, body: { active: false } });
-    expect(res.status).toBe(422);
+    const target = await loginAs("member");
+    await patch(admin.headers, target.user.id, { name: "Renamed", active: true });
+
+    expect((await call(getMe, { headers: target.headers })).status).toBe(200);
   });
 });
 
@@ -4331,6 +4609,30 @@ describe("updateUser last-admin guard", () => {
     await expect(updateUser(otherActor, remaining.id, { active: false })).rejects.toMatchObject({ code: "CONFLICT" });
     await expect(updateUser(otherActor, remaining.id, { role: "front_desk" })).rejects.toMatchObject({ code: "CONFLICT" });
   });
+
+  it.each([
+    ["demoting", { role: "front_desk" as const }],
+    ["deactivating", { active: false }],
+  ])("lets only one of two admins %s each other at the same moment succeed", async (_label, change) => {
+    const first = await createUser({ role: "admin" });
+    const second = await createUser({ role: "admin" });
+    const actorFor = (id: string) => ({ id, role: "admin" as const, teamId: null });
+
+    // A race can pass once by luck.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await db.update(user).set({ role: "admin", active: true });
+
+      const results = await Promise.allSettled([
+        updateUser(actorFor(first.id), second.id, change),
+        updateUser(actorFor(second.id), first.id, change),
+      ]);
+
+      expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+      expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "CONFLICT" } });
+      const rows = await db.select().from(user);
+      expect(rows.filter((u) => u.role === "admin" && u.active)).toHaveLength(1);
+    }
+  });
 });
 ```
 
@@ -4343,6 +4645,7 @@ Expected: FAIL — cannot resolve `@/app/api/v1/me/route`.
 
 ```ts
 import { roles } from "@/lib/roles";
+import { singleLineName } from "@/lib/single-line-name";
 import { z } from "@/server/http/zod";
 
 export const userSchema = z
@@ -4368,6 +4671,9 @@ export const listUsersQuery = z.object({
 });
 
 const timeZone = z.string().refine((tz) => {
+  // Intl also takes bare offsets such as "+05:45" (with either minus sign), which are not IANA
+  // names and ignore daylight saving.
+  if (/^[+\-\u2212]/.test(tz)) return false;
   try {
     new Intl.DateTimeFormat("en", { timeZone: tz });
     return true;
@@ -4378,7 +4684,7 @@ const timeZone = z.string().refine((tz) => {
 
 export const updateUserBody = z
   .object({
-    name: z.string().trim().min(1).max(80).optional(),
+    name: singleLineName(80).optional(),
     role: z.enum(roles).optional(),
     teamId: z.uuid().nullable().optional(),
     active: z.boolean().optional(),
@@ -4388,7 +4694,7 @@ export const updateUserBody = z
 
 export const updateMeBody = z
   .object({
-    name: z.string().trim().min(1).max(80).optional(),
+    name: singleLineName(80).optional(),
     timeZone: timeZone.optional(),
   })
   .refine((v) => Object.keys(v).length > 0, "Send at least one field")
@@ -4431,8 +4737,10 @@ export async function getUser(id: string) {
 export type UserPatch = { name?: string; role?: Role; teamId?: string | null; active?: boolean };
 
 export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
+  // PostgreSQL matches a UUID in either case, but the comparisons below are exact.
+  const userId = id.toLowerCase();
   const changesOwnRole = patch.role !== undefined && patch.role !== actor.role;
-  if (id === actor.id && (changesOwnRole || patch.active === false)) {
+  if (userId === actor.id && (changesOwnRole || patch.active === false)) {
     throw new ApiError("VALIDATION_FAILED", "You can't change your own role or deactivate yourself");
   }
 
@@ -4449,7 +4757,7 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
           .for("update")
       : [];
 
-    const [current] = await tx.select().from(user).where(eq(user.id, id)).for("update");
+    const [current] = await tx.select().from(user).where(eq(user.id, userId)).for("update");
     if (!current) throw new ApiError("NOT_FOUND", "User not found");
 
     const next = {
@@ -4459,7 +4767,9 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
       active: patch.active ?? current.active,
     };
 
-    if (roleRequiresTeam(next.role) && !next.teamId) {
+    // Only when the patch touches them, so a user who has no team can still be renamed or deactivated.
+    const changesPlacement = patch.role !== undefined || patch.teamId !== undefined;
+    if (changesPlacement && roleRequiresTeam(next.role) && !next.teamId) {
       throw new ApiError("VALIDATION_FAILED", "Some fields are invalid", {
         issues: [{ path: "teamId", message: "Team leads and members need a team" }],
       });
@@ -4467,13 +4777,13 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
     if (patch.teamId) await assertTeamExists(patch.teamId, tx);
 
     const losesAdmin = current.role === "admin" && current.active && (next.role !== "admin" || !next.active);
-    if (losesAdmin && !activeAdmins.some((admin) => admin.id !== id)) {
+    if (losesAdmin && !activeAdmins.some((admin) => admin.id !== userId)) {
       throw new ApiError("CONFLICT", "There must be at least one active admin");
     }
 
-    const [updated] = await tx.update(user).set(next).where(eq(user.id, id)).returning(userColumns);
+    const [updated] = await tx.update(user).set(next).where(eq(user.id, userId)).returning(userColumns);
     // Both directions: a session must not outlive deactivation, nor come back with reactivation.
-    if (next.active !== current.active) await tx.delete(session).where(eq(session.userId, id));
+    if (next.active !== current.active) await tx.delete(session).where(eq(session.userId, userId));
     return updated;
   });
 }
@@ -4533,7 +4843,7 @@ export const PATCH = handler({ body: updateMeBody }, async ({ user, body }) => {
 - [ ] **Step 8: Run it to verify it passes**
 
 Run: `pnpm test:integration tests/integration/users.test.ts`
-Expected: 10 passed (2 for `/me`, 7 for the users API, 1 for the last-admin guard).
+Expected: 86 passed.
 
 - [ ] **Step 9: Commit**
 
