@@ -68,6 +68,7 @@ src/
     email/mailer.ts                  SMTP mailer
     jobs/boss.ts                     pg-boss singleton + queue names
     jobs/queue.ts                    enqueueEmail
+    jobs/error-summary.ts            what is safe to log from an error
     jobs/email-worker.ts             email job handler
     teams/{schemas,service,openapi}.ts
     projects/{schemas,service,openapi}.ts
@@ -75,6 +76,7 @@ src/
     users/{credentials,schemas,service,openapi}.ts
     health/openapi.ts
   worker/index.ts                    worker process entry
+  worker/shutdown.ts                 run-once signal handling
   components/ui.tsx                  shared form UI
   app/
     api/auth/[...all]/route.ts
@@ -1476,8 +1478,8 @@ git commit -m 'feat(permissions): role permission table for m1 actions'
 ### Task 7: Email templates, mailer, job queue and worker
 
 **Files:**
-- Create: `src/server/email/templates.ts`, `src/server/email/mailer.ts`, `src/server/jobs/boss.ts`, `src/server/jobs/queue.ts`, `src/server/jobs/email-worker.ts`, `src/worker/index.ts`
-- Test: `tests/unit/email/templates.test.ts`, `tests/integration/email-worker.test.ts`, `tests/integration/boss.test.ts`
+- Create: `src/server/email/templates.ts`, `src/server/email/mailer.ts`, `src/server/jobs/error-summary.ts`, `src/server/jobs/boss.ts`, `src/server/jobs/queue.ts`, `src/server/jobs/email-worker.ts`, `src/worker/shutdown.ts`, `src/worker/index.ts`
+- Test: `tests/unit/email/templates.test.ts`, `tests/unit/email/mailer.test.ts`, `tests/unit/worker/shutdown.test.ts`, `tests/integration/boss.test.ts`, `tests/integration/email-worker.test.ts`, `tests/integration/worker-shutdown.test.ts`
 
 - [ ] **Step 1: Write the failing test `tests/unit/email/templates.test.ts`**
 
@@ -1489,6 +1491,7 @@ describe("inviteEmail", () => {
   it("includes the link in text and html, addressed to the invitee", () => {
     const msg = inviteEmail({ to: "a@x.com", inviterName: "Sita", url: "http://app/invite/abc" });
     expect(msg.to).toBe("a@x.com");
+    expect(msg.kind).toBe("invite");
     expect(msg.subject).toContain("Team Board");
     expect(msg.text).toContain("http://app/invite/abc");
     expect(msg.html).toContain('href="http://app/invite/abc"');
@@ -1504,6 +1507,7 @@ describe("inviteEmail", () => {
 describe("resetPasswordEmail", () => {
   it("includes the link and says it expires in 1 hour", () => {
     const msg = resetPasswordEmail({ to: "a@x.com", name: "Ram", url: "http://app/reset?token=t" });
+    expect(msg.kind).toBe("reset");
     expect(msg.text).toContain("http://app/reset?token=t");
     expect(msg.text).toContain("1 hour");
   });
@@ -1513,12 +1517,15 @@ describe("resetPasswordEmail", () => {
 - [ ] **Step 2: Run it to verify it fails**
 
 Run: `pnpm test:unit tests/unit/email/templates.test.ts`
-Expected: FAIL — cannot resolve `@/server/email/templates`.
+Expected: FAIL, cannot resolve `@/server/email/templates`.
 
 - [ ] **Step 3: Implement `src/server/email/templates.ts`**
 
+`kind` decides how long delivery is retried (see `queue.ts`).
+
 ```ts
-export type EmailMessage = { to: string; subject: string; text: string; html: string };
+export type EmailKind = "reset" | "invite";
+export type EmailMessage = { kind: EmailKind; to: string; subject: string; text: string; html: string };
 
 function escapeHtml(value: string): string {
   return value
@@ -1537,6 +1544,7 @@ export function inviteEmail(input: { to: string; inviterName: string; url: strin
   const inviter = escapeHtml(input.inviterName);
   const url = escapeHtml(input.url);
   return {
+    kind: "invite",
     to: input.to,
     subject: "You're invited to Team Board",
     text: `${input.inviterName} invited you to Team Board.\n\nCreate your account: ${input.url}\n\nThis link expires in 7 days.`,
@@ -1550,6 +1558,7 @@ export function resetPasswordEmail(input: { to: string; name: string; url: strin
   const name = escapeHtml(input.name);
   const url = escapeHtml(input.url);
   return {
+    kind: "reset",
     to: input.to,
     subject: "Reset your Team Board password",
     text: `Hi ${input.name},\n\nReset your password: ${input.url}\n\nThis link expires in 1 hour. If you didn't ask for this, ignore this email.`,
@@ -1565,7 +1574,46 @@ export function resetPasswordEmail(input: { to: string; name: string; url: strin
 Run: `pnpm test:unit tests/unit/email/templates.test.ts`
 Expected: 3 passed.
 
-- [ ] **Step 5: Implement `src/server/email/mailer.ts`**
+- [ ] **Step 5: Write the failing test `tests/unit/email/mailer.test.ts`**
+
+```ts
+import nodemailer from "nodemailer";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createSmtpMailer } from "@/server/email/mailer";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+describe("createSmtpMailer", () => {
+  it("gives up on an SMTP server that does not answer", () => {
+    vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost:5432/db");
+    vi.stubEnv("APP_URL", "http://localhost:3000");
+    vi.stubEnv("BETTER_AUTH_SECRET", "unit-test-secret-unit-test-secret-unit");
+    vi.stubEnv("SMTP_HOST", "localhost");
+    vi.stubEnv("SMTP_PORT", "1025");
+    vi.stubEnv("SMTP_SECURE", "false");
+    vi.stubEnv("SMTP_USER", "");
+    vi.stubEnv("SMTP_PASSWORD", "");
+    vi.stubEnv("MAIL_FROM", "noreply@test.local");
+    const createTransport = vi.spyOn(nodemailer, "createTransport");
+
+    createSmtpMailer();
+
+    expect(createTransport).toHaveBeenCalledWith(
+      expect.objectContaining({ connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 30_000 }),
+    );
+  });
+});
+```
+
+- [ ] **Step 6: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/email/mailer.test.ts`
+Expected: FAIL, cannot resolve `@/server/email/mailer`.
+
+- [ ] **Step 7: Implement `src/server/email/mailer.ts`**
 
 ```ts
 import nodemailer from "nodemailer";
@@ -1580,6 +1628,10 @@ export function createSmtpMailer(): Mailer {
     host: e.SMTP_HOST,
     port: e.SMTP_PORT,
     secure: e.SMTP_SECURE,
+    // nodemailer waits minutes by default, which would hold up the queue and a worker shutdown.
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 30_000,
     auth: e.SMTP_USER ? { user: e.SMTP_USER, pass: e.SMTP_PASSWORD } : undefined,
   });
   return {
@@ -1590,142 +1642,7 @@ export function createSmtpMailer(): Mailer {
 }
 ```
 
-- [ ] **Step 6: Implement `src/server/jobs/boss.ts`**
-
-Two things matter beyond starting pg-boss:
-
-- A failed start must not stay cached, or one database outage at first use breaks every later email until a restart. The half-started instance is stopped.
-- Email jobs hold live reset and invite links, so the queue sets `deleteAfterSeconds` to 1 hour. In pg-boss 12 jobs inherit it from the queue when sent. `createQueue` ignores an existing queue, hence `updateQueue`. The cleanup runs once per `maintenanceIntervalSeconds` (default 24 hours), so that is lowered to 60 seconds. It covers completed and permanently failed jobs, and only runs while a web or worker process is up.
-
-`tests/integration/boss.test.ts` in Step 10 covers both. Write it first and watch it fail.
-
-```ts
-import { PgBoss, type QueueOptions } from "pg-boss";
-import { env } from "@/lib/env";
-
-export const QUEUES = { email: "email" } as const;
-
-// Email jobs hold live password-reset and invite links, which are otherwise stored only as hashes,
-// so finished jobs (completed or failed for good) must not stay for pg-boss's default 7 days.
-const QUEUE_OPTIONS: Record<keyof typeof QUEUES, QueueOptions> = {
-  email: { deleteAfterSeconds: 60 * 60 },
-};
-
-let starting: Promise<PgBoss> | undefined;
-
-async function startBoss(): Promise<PgBoss> {
-  // pg-boss only runs its cleanup once a day by default, which would outlast the limit above.
-  const boss = new PgBoss({ connectionString: env().DATABASE_URL, maintenanceIntervalSeconds: 60 });
-  boss.on("error", (err) => console.error("pg-boss error", err));
-  try {
-    await boss.start();
-    for (const [key, name] of Object.entries(QUEUES)) {
-      const options = QUEUE_OPTIONS[key as keyof typeof QUEUES];
-      // createQueue leaves an existing queue as it is, so updateQueue applies the options to it.
-      await boss.createQueue(name, options);
-      await boss.updateQueue(name, options);
-    }
-  } catch (err) {
-    // Close whatever did start; the start error is the one worth reporting.
-    await boss.stop().catch((stopErr) => console.error("pg-boss stop failed", stopErr));
-    throw err;
-  }
-  return boss;
-}
-
-/** One started pg-boss instance per process, with every queue created. */
-export function getBoss(): Promise<PgBoss> {
-  starting ??= startBoss().catch((err) => {
-    starting = undefined; // so that the next call tries again
-    throw err;
-  });
-  return starting;
-}
-
-export async function stopBoss(): Promise<void> {
-  const pending = starting;
-  if (!pending) return;
-  starting = undefined;
-  // A failed start has already cleaned up, and its error went to whoever called getBoss().
-  const boss = await pending.catch(() => undefined);
-  await boss?.stop();
-}
-```
-
-- [ ] **Step 7: Implement `src/server/jobs/queue.ts`**
-
-```ts
-import type { EmailMessage } from "@/server/email/templates";
-import { QUEUES, getBoss } from "./boss";
-
-/** Queues an email; the worker sends it, retrying 5 times with exponential backoff from 30 s. */
-export async function enqueueEmail(message: EmailMessage): Promise<void> {
-  const boss = await getBoss();
-  await boss.send(QUEUES.email, message, { retryLimit: 5, retryDelay: 30, retryBackoff: true });
-}
-```
-
-- [ ] **Step 8: Implement `src/server/jobs/email-worker.ts`**
-
-```ts
-import type { PgBoss } from "pg-boss";
-import type { Mailer } from "@/server/email/mailer";
-import type { EmailMessage } from "@/server/email/templates";
-import { QUEUES } from "./boss";
-
-export async function startEmailWorker(boss: PgBoss, mailer: Mailer): Promise<void> {
-  await boss.work<EmailMessage>(QUEUES.email, async (jobs) => {
-    for (const job of jobs) {
-      await mailer.send(job.data);
-    }
-  });
-}
-```
-
-A thrown error fails the job, and pg-boss retries it using the options from `enqueueEmail`.
-
-- [ ] **Step 9: Write the failing integration test `tests/integration/email-worker.test.ts`**
-
-```ts
-import { afterAll, describe, expect, it } from "vitest";
-import type { EmailMessage } from "@/server/email/templates";
-import { getBoss, stopBoss } from "@/server/jobs/boss";
-import { startEmailWorker } from "@/server/jobs/email-worker";
-import { enqueueEmail } from "@/server/jobs/queue";
-
-afterAll(async () => {
-  await stopBoss();
-});
-
-async function waitFor(check: () => boolean, timeoutMs = 15_000) {
-  const start = Date.now();
-  while (!check()) {
-    if (Date.now() - start > timeoutMs) throw new Error("timed out");
-    await new Promise((r) => setTimeout(r, 200));
-  }
-}
-
-describe("email worker", () => {
-  it("sends a queued email through the mailer", async () => {
-    const sent: EmailMessage[] = [];
-    await startEmailWorker(await getBoss(), { send: async (m) => void sent.push(m) });
-
-    await enqueueEmail({ to: "a@x.com", subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
-
-    await waitFor(() => sent.length === 1);
-    expect(sent[0]).toEqual({ to: "a@x.com", subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
-  });
-});
-```
-
-- [ ] **Step 10: Run it to verify it passes**
-
-Run: `pnpm test:integration tests/integration/email-worker.test.ts`
-Expected: 1 passed (it can take a few seconds while pg-boss polls).
-
-If it fails because `boss.work` delivers a single job rather than an array, check `node_modules/pg-boss/dist/types.d.ts` (`WorkHandler`) and adjust Step 8; the 12.x types checked for this plan declare `(job: Job<ReqData>[]) => Promise<ResData>`.
-
-Then `tests/integration/boss.test.ts`:
+- [ ] **Step 8: Write the failing test `tests/integration/boss.test.ts`**
 
 ```ts
 import { PgBoss } from "pg-boss";
@@ -1745,7 +1662,7 @@ afterAll(async () => {
   await stopBoss();
 });
 
-const message = (to: string) => ({ to, subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
+const message = (to: string) => ({ kind: "reset" as const, to, subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
 
 async function jobFor(to: string) {
   const { rows } = await pool.query<{ id: string; state: string; deletion_seconds: number }>(
@@ -1785,6 +1702,40 @@ describe("getBoss", () => {
   });
 });
 
+describe("dev reloads", () => {
+  it("reuses the started instance when the module is loaded again", async () => {
+    const boss = await getBoss();
+    vi.resetModules();
+    const reloaded = await import("@/server/jobs/boss");
+
+    expect(reloaded.getBoss).not.toBe(getBoss);
+    expect(await reloaded.getBoss()).toBe(boss);
+  });
+});
+
+describe("pg-boss error logging", () => {
+  const failure = (message: string) => Object.assign(new Error(message), { code: "57P01", detail: "private" });
+
+  it("logs only the message and code of an error event", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    (await getBoss()).emit("error", failure("connection lost"));
+
+    expect(error.mock.calls).toEqual([["pg-boss error", { message: "connection lost", code: "57P01" }]]);
+  });
+
+  it("logs only the message and code when the cleanup stop fails", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(PgBoss.prototype, "createQueue").mockRejectedValueOnce(new Error("no queue"));
+    const stop = vi.spyOn(PgBoss.prototype, "stop").mockRejectedValueOnce(failure("cannot stop"));
+
+    await expect(getBoss()).rejects.toThrow("no queue");
+
+    expect(error.mock.calls).toEqual([["pg-boss stop failed", { message: "cannot stop", code: "57P01" }]]);
+    await (stop.mock.contexts[0] as PgBoss).stop(); // the mocked call left it running
+  });
+});
+
 describe("email job retention", () => {
   it("applies the 1 hour limit to a queue that already exists", async () => {
     await (await getBoss()).updateQueue(QUEUES.email, { deleteAfterSeconds: 604_800 });
@@ -1819,27 +1770,474 @@ describe("email job retention", () => {
 });
 ```
 
-Run: `pnpm test:integration tests/integration/boss.test.ts`
-Expected: 6 passed.
+- [ ] **Step 9: Run it to verify it fails**
 
-- [ ] **Step 11: Implement `src/worker/index.ts`**
+Run: `pnpm test:integration tests/integration/boss.test.ts`
+Expected: FAIL, cannot resolve `@/server/jobs/boss`.
+
+- [ ] **Step 10: Implement `src/server/jobs/error-summary.ts`**
+
+```ts
+/** What is safe to log from a database error: the whole object can carry query values. */
+export function errorSummary(err: unknown): { message?: string; code?: string } {
+  const { message, code } = (err ?? {}) as { message?: string; code?: string };
+  return { message, code };
+}
+```
+
+- [ ] **Step 11: Implement `src/server/jobs/boss.ts`**
+
+Beyond starting pg-boss:
+
+- A failed start must not stay cached, or one database outage at first use breaks every later email until a restart. The half-started instance is stopped.
+- Email jobs hold live reset and invite links, so the queue sets `deleteAfterSeconds` to 1 hour. In pg-boss 12 jobs inherit it from the queue when sent. `createQueue` ignores an existing queue, hence `updateQueue`. The cleanup runs once per `maintenanceIntervalSeconds` (default 24 hours), so that is lowered to 60 seconds. It covers completed and permanently failed jobs, and only runs while a web or worker process is up.
+- pg-boss errors are logged as message and code only.
+- Outside production the instance is kept on `globalThis`, as in `src/db/client.ts`.
+
+```ts
+import { PgBoss, type QueueOptions } from "pg-boss";
+import { env } from "@/lib/env";
+import { errorSummary } from "./error-summary";
+
+export const QUEUES = { email: "email" } as const;
+
+// Email jobs hold live password-reset and invite links, which are otherwise stored only as hashes,
+// so finished jobs (completed or failed for good) must not stay for pg-boss's default 7 days.
+const QUEUE_OPTIONS: Record<keyof typeof QUEUES, QueueOptions> = {
+  email: { deleteAfterSeconds: 60 * 60 },
+};
+
+// Kept on globalThis outside production so a dev reload does not leave the old instance running.
+const globalForBoss = globalThis as unknown as { teamBoardBoss?: { starting?: Promise<PgBoss> } };
+const cache = globalForBoss.teamBoardBoss ?? {};
+if (process.env.NODE_ENV !== "production") globalForBoss.teamBoardBoss = cache;
+
+async function startBoss(): Promise<PgBoss> {
+  // pg-boss only runs its cleanup once a day by default, which would outlast the limit above.
+  const boss = new PgBoss({ connectionString: env().DATABASE_URL, maintenanceIntervalSeconds: 60 });
+  boss.on("error", (err) => console.error("pg-boss error", errorSummary(err)));
+  try {
+    await boss.start();
+    for (const [key, name] of Object.entries(QUEUES)) {
+      const options = QUEUE_OPTIONS[key as keyof typeof QUEUES];
+      // createQueue leaves an existing queue as it is, so updateQueue applies the options to it.
+      await boss.createQueue(name, options);
+      await boss.updateQueue(name, options);
+    }
+  } catch (err) {
+    // Close whatever did start; the start error is the one worth reporting.
+    await boss.stop().catch((stopErr) => console.error("pg-boss stop failed", errorSummary(stopErr)));
+    throw err;
+  }
+  return boss;
+}
+
+/** One started pg-boss instance per process, with every queue created. */
+export function getBoss(): Promise<PgBoss> {
+  cache.starting ??= startBoss().catch((err) => {
+    cache.starting = undefined; // so that the next call tries again
+    throw err;
+  });
+  return cache.starting;
+}
+
+export async function stopBoss(): Promise<void> {
+  const pending = cache.starting;
+  if (!pending) return;
+  cache.starting = undefined;
+  // A failed start has already cleaned up, and its error went to whoever called getBoss().
+  const boss = await pending.catch(() => undefined);
+  await boss?.stop();
+}
+```
+
+- [ ] **Step 12: Write the failing test `tests/integration/email-worker.test.ts`**
+
+```ts
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { pool } from "@/db/client";
+import type { EmailMessage } from "@/server/email/templates";
+import { QUEUES, getBoss, stopBoss } from "@/server/jobs/boss";
+import { startEmailWorker } from "@/server/jobs/email-worker";
+import { enqueueEmail } from "@/server/jobs/queue";
+
+// pg-boss tables are not reset between tests, and stopping the instance also stops its workers.
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await (await getBoss()).deleteAllJobs(QUEUES.email);
+  await stopBoss();
+});
+
+afterAll(async () => {
+  await stopBoss();
+});
+
+async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 15_000) {
+  const start = Date.now();
+  while (!(await check())) {
+    if (Date.now() - start > timeoutMs) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
+const message = (kind: EmailMessage["kind"] = "reset"): EmailMessage => ({
+  kind,
+  to: "secret.person@x.com",
+  subject: "Secret subject",
+  text: "http://app/reset?token=secret-token",
+  html: '<a href="http://app/reset?token=secret-token">Reset</a>',
+});
+
+async function storedJob() {
+  const { rows } = await pool.query<{
+    id: string;
+    state: string;
+    retry_limit: number;
+    retry_delay: number;
+    retry_backoff: boolean;
+    retry_delay_max: number;
+    retention: number;
+    lifetime: number;
+  }>(
+    `select id, state, retry_limit, retry_delay, retry_backoff, retry_delay_max,
+       extract(epoch from keep_until - start_after)::int as retention,
+       round(extract(epoch from (data->>'expiresAt')::timestamptz - created_on))::int as lifetime
+     from pgboss.job where name = $1`,
+    [QUEUES.email],
+  );
+  return rows[0];
+}
+
+describe("enqueueEmail", () => {
+  it.each([
+    { kind: "reset", retryLimit: 12, retryDelayMax: 300, lifetime: 3600 },
+    { kind: "invite", retryLimit: 30, retryDelayMax: 3600, lifetime: 604_800 },
+  ] as const)("stores the delivery settings for a $kind email", async (expected) => {
+    await enqueueEmail(message(expected.kind));
+
+    const job = await storedJob();
+    expect(job).toMatchObject({
+      retry_limit: expected.retryLimit,
+      retry_delay: 30,
+      retry_backoff: true,
+      retry_delay_max: expected.retryDelayMax,
+      retention: expected.lifetime,
+    });
+    // expiresAt comes from this process's clock and created_on from the database's.
+    expect(Math.abs(job.lifetime - expected.lifetime)).toBeLessThan(10);
+  });
+});
+
+describe("email worker", () => {
+  it("sends a queued email through the mailer", async () => {
+    const sent: EmailMessage[] = [];
+    await startEmailWorker(await getBoss(), { send: async (m) => void sent.push(m) });
+
+    await enqueueEmail(message());
+
+    await waitFor(() => sent.length === 1);
+    expect(sent[0]).toEqual(message());
+  });
+
+  it("completes an expired job without sending it", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const send = vi.fn(async () => {});
+    await enqueueEmail(message("invite"));
+    const { id } = await storedJob();
+    await pool.query(
+      `update pgboss.job set data = jsonb_set(data, '{expiresAt}', to_jsonb('2000-01-01T00:00:00.000Z'::text))
+       where id = $1`,
+      [id],
+    );
+
+    await startEmailWorker(await getBoss(), { send });
+
+    await waitFor(async () => (await storedJob()).state === "completed");
+    expect(send).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith("email expired, not sent", { id, kind: "invite" });
+  });
+
+  it("leaves a failed job to be retried and logs nothing private", async () => {
+    const logs = (["log", "info", "warn", "error"] as const).map((method) =>
+      vi.spyOn(console, method).mockImplementation(() => {}),
+    );
+    // SMTP errors can quote the recipient and the message back.
+    const failure = Object.assign(new Error("550 secret.person@x.com rejected ?token=secret-token"), {
+      code: "EENVELOPE",
+      responseCode: 421,
+    });
+    await enqueueEmail(message());
+    const { id } = await storedJob();
+
+    await startEmailWorker(await getBoss(), { send: () => Promise.reject(failure) });
+
+    await waitFor(async () => (await storedJob()).state === "retry");
+    const calls = logs.flatMap((spy) => spy.mock.calls);
+    expect(calls).toEqual([
+      ["email send failed", { id, kind: "reset", retryCount: 0, code: "EENVELOPE", responseCode: 421 }],
+    ]);
+  });
+});
+```
+
+- [ ] **Step 13: Run it to verify it fails**
+
+Run: `pnpm test:integration tests/integration/email-worker.test.ts`
+Expected: FAIL, cannot resolve `@/server/jobs/email-worker`.
+
+- [ ] **Step 14: Implement `src/server/jobs/queue.ts`**
+
+An SMTP outage must not lose mail, so a reset email is retried for most of its hour and an invite for about a day (30 retries, at most an hour apart). pg-boss restarts `retentionSeconds` at each retry and does not check it when fetching, hence `expiresAt`.
+
+```ts
+import type { SendOptions } from "pg-boss";
+import type { EmailKind, EmailMessage } from "@/server/email/templates";
+import { QUEUES, getBoss } from "./boss";
+
+export type EmailJob = EmailMessage & { expiresAt: string };
+
+// How long the link in each kind of email stays valid. Retrying for longer is pointless.
+const LIFETIME_SECONDS: Record<EmailKind, number> = {
+  reset: 60 * 60,
+  invite: 7 * 24 * 60 * 60,
+};
+
+const SEND_OPTIONS: Record<EmailKind, SendOptions> = {
+  reset: { retryLimit: 12, retryDelayMax: 5 * 60 },
+  invite: { retryLimit: 30, retryDelayMax: 60 * 60 },
+};
+
+/** Queues an email; the worker sends it, retrying with exponential backoff from 30 s. */
+export async function enqueueEmail(message: EmailMessage): Promise<void> {
+  const boss = await getBoss();
+  const lifetime = LIFETIME_SECONDS[message.kind];
+  // pg-boss restarts the retention period at each retry and does not check it when fetching,
+  // so the worker needs its own deadline.
+  const job: EmailJob = { ...message, expiresAt: new Date(Date.now() + lifetime * 1000).toISOString() };
+  await boss.send(QUEUES.email, job, {
+    ...SEND_OPTIONS[message.kind],
+    retryDelay: 30,
+    retryBackoff: true,
+    retentionSeconds: lifetime,
+  });
+}
+```
+
+- [ ] **Step 15: Implement `src/server/jobs/email-worker.ts`**
+
+A thrown error fails the job, and pg-boss retries it with the options from `enqueueEmail`. The log carries codes only, because an SMTP error message can quote the recipient or the message. An expired job is completed without being sent.
+
+```ts
+import type { PgBoss } from "pg-boss";
+import type { Mailer } from "@/server/email/mailer";
+import { QUEUES } from "./boss";
+import type { EmailJob } from "./queue";
+
+export async function startEmailWorker(boss: PgBoss, mailer: Mailer): Promise<void> {
+  await boss.work<EmailJob>(QUEUES.email, async (jobs) => {
+    for (const job of jobs) {
+      const { expiresAt, ...message } = job.data;
+      if (Date.parse(expiresAt) <= Date.now()) {
+        // Returning completes the job: the link in it no longer works.
+        console.log("email expired, not sent", { id: job.id, kind: message.kind });
+        continue;
+      }
+      try {
+        await mailer.send(message);
+      } catch (err) {
+        // Codes only: an SMTP error message can quote the recipient or the message.
+        const { code, responseCode } = err as { code?: string; responseCode?: number };
+        const { id, retryCount } = job;
+        console.error("email send failed", { id, kind: message.kind, retryCount, code, responseCode });
+        throw err; // pg-boss retries it
+      }
+    }
+  });
+}
+```
+
+- [ ] **Step 16: Run the tests to verify they pass**
+
+Run: `pnpm test:unit tests/unit/email && pnpm test:integration tests/integration/boss.test.ts tests/integration/email-worker.test.ts`
+Expected: all passed (pg-boss polling makes this take a few seconds).
+
+- [ ] **Step 17: Write the failing test `tests/unit/worker/shutdown.test.ts`**
+
+```ts
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createShutdown } from "@/worker/shutdown";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("createShutdown", () => {
+  it("stops once, and a second call does not exit before the first stop finishes", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    let finish: () => void = () => {};
+    const stop = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)));
+    const exit = vi.fn();
+    const shutdown = createShutdown(stop, exit);
+
+    const first = shutdown();
+    await shutdown();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(exit).not.toHaveBeenCalled();
+
+    finish();
+    await first;
+    expect(exit.mock.calls).toEqual([[0]]);
+  });
+
+  it("logs a failed stop and exits 1", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const exit = vi.fn();
+    const failure = Object.assign(new Error("connection lost"), { code: "57P01", detail: "private" });
+
+    await createShutdown(() => Promise.reject(failure), exit)();
+
+    expect(error).toHaveBeenCalledWith("worker stop failed", { message: "connection lost", code: "57P01" });
+    expect(exit.mock.calls).toEqual([[1]]);
+  });
+});
+```
+
+- [ ] **Step 18: Run it to verify it fails**
+
+Run: `pnpm test:unit tests/unit/worker`
+Expected: FAIL, cannot resolve `@/worker/shutdown`.
+
+- [ ] **Step 19: Write the failing test `tests/integration/worker-shutdown.test.ts`**
+
+It runs the real worker process against a slow SMTP server.
+
+```ts
+import { spawn, type ChildProcess } from "node:child_process";
+import { createServer, type AddressInfo } from "node:net";
+import { afterAll, describe, expect, it } from "vitest";
+import { pool } from "@/db/client";
+import { QUEUES, getBoss, stopBoss } from "@/server/jobs/boss";
+import { enqueueEmail } from "@/server/jobs/queue";
+
+/** An SMTP server that takes 3 seconds to accept a message. */
+function slowSmtpServer() {
+  let onData: () => void;
+  const receivingData = new Promise<void>((resolve) => (onData = resolve));
+  const server = createServer((socket) => {
+    let inData = false;
+    let body = "";
+    socket.on("error", () => {});
+    socket.write("220 slow ready\r\n");
+    socket.on("data", (chunk) => {
+      const text = chunk.toString();
+      if (inData) {
+        body += text; // the end marker can arrive split across chunks
+        if (!body.endsWith("\r\n.\r\n")) return;
+        inData = false;
+        onData();
+        setTimeout(() => socket.write("250 accepted\r\n"), 3000);
+      } else if (text.startsWith("DATA")) {
+        inData = true;
+        socket.write("354 go on\r\n");
+      } else if (text.startsWith("QUIT")) {
+        socket.end("221 bye\r\n");
+      } else {
+        socket.write("250 ok\r\n");
+      }
+    });
+  });
+  return { server, receivingData };
+}
+
+const smtp = slowSmtpServer();
+let worker: ChildProcess | undefined;
+
+afterAll(async () => {
+  worker?.kill("SIGKILL");
+  smtp.server.close();
+  await (await getBoss()).deleteAllJobs(QUEUES.email);
+  await stopBoss();
+});
+
+describe("worker process", () => {
+  it("finishes the email it is sending when told twice to stop", async () => {
+    await new Promise<void>((resolve) => smtp.server.listen(0, "127.0.0.1", resolve));
+    await enqueueEmail({ kind: "reset", to: "slow@x.com", subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
+
+    const child = spawn(process.execPath, ["--import", "tsx", "src/worker/index.ts"], {
+      // These override .env, which the worker loads for anything not already set.
+      env: {
+        ...process.env,
+        SMTP_HOST: "127.0.0.1",
+        SMTP_PORT: String((smtp.server.address() as AddressInfo).port),
+        SMTP_SECURE: "false",
+        SMTP_USER: "",
+        SMTP_PASSWORD: "",
+      },
+      stdio: "inherit",
+    });
+    worker = child;
+    const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+
+    await smtp.receivingData;
+    child.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 500));
+    child.kill("SIGINT");
+
+    expect(await exited).toBe(0);
+    const { rows } = await pool.query("select state from pgboss.job where name = $1 and data->>'to' = $2", [
+      QUEUES.email,
+      "slow@x.com",
+    ]);
+    expect(rows).toEqual([{ state: "completed" }]);
+  });
+});
+```
+
+- [ ] **Step 20: Implement `src/worker/shutdown.ts`**
+
+A second signal must not exit while the first stop waits (up to pg-boss's 30 seconds) for an email being sent.
+
+```ts
+import { errorSummary } from "@/server/jobs/error-summary";
+
+/**
+ * Signal handler that stops the worker once. Later signals do nothing, so that they cannot cut the
+ * first stop short while it waits for an email that is being sent.
+ */
+export function createShutdown(stop: () => Promise<void>, exit: (code: number) => void) {
+  let stopping = false;
+  return async (): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
+    console.log("worker stopping");
+    try {
+      await stop();
+    } catch (err) {
+      console.error("worker stop failed", errorSummary(err));
+      return exit(1);
+    }
+    exit(0);
+  };
+}
+```
+
+- [ ] **Step 21: Implement `src/worker/index.ts`**
 
 ```ts
 import "dotenv/config";
 import { createSmtpMailer } from "@/server/email/mailer";
 import { getBoss, stopBoss } from "@/server/jobs/boss";
 import { startEmailWorker } from "@/server/jobs/email-worker";
+import { createShutdown } from "./shutdown";
 
 async function main() {
   const boss = await getBoss();
   await startEmailWorker(boss, createSmtpMailer());
   console.log("worker ready");
 
-  const shutdown = async () => {
-    console.log("worker stopping");
-    await stopBoss();
-    process.exit(0);
-  };
+  const shutdown = createShutdown(stopBoss, (code) => process.exit(code));
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
 }
@@ -1850,15 +2248,20 @@ main().catch((err) => {
 });
 ```
 
-- [ ] **Step 12: Run the worker against the dev database**
+- [ ] **Step 22: Run them to verify they pass**
+
+Run: `pnpm test:unit tests/unit/worker && pnpm test:integration tests/integration/worker-shutdown.test.ts`
+Expected: 3 passed.
+
+- [ ] **Step 23: Run the worker against the dev database**
 
 Run: `pnpm worker`
 Expected: prints `worker ready`. Stop it with Ctrl+C (prints `worker stopping`).
 
-- [ ] **Step 13: Commit**
+- [ ] **Step 24: Commit**
 
 ```bash
-git add src/server/email/ src/server/jobs/ src/worker/ tests/unit/email/ tests/integration/email-worker.test.ts tests/integration/boss.test.ts
+git add src/server/email/ src/server/jobs/ src/worker/ tests/unit/email/ tests/unit/worker/ tests/integration/boss.test.ts tests/integration/email-worker.test.ts tests/integration/worker-shutdown.test.ts
 git commit -m 'feat(jobs): email templates, pg-boss queue and worker'
 ```
 
@@ -5545,6 +5948,8 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
     mem_limit: 384m
+    # Longer than pg-boss's 30 s graceful stop, so an email being sent can finish.
+    stop_grace_period: 40s
 
 volumes:
   pgdata:
