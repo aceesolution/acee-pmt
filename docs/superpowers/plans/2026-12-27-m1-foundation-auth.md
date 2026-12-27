@@ -63,6 +63,7 @@ src/
     http/openapi-document.ts         builds the OpenAPI document
     permissions/permissions.ts       can / assertCan
     auth/auth.ts                     Better Auth instance (lazy)
+    auth/bearer.ts                   isBearerRequest
     auth/session.ts                  getSessionUser
     auth/email-limits.ts             per-email sign-in and reset limits
     email/templates.ts               invite + reset emails
@@ -2271,7 +2272,7 @@ git commit -m 'feat(jobs): email templates, pg-boss queue and worker'
 ### Task 8: Better Auth, session helper and user credentials
 
 **Files:**
-- Create: `src/server/users/credentials.ts`, `src/server/auth/auth.ts`, `src/server/auth/session.ts`, `src/server/auth/email-limits.ts`, `src/app/api/auth/[...all]/route.ts`
+- Create: `src/server/users/credentials.ts`, `src/server/auth/auth.ts`, `src/server/auth/bearer.ts`, `src/server/auth/session.ts`, `src/server/auth/email-limits.ts`, `src/app/api/auth/[...all]/route.ts`
 - Modify: `src/server/http/rate-limit.ts` (from Task 5: pruning, `clear` and `size`), `tests/integration/setup.ts`
 - Create: `tests/integration/helpers/{users,http,auth-http}.ts`
 - Test: `tests/integration/{auth,auth-limits,auth-ip-limits,auth-endpoints,credentials}.test.ts`, `tests/unit/http/rate-limit.test.ts`
@@ -2511,6 +2512,8 @@ function createAuth() {
       maxPasswordLength: MAX_PASSWORD_LENGTH,
       resetPasswordTokenExpiresIn: 60 * 60,
       revokeSessionsOnPasswordReset: true,
+      // A new password ends the block that guesses at the old one caused.
+      onPasswordReset: async ({ user }) => emailLimiters.signIn.clear(emailKey(user.email)),
       sendResetPassword: async ({ user, url }) => {
         try {
           await enqueueEmail(resetPasswordEmail({ to: user.email, name: user.name, url }));
@@ -2583,11 +2586,24 @@ export function getAuth() {
 }
 ```
 
-- [ ] **Step 5: Implement `src/server/auth/session.ts`**
+- [ ] **Step 5: Implement `src/server/auth/bearer.ts` and `src/server/auth/session.ts`**
+
+`bearer.ts` is separate so that tests which mock `session.ts` keep the real check.
+
+```ts
+/**
+ * Whether the request authenticates with a bearer token. Browsers send cookies and HTTP Basic
+ * credentials on their own, but never a bearer token.
+ */
+export function isBearerRequest(headers: Headers): boolean {
+  return /^bearer /i.test(headers.get("authorization") ?? "");
+}
+```
 
 ```ts
 import type { Role } from "@/lib/roles";
 import { getAuth } from "./auth";
+import { isBearerRequest } from "./bearer";
 
 export type SessionUser = {
   id: string;
@@ -2605,8 +2621,7 @@ export type SessionUser = {
  * the row alone would stop GET /api/auth/get-session from renewing the cookie.
  */
 export async function getSessionUser(headers: Headers): Promise<SessionUser | null> {
-  const isBearer = /^bearer /i.test(headers.get("authorization") ?? "");
-  const result = await getAuth().api.getSession({ headers, query: { disableRefresh: !isBearer } });
+  const result = await getAuth().api.getSession({ headers, query: { disableRefresh: !isBearerRequest(headers) } });
   if (!result) return null;
   const u = result.user;
   if (!u.active) return null;
@@ -3096,7 +3111,7 @@ describe("password reset", () => {
 ```ts
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSessionUser } from "@/server/auth/session";
-import { authPost } from "./helpers/auth-http";
+import { authPost, requestResetToken } from "./helpers/auth-http";
 import { createUser } from "./helpers/users";
 
 vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
@@ -3156,6 +3171,18 @@ describe("failed sign-ins per email", () => {
     expect(await getSessionUser(new Headers({ authorization: `Bearer ${ok.headers.get("set-auth-token")}` }))).not.toBeNull();
 
     expect(await statuses(11, () => signInAs(EMAIL, WRONG))).toEqual([...Array(10).fill(401), 429]);
+  });
+
+  it("is cleared by a password reset", async () => {
+    await createUser({ email: EMAIL });
+    await statuses(10, () => signInAs(EMAIL, WRONG));
+    expect((await signInAs(EMAIL, WRONG)).status).toBe(429);
+
+    const token = await requestResetToken(EMAIL);
+    const newPassword = "brand-new-password-456";
+    expect((await authPost("/reset-password", { token, newPassword })).status).toBe(200);
+
+    expect((await signInAs(EMAIL, newPassword)).status).toBe(200);
   });
 
   it("does not count successful sign-ins", async () => {
@@ -3486,6 +3513,11 @@ One commit per logical change, staging the files by name.
 - Create: `src/server/http/handler.ts`, `src/app/api/v1/health/route.ts`
 - Test: `tests/unit/http/handler.test.ts`, `tests/integration/health.test.ts`
 
+**Behavior to keep:**
+- The cross-origin check is skipped for bearer requests only (`isBearerRequest`, Task 8). Browsers send Basic credentials on their own.
+- `session: false` skips the session lookup, so health answers 503 rather than 500 when the database is down. Other routes, public ones included, still get `user`.
+- Health responses carry `Cache-Control: no-store`. Route handlers are not cached by default in Next.js 16; `pnpm build` must list `/api/v1/health` as `ƒ` (dynamic).
+
 - [ ] **Step 1: Write the failing test `tests/unit/http/handler.test.ts`**
 
 ```ts
@@ -3526,6 +3558,21 @@ describe("handler", () => {
     const route = handler({ auth: false }, async ({ user }) => json({ user }));
     const res = await route(new Request("http://localhost:3000/api/v1/x"), ctx());
     expect(await res.json()).toEqual({ user: null });
+  });
+
+  it("gives public routes the signed-in user", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const route = handler({ auth: false }, async ({ user }) => json({ user }));
+    const res = await route(new Request("http://localhost:3000/api/v1/x"), ctx());
+    expect(await res.json()).toEqual({ user: member });
+  });
+
+  it("does not look up the session when the route opts out", async () => {
+    vi.mocked(getSessionUser).mockRejectedValue(new Error("database is down"));
+    const route = handler({ auth: false, session: false }, async ({ user }) => json({ user }));
+    const res = await route(new Request("http://localhost:3000/api/v1/x"), ctx());
+    expect(await res.json()).toEqual({ user: null });
+    expect(getSessionUser).not.toHaveBeenCalled();
   });
 
   it("validates the body and returns 422 with field issues", async () => {
@@ -3580,6 +3627,17 @@ describe("handler", () => {
       (await route(post({}, { origin: "https://evil.example", authorization: "Bearer t" }), ctx())).status,
     ).toBe(200);
   });
+
+  it("blocks another origin when the Authorization header is not a bearer token", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const route = handler({ body: z.object({}) }, async () => json({}));
+    // Browsers send Basic credentials on their own, together with the session cookie.
+    const res = await route(
+      post({}, { origin: "https://evil.example", authorization: "Basic dXNlcjpwYXNz" }),
+      ctx(),
+    );
+    expect(res.status).toBe(403);
+  });
 });
 ```
 
@@ -3591,10 +3649,11 @@ Expected: FAIL — cannot resolve `@/server/http/handler`.
 - [ ] **Step 3: Implement `src/server/http/handler.ts`**
 
 ```ts
-import type { z } from "zod";
 import { env } from "@/lib/env";
+import { isBearerRequest } from "@/server/auth/bearer";
 import { type SessionUser, getSessionUser } from "@/server/auth/session";
 import { ApiError, errorResponse } from "./errors";
+import type { z } from "./zod";
 
 type Schemas = { body?: z.ZodType; query?: z.ZodType; params?: z.ZodType };
 type Infer<T> = T extends z.ZodType ? z.infer<T> : undefined;
@@ -3614,16 +3673,17 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 /**
  * Wraps a Next.js route handler with: session lookup (cookie or bearer), CSRF origin check for
  * cookie-authenticated mutations, Zod parsing of params/query/body, and the shared error format.
- * Routes need a session unless `auth: false`.
+ * Routes need a session unless `auth: false`. A public route that must answer while the database is
+ * down can add `session: false` to skip the lookup; `user` is then always null.
  */
-export function handler<S extends Schemas = {}, A extends boolean = true>(
-  options: S & { auth?: A },
+export function handler<S extends Schemas = Record<never, never>, A extends boolean = true>(
+  options: S & { auth?: A; session?: false },
   fn: (ctx: HandlerContext<S, A>) => Promise<Response>,
 ) {
   return async (req: Request, context?: RouteContext): Promise<Response> => {
     try {
       assertSameOriginForCookieMutation(req);
-      const user = await getSessionUser(req.headers);
+      const user = options.session === false ? null : await getSessionUser(req.headers);
       if (options.auth !== false && !user) {
         throw new ApiError("UNAUTHENTICATED", "Log in to continue");
       }
@@ -3649,7 +3709,7 @@ export function noContent(): Response {
 
 function assertSameOriginForCookieMutation(req: Request): void {
   if (SAFE_METHODS.has(req.method)) return;
-  if (req.headers.get("authorization")) return; // bearer tokens are not sent automatically by browsers
+  if (isBearerRequest(req.headers)) return; // browsers never send these on their own
   const origin = req.headers.get("origin");
   if (origin && origin !== new URL(env().APP_URL).origin) {
     throw new ApiError("FORBIDDEN", "Cross-site request blocked");
@@ -3678,20 +3738,48 @@ async function readJson(req: Request): Promise<unknown> {
 - [ ] **Step 4: Run it to verify it passes**
 
 Run: `pnpm test:unit tests/unit/http/handler.test.ts`
-Expected: 8 passed.
+Expected: 11 passed.
 
 - [ ] **Step 5: Write the failing test `tests/integration/health.test.ts`**
 
 ```ts
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { GET } from "@/app/api/v1/health/route";
+import { pool } from "@/db/client";
 import { call } from "./helpers/http";
+import { loginAs } from "./helpers/users";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+/** Every query goes through the pool, the session lookup included. */
+function breakDatabase() {
+  vi.spyOn(pool, "query").mockImplementation(() => Promise.reject(new Error("database is down")));
+}
 
 describe("GET /api/v1/health", () => {
   it("reports ok when the database answers", async () => {
     const res = await call(GET, { path: "/api/v1/health" });
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ status: "ok" });
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("reports unavailable when the database fails", async () => {
+    breakDatabase();
+    const res = await call(GET, { path: "/api/v1/health" });
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ status: "unavailable" });
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("reports unavailable, not an error, when the request carries a session", async () => {
+    const { headers } = await loginAs("member");
+    breakDatabase();
+    const res = await call(GET, { path: "/api/v1/health", headers });
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ status: "unavailable" });
   });
 });
 ```
@@ -3707,20 +3795,27 @@ Expected: FAIL — cannot resolve `@/app/api/v1/health/route`.
 import { pool } from "@/db/client";
 import { handler, json } from "@/server/http/handler";
 
-export const GET = handler({ auth: false }, async () => {
+// No session lookup: it queries the database, so a failure there would turn the 503 into a 500.
+export const GET = handler({ auth: false, session: false }, async () => {
   try {
     await pool.query("select 1");
-    return json({ status: "ok" });
+    return health("ok", 200);
   } catch {
-    return json({ status: "unavailable" }, 503);
+    return health("unavailable", 503);
   }
 });
+
+function health(status: "ok" | "unavailable", code: number): Response {
+  const res = json({ status }, code);
+  res.headers.set("cache-control", "no-store");
+  return res;
+}
 ```
 
 - [ ] **Step 8: Run it to verify it passes**
 
 Run: `pnpm test:integration tests/integration/health.test.ts`
-Expected: 1 passed.
+Expected: 3 passed.
 
 - [ ] **Step 9: Commit**
 
