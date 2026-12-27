@@ -1,0 +1,336 @@
+# Team Board — Design Spec
+
+**Date:** 2026-12-27
+**Status:** Draft for review
+**Scope of this repo:** server, public API and web app. The Flutter mobile and desktop apps are built separately by the Flutter developer in her own repository, against the API defined here.
+
+## 1. Purpose
+
+The company pays for Slack and Trello. Chat will move to a self-hosted open-source chat app (installed separately, not part of this project). This project replaces Trello with a self-hosted, Trello-like board, and is the foundation for the later client-issue workflow:
+
+> client posts an issue on the portal → front desk and team lead are notified → the right developer is found from the project record → a card is created and assigned → the developer moves it to Done → team lead, front desk and finally the client are notified.
+
+The board is built first. The client portal and the automated workflow come later and reuse the board's cards, notifications and automation layer.
+
+### Goals
+- A Trello-like board for a small team (about 20 people), built in three phases, each usable on its own.
+- One public, versioned API used by both the web app and the Flutter apps.
+- Runs on the company's own server with no per-user fees.
+
+### Non-goals (for now)
+- Building a chat system (an open-source chat app is installed instead).
+- The client portal and client-issue workflow (later projects, built on Phase 3 automation).
+- Power-Ups marketplace, Map view, stickers, voting, Inbox/Planner calendar sync, AI features, guest accounts, SSO.
+- Native mobile and desktop apps in this repo (built separately in Flutter).
+
+## 2. Users and roles
+
+Teams: **Development** and **Media**. Staff: CEO, HR, manager, team leads, developers, media staff, front desk.
+
+| Role | Given to |
+|---|---|
+| `admin` | CEO, manager (HR: admin or member, decided per person) |
+| `team_lead` | lead of each team |
+| `member` | developers, media staff |
+| `front_desk` | front desk staff |
+
+Login is **email + password, invite only**. An admin invites a person by email with a role and team; the person sets their name and password from the invite link. There is no public sign-up. Password reset is by email.
+
+### Permissions
+
+| Action | Admin | Team lead | Member | Front desk |
+|---|---|---|---|---|
+| View all boards | ✓ | ✓ | ✓ | ✓ |
+| Comment and @mention on any board | ✓ | ✓ | ✓ | ✓ |
+| Create, edit, move cards | all boards | own team's board | own team's board | create on all boards; no edit or move |
+| Add or remove card members | ✓ | own team | add or remove self only | ✓ when creating a card |
+| Edit lists (columns), archive cards | ✓ | own team | – | – |
+| Create, close or copy boards | ✓ | own team | – | – |
+| Manage users, invites, teams, projects | ✓ | – | – | – |
+
+Permission checks live in one server-side module and are applied on every API endpoint. The web UI hides actions a user cannot take, but the server is the only authority.
+
+## 3. Architecture
+
+```
+Next.js web UI ─┐
+Flutter mobile ─┼─> REST API /api/v1 (+ OpenAPI spec)  ──> PostgreSQL
+Flutter desktop ┘   + SSE live event stream                 │  data
+                                                            │  pg-boss job queue
+                                                            │  LISTEN/NOTIFY events
+                                                            ▼
+                                       Worker (same codebase): email (SMTP),
+                                       push (Firebase Cloud Messaging), scheduled jobs
+```
+
+- **One Next.js app** (Node runtime) serves the web UI and the REST API.
+- **The web UI uses the same `/api/v1` API** as the Flutter apps. No web-only server actions for data changes, so web and mobile behave identically.
+- **Live updates use Server-Sent Events (SSE).** Browsers and the app open one stream per board (and one per user for notifications). Changes are made through normal API requests. Postgres `LISTEN/NOTIFY` carries events between the app and worker processes.
+- **A worker process** (same codebase, separate container) runs queued jobs: emails, push notifications, due-date reminders and position rebalancing.
+- **PostgreSQL** holds all data and the job queue. No Redis.
+
+### Tech stack
+
+| Concern | Choice |
+|---|---|
+| Framework | Next.js (App Router), TypeScript |
+| Database | PostgreSQL 16+ |
+| ORM and migrations | Drizzle ORM + drizzle-kit |
+| Auth | Better Auth: email and password; cookie sessions for web, bearer tokens for the apps |
+| Validation and API docs | Zod schemas, which also generate the OpenAPI spec |
+| Background jobs | pg-boss |
+| Drag and drop | dnd-kit |
+| Card ordering | fractional index keys (sortable strings) |
+| Email | SMTP (provider to be chosen; Hostinger mail works) |
+| Push | Firebase Cloud Messaging (server side) |
+| Tests | Vitest, Playwright |
+| Deployment | Docker Compose (app, worker, Postgres) behind Nginx with HTTPS |
+
+Library versions and current APIs are confirmed when the implementation plan is written.
+
+### Server
+
+Hosting is decided separately from this spec. Options already discussed:
+- a second small cloud VPS (recommended for production)
+- the existing Hostinger VPS, with Docker memory limits and separate databases
+- an office machine for staff-only tools, reached over a VPN
+
+The app runs the same way on any of these. The staff board should sit behind a VPN (Tailscale or WireGuard) or Cloudflare Tunnel, not be exposed directly to the internet.
+
+## 4. Data model
+
+All ids are UUIDs. All timestamps are stored in UTC (`timestamptz`). Every mutable table has `created_at` and `updated_at`.
+
+### Identity and organisation
+```
+teams              id, name
+users              id, name, email (unique), role, team_id, avatar_key,
+                   time_zone, active
+invites            id, email, role, team_id, token_hash, expires_at,
+                   invited_by, accepted_at
+app_settings       office_time_zone, smtp settings reference, etc. (single row)
+device_tokens      id, user_id, platform (ios | android | macos | windows | linux | web),
+                   token, last_seen_at
+(Better Auth adds its own session / account / verification tables)
+```
+
+### Client projects
+```
+projects           id, name, client_name, team_id, default_assignee_id, archived_at
+```
+`default_assignee_id` is used later by the portal workflow to find who worked on the project.
+
+### Boards, lists, cards (Phase 1)
+```
+boards             id, team_id, name, background (colour or image key),
+                   closed_at, created_by
+board_stars        user_id, board_id                                  (PK both)
+
+columns            id, board_id, name, position, is_done, wip_limit (nullable),
+                   archived_at
+                   → exactly one non-archived is_done column per board
+                     (partial unique index on board_id where is_done and archived_at is null)
+
+cards              id, board_id, column_id, project_id (nullable),
+                   title, description (rich text stored as sanitised HTML or JSON),
+                   priority (low | normal | high | urgent),
+                   start_at, due_at, due_reminder (none | at_time | 1h | 1d | 2d),
+                   due_complete (bool),
+                   cover (nullable: { type: colour | attachment, value }),
+                   position, version (int),
+                   created_by, completed_at, archived_at
+card_members       card_id, user_id                                   (PK both)
+card_watchers      card_id, user_id                                   (PK both)
+
+labels             id, board_id, name, colour
+card_labels        card_id, label_id                                  (PK both)
+
+checklists         id, card_id, title, position
+checklist_items    id, checklist_id, text, done, position,
+                   assignee_id (nullable), due_at (nullable)
+
+comments           id, card_id, author_id, body, edited_at, deleted_at
+comment_reactions  comment_id, user_id, emoji                         (PK all three)
+
+attachments        id, card_id, uploader_id, file_name, mime_type, size,
+                   storage_key
+```
+
+### History and notifications
+```
+activity           id, board_id, card_id (nullable), actor_id, type,
+                   data (jsonb), created_at
+notifications      id, user_id, type, card_id, actor_id, data (jsonb), read_at
+```
+
+### Rules
+- **Card order:** `position` is a fractional index key, so a move writes one row. When keys in a column grow too long, a worker job rebalances that column.
+- **Done:** moving a card into the board's `is_done` column sets `completed_at`; moving it out clears it. `due_complete` is the separate "dates complete" tick, as in Trello.
+- **Archive, not delete:** cards, lists and boards are archived (or closed) and can be restored. Comments are soft-deleted.
+- **Activity:** every change to a card, list or board writes an `activity` row in the same transaction as the change.
+- **Optimistic concurrency:** card updates send the card's `version`. A stale version is rejected with HTTP 409 and the current card.
+- **Search:** a generated `tsvector` column on cards (title, description) plus comments, with a GIN index (PostgreSQL full-text search).
+- **Files** are stored on a disk volume under a random `storage_key`, outside any public folder.
+
+Phase 2 and 3 tables (custom fields, templates, card links, automation rules) are designed in their own specs.
+
+## 5. Features by phase
+
+### Phase 1 — Core Trello (first release; first implementation plan)
+- **Boards:** multiple boards per team, starring, backgrounds, close and reopen, copy board.
+- **Lists:** create, rename, reorder, archive, move or copy to another board, collapse (remembered per browser), list limit with a visual warning when exceeded, one list marked as Done.
+- **Cards:**
+  - Rich-text description and multiple members.
+  - Coloured, named labels and a priority.
+  - Start date, due date, reminder, and a "complete" tick.
+  - Multiple checklists, with items that can have an assignee and due date.
+  - Attachments with image previews, and an image or colour cover.
+  - Copy, move, archive and restore.
+  - Watch a card, and see its activity history.
+- **Comments:** @mentions, emoji reactions, edit, delete.
+- **Search and filters:** search across boards; filter a board by label, member, priority, due date, keyword.
+- **Notifications:** in-app bell and email (see section 7).
+- **Live updates:** board changes appear for everyone without refresh.
+- **Keyboard shortcuts:** the common Trello ones (open card, move between cards, assign self, add label, edit title, search, close).
+- **Admin:** users and invites, teams, client projects, board lists.
+- **Home:** your boards (starred first) and a "My cards" list sorted by due date.
+
+### Phase 2 — Views and productivity
+Table, Calendar, Timeline and Dashboard views; card and board templates; custom fields (text, number, date, dropdown, checkbox); linking cards; JSON/CSV export.
+
+### Phase 3 — Automation (Butler-like)
+Rules ("when … then …"), card buttons, board buttons, scheduled commands and due-date commands. The client-issue workflow is built on this layer.
+
+## 6. Screens and main flows
+
+### Screens
+1. **Login, accept invite, reset password.**
+2. **Home:** boards and "My cards".
+3. **Board:**
+   - Lists side by side with drag-and-drop cards.
+   - Each card shows its cover, labels, title, member avatars, due date badge, checklist progress, and comment and attachment counts.
+   - A filter bar and a board menu (activity, archived items, labels, settings).
+4. **Card detail:** a pop-up over the board with its own URL, containing every card field, checklists, attachments, comments and activity.
+5. **Notifications:** a bell with an unread count; a list that opens the card.
+6. **Search:** results across boards.
+7. **Admin:** users and invites, teams, projects, board settings.
+
+### Flow: move a card
+1. The UI moves the card immediately.
+2. `PATCH /api/v1/cards/:id/move` with `{ columnId, position, version }`.
+3. The server checks permission, then saves the move, activity and notifications in one transaction.
+4. After commit, a `card.moved` event is sent on the board's SSE stream.
+5. If the target is the Done list, `completed_at` is set and the Done notification rule runs.
+6. On error, the UI returns the card to its old place and shows the reason.
+
+### Flow: comment with @mention
+1. The comment is saved; `@name` tokens are matched against active users.
+2. Each mentioned user gets an in-app notification, and an email job and push job are queued.
+3. The worker sends them, retrying on failure.
+
+## 7. Notifications
+
+Nobody is notified about their own action.
+
+| Event | Who | In-app | Email | Push (apps) |
+|---|---|---|---|---|
+| Added to a card | the added member | ✓ | ✓ | ✓ |
+| @mentioned | the mentioned user | ✓ | ✓ | ✓ |
+| Card moved to Done | team lead of the board's team and the card's creator | ✓ | ✓ | ✓ |
+| Due reminder (per card's reminder setting) | card members | ✓ | ✓ | ✓ |
+| Due tomorrow (daily 09:00, office time zone) | card members | ✓ | ✓ | ✓ |
+| Activity on a watched card | watchers | ✓ | – | – |
+| Checklist item assigned | the assignee | ✓ | – | ✓ |
+
+## 8. API and the Flutter apps
+
+- **Versioned REST API** under `/api/v1`, JSON in and out, used by the web app and the Flutter apps.
+- **The OpenAPI spec** is generated from the Zod schemas and served at `/api/v1/openapi.json`, with a documentation page. The Flutter developer generates a Dart client from it.
+- **Auth:** web uses HTTP-only session cookies; apps use bearer tokens from Better Auth, stored in the device's secure storage. Logout revokes the token on the server.
+- **Live events:** `GET /api/v1/boards/:id/events` and `GET /api/v1/me/events` (SSE), with `Last-Event-ID` resume.
+- **Push:** `POST /api/v1/me/devices` registers a device token; `DELETE` removes it. The server sends through Firebase Cloud Messaging.
+- **Uploads:** `POST /api/v1/cards/:id/attachments` (multipart), the same for web and apps.
+- **Error format** for every non-2xx response:
+  ```json
+  { "error": { "code": "FORBIDDEN", "message": "Human readable", "details": {} } }
+  ```
+  Codes include `UNAUTHENTICATED`, `FORBIDDEN`, `NOT_FOUND`, `VALIDATION_FAILED`, `CONFLICT`, `RATE_LIMITED`, `PAYLOAD_TOO_LARGE`, `INTERNAL`.
+- **Breaking changes** to `/api/v1` are not allowed. CI compares each new OpenAPI spec with the previous one and fails on a breaking change; such a change needs `/api/v2` or a coordinated release.
+
+### Flutter developer: timeline and handoff
+
+She builds each feature about one milestone behind the server.
+
+| Milestone | Server and web (this repo) | Flutter (her repo) |
+|---|---|---|
+| Spec approved | Implementation plan, project setup | Read spec; set up Flutter, Firebase and Apple/Google developer accounts; design app screens |
+| M1 | Auth, invites, users, teams | **Assigned here:** login and token flow against the test server |
+| M2 | Boards, lists, cards, drag-and-drop | Boards and lists screens |
+| M3 | Card details: members, labels, dates, checklists, comments, attachments | Board view and moving cards |
+| M4 | Live updates, notifications, push sending | Card detail screens |
+| M5 | Search, filters, keyboard shortcuts, polish | Live updates and push; testing; TestFlight or store release |
+
+She can start screens before M1 using a mock server generated from the OpenAPI spec (for example Prism).
+
+**Handoff package:**
+1. This spec.
+2. The OpenAPI spec and docs link.
+3. An API guide covering tokens, SSE, uploads, push setup and error codes.
+4. Test server URL and one account per role.
+5. A milestone checklist of endpoints that are finished.
+6. A process for requesting API changes (GitHub issues).
+
+**Costs on her side (check current prices):** Apple Developer Program (about $99 a year; needed for iOS, iPhone push and signed macOS builds, including internal TestFlight), Google Play (about $25 once, or share the APK directly), optional Windows code-signing certificate.
+
+Until Flutter desktop builds exist, staff can install the web app from Chrome or Edge.
+
+## 9. Errors and edge cases
+
+- **Validation:** every request body, query and parameter is validated with Zod. Failure returns `VALIDATION_FAILED` with field details.
+- **Concurrent edits:** card `version` check; 409 `CONFLICT` returns the current card, and the client shows it.
+- **Lists:**
+  - A list with cards cannot be archived until its cards are moved or archived.
+  - The Done list cannot be archived.
+  - The Done marker can only be moved to another list, never removed.
+- **Lost live connection:** the client reconnects with `Last-Event-ID`. If the server no longer has the missed events (more than 1,000 behind, or more than 10 minutes), it sends a `resync` event and the client reloads the board. Nginx proxy buffering is turned off for the event routes.
+- **Uploads:**
+  - Maximum 25 MB per file; the type is detected from file content.
+  - Files are stored outside the public folder and served only to logged-in users.
+  - Non-images are served with `Content-Disposition: attachment`; SVG is served as an attachment, never inline.
+- **Email and push failures:** retried by pg-boss with exponential backoff (5 attempts), then recorded as failed. In-app notifications never depend on them. Invalid push tokens are deleted.
+- **Deactivated users:** all sessions and tokens are revoked and login is refused. Their name remains on cards, comments and activity, marked as inactive.
+- **Security:**
+  - Rate limits on login, password reset and invite acceptance.
+  - Invite and reset tokens are single-use, expire (invite 7 days, reset 1 hour) and are stored hashed.
+  - Passwords are hashed by Better Auth.
+  - Rich text is sanitised on the server.
+  - CSRF protection on cookie-authenticated requests.
+- **Time:** stored in UTC, shown in each user's time zone. Scheduled reminders use `office_time_zone`.
+- **Operations:** `/health` endpoint; structured JSON logs; nightly `pg_dump` and upload-folder backup to off-site storage; a documented restore procedure that has been tested once.
+
+## 10. Testing
+
+- **Unit (Vitest):**
+  - The full permission matrix (every role × every action).
+  - Fractional position keys and rebalancing.
+  - @mention parsing and notification recipient rules.
+  - Done-list transitions.
+- **API integration (Vitest + real PostgreSQL in Docker):** every endpoint, including one test per permission-table row, the 409 conflict path, upload limits and the error format.
+- **Contract:** the OpenAPI spec is generated in CI and compared with the last release; breaking changes fail the build.
+- **End to end (Playwright):**
+  - Invite, then accept, then log in.
+  - Create a board and a card, then drag it to Done.
+  - Comment with an @mention, then the notification appears.
+  - Two browsers see each other's changes live.
+  - Upload a screenshot and see its preview.
+- **Process:** tests are written before the code for each feature. GitHub Actions runs lint, type check, unit, integration, contract and e2e tests on every push.
+
+## 11. Decisions deferred (with defaults)
+
+| Decision | Default until decided |
+|---|---|
+| Production server | Develop locally in Docker; choose the server before M5 |
+| SMTP provider | Hostinger mail; any SMTP works through settings |
+| Office time zone | Set in `app_settings` at install |
+| Product name | "Team Board" |
+| HR's role | Admin or member, set per person when invited |
