@@ -5153,13 +5153,14 @@ import { closeDb, db, pool } from "@/db/client";
 import { teams } from "@/db/schema";
 import { createUserWithPassword } from "@/server/users/credentials";
 
-const url = process.env.DATABASE_URL ?? "";
-if (!url.includes("_e2e")) {
-  console.error(`Refusing to reset a database whose URL does not contain "_e2e": ${url}`);
-  process.exit(1);
-}
-
 async function main() {
+  // Ask the live connection, and never print DATABASE_URL: it contains the password.
+  const current = await pool.query<{ name: string }>("select current_database() as name");
+  const { name } = current.rows[0];
+  if (!name.endsWith("_e2e")) {
+    throw new Error(`Refusing to reset database "${name}": its name must end with "_e2e"`);
+  }
+
   const { rows } = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public'");
   if (rows.length) {
     await pool.query(`truncate ${rows.map((r) => `"${r.tablename}"`).join(", ")} restart identity cascade`);
