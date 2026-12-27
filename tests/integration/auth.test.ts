@@ -1,8 +1,8 @@
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/db/client";
-import { teams, user, verification } from "@/db/schema";
-import { POST } from "@/app/api/auth/[...all]/route";
+import { session, teams, user, verification } from "@/db/schema";
+import { GET, POST } from "@/app/api/auth/[...all]/route";
 import { getAuth } from "@/server/auth/auth";
 import { getSessionUser } from "@/server/auth/session";
 import type { EmailMessage } from "@/server/email/templates";
@@ -182,5 +182,44 @@ describe("auth", () => {
     }
     expect((await authPost("/update-user", { role: "admin" }, headers)).status).toBe(400);
     expect((await readUser(u.id)).name).toBe("Again");
+  });
+});
+
+describe("session renewal", () => {
+  const day = 24 * 60 * 60 * 1000;
+
+  /** A session past `updateAge` (1 day into its 7), so reading it may renew it. */
+  async function agedSession() {
+    const u = await createUser();
+    const credentials = await signIn(u.email, u.password);
+    const expiresAt = new Date(Date.now() + 2 * day);
+    await db.update(session).set({ expiresAt }).where(eq(session.userId, u.id));
+    const readExpiry = async () => {
+      const [row] = await db.select().from(session).where(eq(session.userId, u.id));
+      return row.expiresAt.getTime();
+    };
+    return { ...credentials, expiresAt: expiresAt.getTime(), readExpiry };
+  }
+
+  it("leaves the session alone on a cookie read, which cannot send the new cookie", async () => {
+    const { cookie, expiresAt, readExpiry } = await agedSession();
+    expect(await getSessionUser(new Headers({ cookie }))).not.toBeNull();
+    expect(await readExpiry()).toBe(expiresAt);
+  });
+
+  it("extends the session on a bearer read", async () => {
+    const { token, readExpiry } = await agedSession();
+    expect(await getSessionUser(new Headers({ authorization: `Bearer ${token}` }))).not.toBeNull();
+    expect(await readExpiry()).toBeGreaterThan(Date.now() + 6 * day);
+  });
+
+  it("renews both the row and the cookie on GET /api/auth/get-session", async () => {
+    const { cookie, readExpiry } = await agedSession();
+    const res = await call(GET, { path: "/api/auth/get-session", headers: { cookie } });
+
+    expect(res.status).toBe(200);
+    expect(await readExpiry()).toBeGreaterThan(Date.now() + 6 * day);
+    const renewed = res.headers.getSetCookie().find((c) => c.includes("session_token="));
+    expect(renewed).toContain("Max-Age=604800");
   });
 });

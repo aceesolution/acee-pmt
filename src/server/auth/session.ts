@@ -10,9 +10,15 @@ export type SessionUser = {
   active: boolean;
 };
 
-/** Reads the session from a cookie (web) or an `Authorization: Bearer` token (apps). */
+/**
+ * Reads the session from a cookie (web) or an `Authorization: Bearer` token (apps).
+ *
+ * Only bearer reads extend the session: a renewed cookie cannot be sent from here, and extending
+ * the row alone would stop GET /api/auth/get-session from renewing the cookie.
+ */
 export async function getSessionUser(headers: Headers): Promise<SessionUser | null> {
-  const result = await getAuth().api.getSession({ headers });
+  const isBearer = /^bearer /i.test(headers.get("authorization") ?? "");
+  const result = await getAuth().api.getSession({ headers, query: { disableRefresh: !isBearer } });
   if (!result) return null;
   const u = result.user;
   if (!u.active) return null;
