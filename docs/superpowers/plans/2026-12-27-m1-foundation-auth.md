@@ -4659,6 +4659,7 @@ Expected: FAIL — cannot resolve `@/app/api/v1/projects/route`.
 - [ ] **Step 3: Implement `src/server/projects/schemas.ts`**
 
 ```ts
+import { singleLineName } from "@/lib/single-line-name";
 import { z } from "@/server/http/zod";
 
 export const projectSchema = z
@@ -4683,8 +4684,8 @@ export const listProjectsQuery = z.object({
 
 export const createProjectBody = z
   .object({
-    name: z.string().trim().min(1).max(100),
-    clientName: z.string().trim().min(1).max(100),
+    name: singleLineName(100),
+    clientName: singleLineName(100),
     teamId: z.uuid(),
     defaultAssigneeId: z.uuid().nullable().default(null),
   })
@@ -4692,8 +4693,8 @@ export const createProjectBody = z
 
 export const updateProjectBody = z
   .object({
-    name: z.string().trim().min(1).max(100).optional(),
-    clientName: z.string().trim().min(1).max(100).optional(),
+    name: singleLineName(100).optional(),
+    clientName: singleLineName(100).optional(),
     teamId: z.uuid().optional(),
     defaultAssigneeId: z.uuid().nullable().optional(),
     archived: z.boolean().optional(),
@@ -5040,6 +5041,7 @@ Expected: FAIL — cannot resolve `@/app/api/v1/invites/route`.
 ```ts
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import { roleRequiresTeam, roles } from "@/lib/roles";
+import { singleLineName } from "@/lib/single-line-name";
 import { z } from "@/server/http/zod";
 
 export const inviteSchema = z
@@ -5072,7 +5074,7 @@ export const createInviteBody = z
 export const acceptInviteBody = z
   .object({
     token: z.string().min(20).max(200),
-    name: z.string().trim().min(1).max(80),
+    name: singleLineName(80),
     password: z.string().min(MIN_PASSWORD_LENGTH).max(MAX_PASSWORD_LENGTH),
   })
   .openapi("AcceptInvite");
@@ -5285,6 +5287,7 @@ import { eq } from "drizzle-orm";
 import { closeDb, db } from "@/db/client";
 import { user } from "@/db/schema";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
+import { singleLineName } from "@/lib/single-line-name";
 import { z } from "@/server/http/zod";
 import { createUserWithPassword } from "@/server/users/credentials";
 
@@ -5302,6 +5305,14 @@ async function main() {
     process.exit(1);
   }
 
+  // The same rule the API applies to a user's name.
+  const parsedName = singleLineName(80).safeParse(values.name);
+  if (!parsedName.success) {
+    console.error(parsedName.error.issues[0].message);
+    process.exit(1);
+  }
+  const name = parsedName.data;
+
   let password = process.env.ADMIN_PASSWORD;
   if (!password) {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -5313,7 +5324,6 @@ async function main() {
     process.exit(1);
   }
 
-  const name = values.name;
   const created = await db.transaction(async (tx) => {
     const [existing] = await tx.select({ id: user.id }).from(user).where(eq(user.email, email));
     if (existing) return null;
