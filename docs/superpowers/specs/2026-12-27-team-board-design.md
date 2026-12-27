@@ -112,6 +112,7 @@ app_settings       office_time_zone, smtp settings reference, etc. (single row)
 device_tokens      id, user_id, platform (ios | android | macos | windows | linux | web),
                    token, last_seen_at
 (Better Auth adds its own session / account / verification tables)
+(users.avatar_key is added in M3, together with file uploads)
 ```
 
 ### Client projects

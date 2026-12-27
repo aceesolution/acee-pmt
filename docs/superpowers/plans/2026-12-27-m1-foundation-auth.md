@@ -1592,6 +1592,8 @@ function createAuth() {
       },
     }),
     advanced: { database: { generateId: "uuid" } },
+    // Reset tokens are stored hashed, so a leaked database cannot be used to reset passwords.
+    verification: { storeIdentifier: "hashed" },
     emailAndPassword: {
       enabled: true,
       disableSignUp: true, // accounts are only created through invites
@@ -2471,7 +2473,7 @@ export const updateMeBody = z
 - [ ] **Step 4: Implement `src/server/users/service.ts`**
 
 ```ts
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { db } from "@/db/client";
 import { session, user } from "@/db/schema";
 import { roleRequiresTeam, type Role } from "@/lib/roles";
@@ -2510,6 +2512,18 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
   }
 
   return db.transaction(async (tx) => {
+    // Lock every active admin, in a fixed order and before the target row, so two admins
+    // demoting each other at the same moment can neither both succeed nor deadlock.
+    const mayLoseAdmin = (patch.role !== undefined && patch.role !== "admin") || patch.active === false;
+    const activeAdmins = mayLoseAdmin
+      ? await tx
+          .select({ id: user.id })
+          .from(user)
+          .where(and(eq(user.role, "admin"), eq(user.active, true)))
+          .orderBy(asc(user.id))
+          .for("update")
+      : [];
+
     const [current] = await tx.select().from(user).where(eq(user.id, id)).for("update");
     if (!current) throw new ApiError("NOT_FOUND", "User not found");
 
@@ -2528,12 +2542,8 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
     if (patch.teamId) await assertTeamExists(patch.teamId, tx);
 
     const losesAdmin = current.role === "admin" && current.active && (next.role !== "admin" || !next.active);
-    if (losesAdmin) {
-      const [{ count }] = await tx
-        .select({ count: sql<number>`count(*)::int` })
-        .from(user)
-        .where(and(eq(user.role, "admin"), eq(user.active, true)));
-      if (count <= 1) throw new ApiError("CONFLICT", "There must be at least one active admin");
+    if (losesAdmin && !activeAdmins.some((admin) => admin.id !== id)) {
+      throw new ApiError("CONFLICT", "There must be at least one active admin");
     }
 
     const [updated] = await tx.update(user).set(next).where(eq(user.id, id)).returning(userColumns);
@@ -3151,6 +3161,7 @@ export const acceptedUserSchema = z
 ```ts
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import { db } from "@/db/client";
+import { isUniqueViolation } from "@/db/errors";
 import { invites, user } from "@/db/schema";
 import { env } from "@/lib/env";
 import type { Role } from "@/lib/roles";
@@ -3205,6 +3216,12 @@ export async function createInvite(
       })
       .returning();
     return inserted;
+  }).catch((err: unknown) => {
+    // Two invites for the same email at the same moment: the database lets only one through.
+    if (isUniqueViolation(err, "invites_pending_email_unique")) {
+      throw new ApiError("CONFLICT", "This email was just invited by someone else");
+    }
+    throw err;
   });
 
   await enqueueEmail(inviteEmail({ to: email, inviterName: actor.name, url: `${env().APP_URL}/invite/${token}` }));
