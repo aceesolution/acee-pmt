@@ -507,6 +507,47 @@ describe("simultaneous requests", () => {
   });
 });
 
+describe("inviting an email again", () => {
+  it("gives 409 when the earlier invite is accepted while the new one is being sent", async () => {
+    const { admin, id, token } = await pendingInvite({ role: "admin" });
+    vi.mocked(enqueueEmail).mockClear();
+    const rollback = new Error("rollback");
+    let accepting!: ReturnType<typeof accept>;
+    let inviting!: ReturnType<typeof invite>;
+
+    // An uncommitted user with the same email stops the accept after it has claimed the invite.
+    // The new invite has found no account by then, and waits for that claim.
+    await expect(
+      db.transaction(async (tx) => {
+        await tx.insert(user).values({ name: "Holder", email: "a@x.com" });
+        accepting = acceptWith(token);
+        await waitForBlocked(1);
+        inviting = invite(admin.headers, { email: "a@x.com", role: "front_desk" });
+        await waitForBlocked(2);
+        throw rollback;
+      }),
+    ).rejects.toBe(rollback);
+
+    expect((await accepting).status).toBe(201);
+    expect((await inviting).status).toBe(409);
+    expect(await storedInvites()).toMatchObject([{ id, role: "admin", acceptedAt: expect.any(Date) }]);
+    expect(queuedEmails()).toEqual([]);
+  });
+
+  it("keeps the record of an accepted invite", async () => {
+    const { admin, body, id, token } = await pendingInvite();
+    await acceptWith(token);
+    // The app cannot delete users; this is the only way to make the email free again.
+    await db.delete(user).where(eq(user.email, "a@x.com"));
+
+    expect((await invite(admin.headers, body)).status).toBe(201);
+
+    const rows = await storedInvites();
+    expect(rows).toHaveLength(2);
+    expect(rows.find((r) => r.id === id)?.acceptedAt).toBeInstanceOf(Date);
+  });
+});
+
 describe("a failed accept", () => {
   it("leaves the invite usable after a 422", async () => {
     const { token } = await pendingInvite();

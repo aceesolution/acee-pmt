@@ -1,5 +1,5 @@
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
-import { type Tx, db } from "@/db/client";
+import { type DbExecutor, type Tx, db } from "@/db/client";
 import { isUniqueViolation } from "@/db/errors";
 import { invites, user } from "@/db/schema";
 import { env } from "@/lib/env";
@@ -43,8 +43,10 @@ async function assertStillActiveAdmin(tx: Tx, userId: string): Promise<void> {
   }
 }
 
-async function emailHasAccount(email: string): Promise<boolean> {
-  const [row] = await db.select({ id: user.id }).from(user).where(eq(user.email, email));
+const emailTaken = () => new ApiError("CONFLICT", "A user with this email already exists");
+
+async function emailHasAccount(email: string, executor: DbExecutor = db): Promise<boolean> {
+  const [row] = await executor.select({ id: user.id }).from(user).where(eq(user.email, email));
   return Boolean(row);
 }
 
@@ -53,7 +55,7 @@ export async function createInvite(
   input: { email: string; role: Role; teamId: string | null },
 ) {
   const email = input.email.toLowerCase();
-  if (await emailHasAccount(email)) throw new ApiError("CONFLICT", "A user with this email already exists");
+  if (await emailHasAccount(email)) throw emailTaken();
   if (input.teamId) await assertTeamExists(input.teamId);
 
   const token = generateInviteToken();
@@ -61,6 +63,8 @@ export async function createInvite(
     await assertStillActiveAdmin(tx, actor.id);
     // Only one pending invite per email: a new invite replaces the old one and its link.
     await tx.delete(invites).where(and(eq(invites.email, email), isNull(invites.acceptedAt)));
+    // Again, now: the delete waited for any accept of the old invite, which creates the account.
+    if (await emailHasAccount(email, tx)) throw emailTaken();
     const [inserted] = await tx
       .insert(invites)
       .values({
@@ -113,7 +117,7 @@ export async function acceptInvite(input: { token: string; name: string; passwor
     if (!invite) throw new ApiError("NOT_FOUND", "This invite link is invalid or has expired");
 
     const [existing] = await tx.select({ id: user.id }).from(user).where(eq(user.email, invite.email));
-    if (existing) throw new ApiError("CONFLICT", "A user with this email already exists");
+    if (existing) throw emailTaken();
 
     const created = await createUserWithPassword(tx, {
       email: invite.email,
@@ -127,7 +131,7 @@ export async function acceptInvite(input: { token: string; name: string; passwor
   return accepted.catch((err: unknown) => {
     // The account was created between the lookup above and the insert.
     if (isUniqueViolation(err, "users_email_unique")) {
-      throw new ApiError("CONFLICT", "A user with this email already exists");
+      throw emailTaken();
     }
     throw err;
   });
