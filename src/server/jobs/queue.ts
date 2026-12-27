@@ -1,4 +1,6 @@
-import type { SendOptions } from "pg-boss";
+import { sql } from "drizzle-orm";
+import { type SendOptions, fromDrizzle } from "pg-boss";
+import type { Tx } from "@/db/client";
 import type { EmailKind, EmailMessage } from "@/server/email/templates";
 import { QUEUES, getBoss } from "./boss";
 
@@ -15,8 +17,11 @@ const SEND_OPTIONS: Record<EmailKind, SendOptions> = {
   invite: { retryLimit: 30, retryDelayMax: 60 * 60 },
 };
 
-/** Queues an email; the worker sends it, retrying with exponential backoff from 30 s. */
-export async function enqueueEmail(message: EmailMessage): Promise<void> {
+/**
+ * Queues an email; the worker sends it, retrying with exponential backoff from 30 s.
+ * With `tx`, the job is stored only if that transaction commits.
+ */
+export async function enqueueEmail(message: EmailMessage, tx?: Tx): Promise<void> {
   const boss = await getBoss();
   const lifetime = LIFETIME_SECONDS[message.kind];
   // pg-boss restarts the retention period at each retry and does not check it when fetching,
@@ -27,5 +32,6 @@ export async function enqueueEmail(message: EmailMessage): Promise<void> {
     retryDelay: 30,
     retryBackoff: true,
     retentionSeconds: lifetime,
+    ...(tx && { db: fromDrizzle(tx, sql) }),
   });
 }

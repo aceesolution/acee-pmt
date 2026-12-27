@@ -72,6 +72,9 @@ export async function createInvite(
         invitedBy: actor.id,
       })
       .returning();
+    // In the same transaction: a failure here leaves the old invite, and its link, in place.
+    const url = `${env().APP_URL}/invite/${token}`;
+    await enqueueEmail(inviteEmail({ to: email, inviterName: actor.name, url }), tx);
     return inserted;
   }).catch((err: unknown) => {
     // Two invites for the same email at the same moment: the database lets only one through.
@@ -81,7 +84,6 @@ export async function createInvite(
     throw err;
   });
 
-  await enqueueEmail(inviteEmail({ to: email, inviterName: actor.name, url: `${env().APP_URL}/invite/${token}` }));
   return toInviteDto(row);
 }
 
