@@ -57,6 +57,7 @@ src/
     schema/index.ts
   server/
     http/zod.ts                      Zod extended with .openapi()
+    http/id-schema.ts                idSchema for ids sent by clients
     http/errors.ts                   ApiError + error responses
     http/handler.ts                  route wrapper
     http/rate-limit.ts               in-memory limiter + clientIp
@@ -3837,6 +3838,25 @@ git commit -m 'feat(api): route handler wrapper and health endpoint'
 
 The rules for `name` are in the design spec under "Validation rules". `singleLineName` has no server-only imports, so web forms can use it too.
 
+**Shared id schema** (before the steps below, in its own commit). Every id a client sends, in params or bodies, uses `idSchema`: `z.uuid()` accepts upper case and PostgreSQL matches it, but JavaScript string comparisons do not. Response schemas keep `z.uuid()`. `tests/unit/http/id-schema.test.ts` covers the lower-casing, the rejected values, the teams and users schemas, and the OpenAPI output (`type: string`, `format: uuid`).
+
+`src/server/http/id-schema.ts`:
+
+```ts
+import { z } from "./zod";
+
+/**
+ * An id sent by a client: a UUID, returned in lower case. PostgreSQL matches a UUID in either case
+ * but JavaScript string comparison does not. Response schemas can keep `z.uuid()`.
+ */
+export const idSchema = z.uuid().toLowerCase();
+```
+
+```bash
+git add src/server/http/id-schema.ts tests/unit/http/id-schema.test.ts src/server/teams/schemas.ts src/server/users/schemas.ts
+git commit -m 'fix(api): return incoming ids in lower case'
+```
+
 - [ ] **Step 1: Write the failing test `tests/integration/teams.test.ts`**
 
 ```ts
@@ -4094,10 +4114,11 @@ export function singleLineName(max: number) {
 
 ```ts
 import { singleLineName } from "@/lib/single-line-name";
+import { idSchema } from "@/server/http/id-schema";
 import { z } from "@/server/http/zod";
 
 export const teamSchema = z.object({ id: z.uuid(), name: z.string() }).openapi("Team");
-export const teamIdParams = z.object({ id: z.uuid() });
+export const teamIdParams = z.object({ id: idSchema });
 export const teamBody = z.object({ name: singleLineName(60) }).openapi("TeamInput");
 ```
 
@@ -4646,6 +4667,7 @@ Expected: FAIL — cannot resolve `@/app/api/v1/me/route`.
 ```ts
 import { roles } from "@/lib/roles";
 import { singleLineName } from "@/lib/single-line-name";
+import { idSchema } from "@/server/http/id-schema";
 import { z } from "@/server/http/zod";
 
 export const userSchema = z
@@ -4661,7 +4683,7 @@ export const userSchema = z
   })
   .openapi("User");
 
-export const userIdParams = z.object({ id: z.uuid() });
+export const userIdParams = z.object({ id: idSchema });
 
 export const listUsersQuery = z.object({
   includeInactive: z
@@ -4686,7 +4708,7 @@ export const updateUserBody = z
   .object({
     name: singleLineName(80).optional(),
     role: z.enum(roles).optional(),
-    teamId: z.uuid().nullable().optional(),
+    teamId: idSchema.nullable().optional(),
     active: z.boolean().optional(),
   })
   .refine((v) => Object.keys(v).length > 0, "Send at least one field")
@@ -4860,16 +4882,37 @@ git commit -m 'feat(users): list and manage users, me endpoint, last-admin guard
 - Create: `src/server/projects/schemas.ts`, `src/server/projects/service.ts`, `src/app/api/v1/projects/route.ts`, `src/app/api/v1/projects/[id]/route.ts`
 - Test: `tests/integration/projects.test.ts`
 
+**Rules** (also tabled under `## Validation rules` in the spec, added in its own commit before the code): archiving an archived project keeps the first date, decided inside the `UPDATE`; any active user of any team can be the default assignee, checked only when the request contains `defaultAssigneeId`; two projects may share a name.
+
 - [ ] **Step 1: Write the failing test `tests/integration/projects.test.ts`**
 
 ```ts
+import { eq, sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { PATCH } from "@/app/api/v1/projects/[id]/route";
 import { GET, POST } from "@/app/api/v1/projects/route";
+import { db } from "@/db/client";
+import { projects } from "@/db/schema";
+import { createProject, updateProject } from "@/server/projects/service";
 import { createTeam } from "@/server/teams/service";
 import { updateUser } from "@/server/users/service";
 import { call } from "./helpers/http";
 import { createUser, loginAs } from "./helpers/users";
+
+const UNKNOWN_ID = "00000000-0000-4000-8000-000000000000";
+
+type Headers = Record<string, string>;
+
+const create = (headers: Headers, body: unknown) => call(POST, { method: "POST", headers, body });
+const update = (headers: Headers, id: string, body: unknown) =>
+  call(PATCH, { method: "PATCH", headers, params: { id }, body });
+
+const storedProjects = () => db.select().from(projects);
+const readProject = async (id: string) => (await db.select().from(projects).where(eq(projects.id, id)))[0];
+
+/** A project written through the service, so that it needs no request. */
+const insertProject = (teamId: string, defaultAssigneeId: string | null = null) =>
+  createProject({ name: "Original", clientName: "Original client", teamId, defaultAssigneeId });
 
 async function setup() {
   const admin = await loginAs("admin");
@@ -4959,6 +5002,343 @@ describe("projects API", () => {
     expect(res.status).toBe(404);
   });
 });
+
+describe("projects API access", () => {
+  it.each(["GET", "POST", "PATCH"])("requires a session", async (method) => {
+    const res =
+      method === "GET"
+        ? await call(GET)
+        : method === "POST"
+          ? await create({}, { name: "X" })
+          : await update({}, UNKNOWN_ID, { name: "X" });
+    expect(res.status).toBe(401);
+  });
+
+  it.each(["team_lead", "member", "front_desk"] as const)("forbids a %s from changing projects", async (role) => {
+    const { team } = await setup();
+    const actor = await loginAs(role, { teamId: team.id });
+    const project = await insertProject(team.id);
+    const before = await readProject(project.id);
+
+    expect((await update(actor.headers, project.id, { name: "X" })).status).toBe(403);
+    expect((await update(actor.headers, project.id, { archived: true })).status).toBe(403);
+    expect(await readProject(project.id)).toEqual(before);
+  });
+});
+
+describe("updating a project", () => {
+  it("returns 422 for a project id that is not a UUID", async () => {
+    const { admin } = await setup();
+    const res = await update(admin.headers, "not-a-uuid", { name: "X" });
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toMatchObject([{ path: "id" }]);
+  });
+
+  it.each([
+    ["an empty body", {}],
+    ["a body with only fields it does not take", { id: UNKNOWN_ID }],
+  ])("rejects %s with 422", async (_label, body) => {
+    const { admin, team } = await setup();
+    const project = await insertProject(team.id);
+    expect((await update(admin.headers, project.id, body)).status).toBe(422);
+  });
+
+  it("leaves the other fields unchanged", async () => {
+    const { admin, team, dev } = await setup();
+    const project = await insertProject(team.id, dev.id);
+    const res = await update(admin.headers, project.id, { name: "Renamed" });
+    expect(res.status).toBe(200);
+    expect(res.body.project).toEqual({ ...project, name: "Renamed" });
+  });
+
+  it("moves a project to another team", async () => {
+    const { admin, team } = await setup();
+    const other = await createTeam("Media");
+    const project = await insertProject(team.id);
+    const res = await update(admin.headers, project.id, { teamId: other.id });
+    expect(res.status).toBe(200);
+    expect(res.body.project.teamId).toBe(other.id);
+  });
+
+  it("rejects an unknown teamId on update with 422", async () => {
+    const { admin, team } = await setup();
+    const project = await insertProject(team.id);
+    const res = await update(admin.headers, project.id, { teamId: UNKNOWN_ID });
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toEqual([{ path: "teamId", message: "Team not found" }]);
+    expect((await readProject(project.id)).teamId).toBe(team.id);
+  });
+
+  it.each([
+    ["a text archived flag", "true"],
+    ["a null archived flag", null],
+  ])("rejects %s with 422", async (_label, archived) => {
+    const { admin, team } = await setup();
+    const project = await insertProject(team.id);
+    expect((await update(admin.headers, project.id, { archived })).status).toBe(422);
+    expect((await readProject(project.id)).archivedAt).toBeNull();
+  });
+});
+
+describe("project team rules", () => {
+  it("rejects a create without a teamId with 422", async () => {
+    const { admin } = await setup();
+    const res = await create(admin.headers, { name: "X", clientName: "Y" });
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toMatchObject([{ path: "teamId" }]);
+  });
+
+  it("rejects a null teamId with 422 on create and update", async () => {
+    const { admin, team } = await setup();
+    const created = await create(admin.headers, { name: "X", clientName: "Y", teamId: null });
+    expect(created.status).toBe(422);
+    expect(created.body.error.details.issues).toMatchObject([{ path: "teamId" }]);
+    expect(await storedProjects()).toEqual([]);
+
+    const project = await insertProject(team.id);
+    const updated = await update(admin.headers, project.id, { teamId: null });
+    expect(updated.status).toBe(422);
+    expect(updated.body.error.details.issues).toMatchObject([{ path: "teamId" }]);
+    expect((await readProject(project.id)).teamId).toBe(team.id);
+  });
+
+  it("rejects a teamId that is not a UUID with 422", async () => {
+    const { admin } = await setup();
+    const res = await create(admin.headers, { name: "X", clientName: "Y", teamId: "dev" });
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toMatchObject([{ path: "teamId" }]);
+  });
+});
+
+describe("default assignee rules", () => {
+  const INACTIVE = [{ path: "defaultAssigneeId", message: "Default assignee must be an active user" }];
+
+  it("accepts an active user from another team or none", async () => {
+    const { admin, team } = await setup();
+    const other = await createTeam("Media");
+    const outsider = await createUser({ role: "member", teamId: other.id });
+    const teamless = await createUser({ role: "front_desk" });
+
+    const created = await create(admin.headers, {
+      name: "X",
+      clientName: "Y",
+      teamId: team.id,
+      defaultAssigneeId: outsider.id,
+    });
+    expect(created.status).toBe(201);
+    const updated = await update(admin.headers, created.body.project.id, { defaultAssigneeId: teamless.id });
+    expect(updated.status).toBe(200);
+    expect(updated.body.project.defaultAssigneeId).toBe(teamless.id);
+  });
+
+  it("stores null when the default assignee is left out, and keeps it on update", async () => {
+    const { admin, team, dev } = await setup();
+    const created = await create(admin.headers, { name: "X", clientName: "Y", teamId: team.id });
+    expect(created.status).toBe(201);
+    expect(created.body.project.defaultAssigneeId).toBeNull();
+
+    const id = created.body.project.id;
+    await update(admin.headers, id, { defaultAssigneeId: dev.id });
+    await update(admin.headers, id, { name: "Renamed" });
+    expect((await readProject(id)).defaultAssigneeId).toBe(dev.id);
+  });
+
+  it("lets an admin clear the default assignee", async () => {
+    const { admin, team, dev } = await setup();
+    const project = await insertProject(team.id, dev.id);
+    const res = await update(admin.headers, project.id, { defaultAssigneeId: null });
+    expect(res.status).toBe(200);
+    expect((await readProject(project.id)).defaultAssigneeId).toBeNull();
+  });
+
+  it("can still rename and archive a project whose assignee was deactivated", async () => {
+    const { admin, team, dev } = await setup();
+    const project = await insertProject(team.id, dev.id);
+    await updateUser(admin.user, dev.id, { active: false });
+
+    const renamed = await update(admin.headers, project.id, { name: "Renamed" });
+    expect(renamed.status).toBe(200);
+    const archived = await update(admin.headers, project.id, { archived: true });
+    expect(archived.status).toBe(200);
+    expect(await readProject(project.id)).toMatchObject({ name: "Renamed", defaultAssigneeId: dev.id });
+  });
+
+  it("rejects a deactivated user as the new default assignee", async () => {
+    const { admin, team, dev } = await setup();
+    const project = await insertProject(team.id, dev.id);
+    await updateUser(admin.user, dev.id, { active: false });
+
+    const res = await update(admin.headers, project.id, { defaultAssigneeId: dev.id });
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toEqual(INACTIVE);
+  });
+
+  it("rejects an unknown default assignee with 422", async () => {
+    const { admin, team, dev } = await setup();
+    const body = { name: "X", clientName: "Y", teamId: team.id, defaultAssigneeId: UNKNOWN_ID };
+    const created = await create(admin.headers, body);
+    expect(created.status).toBe(422);
+    expect(created.body.error.details.issues).toEqual(INACTIVE);
+    expect(await storedProjects()).toEqual([]);
+
+    const project = await insertProject(team.id, dev.id);
+    const updated = await update(admin.headers, project.id, { defaultAssigneeId: UNKNOWN_ID });
+    expect(updated.status).toBe(422);
+    expect(updated.body.error.details.issues).toEqual(INACTIVE);
+    expect((await readProject(project.id)).defaultAssigneeId).toBe(dev.id);
+  });
+
+  it("rejects a default assignee that is not a UUID with 422", async () => {
+    const { admin, team } = await setup();
+    const res = await create(admin.headers, { name: "X", clientName: "Y", teamId: team.id, defaultAssigneeId: "dev" });
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toMatchObject([{ path: "defaultAssigneeId" }]);
+  });
+});
+
+describe("archive dates", () => {
+  const LONG_AGO = new Date("2020-01-02T03:04:05.000Z");
+
+  async function archivedLongAgo() {
+    const { admin, team } = await setup();
+    const project = await insertProject(team.id);
+    await db.update(projects).set({ archivedAt: LONG_AGO }).where(eq(projects.id, project.id));
+    return { admin, id: project.id };
+  }
+
+  it("keeps the first archive date when archived again", async () => {
+    const { admin, id } = await archivedLongAgo();
+    const res = await update(admin.headers, id, { archived: true });
+    expect(res.status).toBe(200);
+    expect(res.body.project.archivedAt).toBe(LONG_AGO.toISOString());
+    expect((await readProject(id)).archivedAt).toEqual(LONG_AGO);
+  });
+
+  it("sets a new date when archived again after a restore", async () => {
+    const { admin, id } = await archivedLongAgo();
+    await update(admin.headers, id, { archived: false });
+    const res = await update(admin.headers, id, { archived: true });
+    expect(new Date(res.body.project.archivedAt).getTime()).toBeGreaterThan(LONG_AGO.getTime());
+  });
+
+  it("gives simultaneous archive requests one date", async () => {
+    const { team } = await setup();
+    const project = await insertProject(team.id);
+    const archive = () => updateProject(project.id, { archived: true });
+    const waitingOnLocks = async () => {
+      const { rows } = await db.execute(
+        sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+      );
+      return rows.length;
+    };
+
+    // Holding the row lock keeps both requests in flight together. The pause gives them different
+    // clock readings, so two requests that each write their own date cannot agree by chance.
+    const requests = await db.transaction(async (tx) => {
+      await tx.select().from(projects).where(eq(projects.id, project.id)).for("update");
+      const first = archive();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const second = archive();
+      await expect.poll(waitingOnLocks).toBe(2);
+      return [first, second];
+    });
+
+    const results = await Promise.all(requests);
+    const stored = (await readProject(project.id)).archivedAt;
+    expect(stored).not.toBeNull();
+    expect(results.map((r) => r.archivedAt)).toEqual([stored, stored]);
+  });
+});
+
+describe("GET /api/v1/projects", () => {
+  it("sorts the list by client name, then project name", async () => {
+    const { admin, team } = await setup();
+    for (const [clientName, name] of [
+      ["Beta", "Alpha site"],
+      ["Acme", "Web"],
+      ["Acme", "App"],
+    ]) {
+      await createProject({ name, clientName, teamId: team.id, defaultAssigneeId: null });
+    }
+
+    const res = await call(GET, { path: "/api/v1/projects?includeArchived=false", headers: admin.headers });
+
+    expect(res.body.projects.map((p: { clientName: string; name: string }) => [p.clientName, p.name])).toEqual([
+      ["Acme", "App"],
+      ["Acme", "Web"],
+      ["Beta", "Alpha site"],
+    ]);
+  });
+
+  it("rejects an includeArchived value other than true or false", async () => {
+    const { admin } = await setup();
+    const res = await call(GET, { path: "/api/v1/projects?includeArchived=yes", headers: admin.headers });
+    expect(res.status).toBe(422);
+  });
+});
+
+describe.each([
+  ["name", "POST"],
+  ["name", "PATCH"],
+  ["clientName", "POST"],
+  ["clientName", "PATCH"],
+] as const)("project name rules for %s on %s", (field, method) => {
+  /** Sends `value` for `field`, on a new project or on one whose fields start with "Original". */
+  async function send(value: unknown) {
+    const { admin, team } = await setup();
+    if (method === "POST") {
+      // `undefined` leaves the key out of the JSON, which is the "missing" case.
+      return create(admin.headers, { name: "Shop", clientName: "Acme", teamId: team.id, [field]: value });
+    }
+    const project = await insertProject(team.id);
+    return update(admin.headers, project.id, { [field]: value });
+  }
+
+  const storedValues = async () => (await storedProjects()).map((p) => p[field]);
+  const unchanged = () => (method === "POST" ? [] : [field === "name" ? "Original" : "Original client"]);
+
+  it.each([
+    ["a plain name", "Shop app", "Shop app"],
+    ["surrounding spaces, stored trimmed", "  Acme  ", "Acme"],
+    ["100 characters", "a".repeat(100), "a".repeat(100)],
+    ["100 characters inside spaces", `  ${"a".repeat(100)}  `, "a".repeat(100)],
+    ["punctuation", "R&D / Web", "R&D / Web"],
+    ["Nepali text", "पसल", "पसल"],
+    ["a zero-width joiner", "क्\u200dष", "क्\u200dष"],
+  ])("accepts %s", async (_label, value, stored) => {
+    const res = await send(value);
+    expect(res.status).toBe(method === "POST" ? 201 : 200);
+    expect(res.body.project[field]).toBe(stored);
+    expect(await storedValues()).toEqual([stored]);
+  });
+
+  const required = "Enter a name";
+  const tooLong = "Use 100 characters or fewer";
+  const control = "Remove line breaks, tabs and other control characters";
+  const noLetter = "Include at least one letter or number";
+
+  // A PATCH without the field leaves it unchanged, so "missing" is a rule of POST only.
+  const missing = method === "POST" ? [["a missing name", undefined, required] as const] : [];
+
+  it.each([
+    ...missing,
+    ["a null name", null, required],
+    ["a numeric name", 5, required],
+    ["an empty name", "", required],
+    ["a blank name", "   ", required],
+    ["101 characters", "a".repeat(101), tooLong],
+    ["a NUL inside the name", "Ac\u0000me", control],
+    ["a newline inside the name", "Ac\nme", control],
+    ["a tab inside the name", "Ac\tme", control],
+    ["punctuation only", "---", noLetter],
+    ["a zero-width space only", "\u200b", noLetter],
+  ] as const)("rejects %s with 422", async (_label, value, message) => {
+    const res = await send(value);
+    expect(res.status).toBe(422);
+    expect(res.body.error.details.issues).toEqual([{ path: field, message }]);
+    expect(await storedValues()).toEqual(unchanged());
+  });
+});
 ```
 
 - [ ] **Step 2: Run it to verify it fails**
@@ -4970,6 +5350,7 @@ Expected: FAIL — cannot resolve `@/app/api/v1/projects/route`.
 
 ```ts
 import { singleLineName } from "@/lib/single-line-name";
+import { idSchema } from "@/server/http/id-schema";
 import { z } from "@/server/http/zod";
 
 export const projectSchema = z
@@ -4983,7 +5364,7 @@ export const projectSchema = z
   })
   .openapi("Project");
 
-export const projectIdParams = z.object({ id: z.uuid() });
+export const projectIdParams = z.object({ id: idSchema });
 
 export const listProjectsQuery = z.object({
   includeArchived: z
@@ -4996,8 +5377,8 @@ export const createProjectBody = z
   .object({
     name: singleLineName(100),
     clientName: singleLineName(100),
-    teamId: z.uuid(),
-    defaultAssigneeId: z.uuid().nullable().default(null),
+    teamId: idSchema,
+    defaultAssigneeId: idSchema.nullable().default(null),
   })
   .openapi("CreateProject");
 
@@ -5005,8 +5386,8 @@ export const updateProjectBody = z
   .object({
     name: singleLineName(100).optional(),
     clientName: singleLineName(100).optional(),
-    teamId: z.uuid().optional(),
-    defaultAssigneeId: z.uuid().nullable().optional(),
+    teamId: idSchema.optional(),
+    defaultAssigneeId: idSchema.nullable().optional(),
     archived: z.boolean().optional(),
   })
   .refine((v) => Object.keys(v).length > 0, "Send at least one field")
@@ -5016,7 +5397,7 @@ export const updateProjectBody = z
 - [ ] **Step 4: Implement `src/server/projects/service.ts`**
 
 ```ts
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { asc, eq, isNull, sql } from "drizzle-orm";
 import { db } from "@/db/client";
 import { projects, user } from "@/db/schema";
 import { ApiError } from "@/server/http/errors";
@@ -5071,14 +5452,14 @@ export async function updateProject(
   if (fields.teamId) await assertTeamExists(fields.teamId);
   if (fields.defaultAssigneeId) await assertActiveUser(fields.defaultAssigneeId);
 
-  const values = {
-    ...fields,
-    ...(archived === undefined ? {} : { archivedAt: archived ? new Date() : null }),
-  };
+  // Decided inside the UPDATE, so that archiving again keeps the first date even when two
+  // requests arrive at the same moment.
+  const archivedAt = archived ? sql`coalesce(${projects.archivedAt}, now())` : null;
+  const values = { ...fields, ...(archived === undefined ? {} : { archivedAt }) };
   const [project] = await db
     .update(projects)
     .set(values)
-    .where(and(eq(projects.id, id)))
+    .where(eq(projects.id, id))
     .returning(projectColumns);
   if (!project) throw new ApiError("NOT_FOUND", "Project not found");
   return project;
@@ -5121,7 +5502,7 @@ export const PATCH = handler({ params: projectIdParams, body: updateProjectBody 
 - [ ] **Step 7: Run it to verify it passes**
 
 Run: `pnpm test:integration tests/integration/projects.test.ts`
-Expected: 5 passed.
+Expected: 104 passed.
 
 - [ ] **Step 8: Commit**
 
@@ -5352,6 +5733,7 @@ Expected: FAIL — cannot resolve `@/app/api/v1/invites/route`.
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import { roleRequiresTeam, roles } from "@/lib/roles";
 import { singleLineName } from "@/lib/single-line-name";
+import { idSchema } from "@/server/http/id-schema";
 import { z } from "@/server/http/zod";
 
 export const inviteSchema = z
@@ -5366,13 +5748,13 @@ export const inviteSchema = z
   })
   .openapi("Invite");
 
-export const inviteIdParams = z.object({ id: z.uuid() });
+export const inviteIdParams = z.object({ id: idSchema });
 
 export const createInviteBody = z
   .object({
     email: z.email().max(254),
     role: z.enum(roles),
-    teamId: z.uuid().nullable().default(null),
+    teamId: idSchema.nullable().default(null),
   })
   .superRefine((value, ctx) => {
     if (roleRequiresTeam(value.role) && !value.teamId) {
