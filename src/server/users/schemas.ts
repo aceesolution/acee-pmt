@@ -1,5 +1,6 @@
 import { roles } from "@/lib/roles";
 import { singleLineName } from "@/lib/single-line-name";
+import { idSchema } from "@/server/http/id-schema";
 import { z } from "@/server/http/zod";
 
 export const userSchema = z
@@ -15,7 +16,7 @@ export const userSchema = z
   })
   .openapi("User");
 
-export const userIdParams = z.object({ id: z.uuid() });
+export const userIdParams = z.object({ id: idSchema });
 
 export const listUsersQuery = z.object({
   includeInactive: z
@@ -40,7 +41,7 @@ export const updateUserBody = z
   .object({
     name: singleLineName(80).optional(),
     role: z.enum(roles).optional(),
-    teamId: z.uuid().nullable().optional(),
+    teamId: idSchema.nullable().optional(),
     active: z.boolean().optional(),
   })
   .refine((v) => Object.keys(v).length > 0, "Send at least one field")
