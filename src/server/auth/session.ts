@@ -1,5 +1,6 @@
 import type { Role } from "@/lib/roles";
 import { getAuth } from "./auth";
+import { isBearerRequest } from "./bearer";
 
 export type SessionUser = {
   id: string;
@@ -17,8 +18,7 @@ export type SessionUser = {
  * the row alone would stop GET /api/auth/get-session from renewing the cookie.
  */
 export async function getSessionUser(headers: Headers): Promise<SessionUser | null> {
-  const isBearer = /^bearer /i.test(headers.get("authorization") ?? "");
-  const result = await getAuth().api.getSession({ headers, query: { disableRefresh: !isBearer } });
+  const result = await getAuth().api.getSession({ headers, query: { disableRefresh: !isBearerRequest(headers) } });
   if (!result) return null;
   const u = result.user;
   if (!u.active) return null;
