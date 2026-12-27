@@ -1,19 +1,24 @@
-import { boolean, index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { boolean, check, index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { roleEnum, timestamps } from "./columns";
 import { teams } from "./teams";
 
-export const user = pgTable("users", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  name: text("name").notNull(),
-  email: text("email").notNull().unique(),
-  emailVerified: boolean("email_verified").notNull().default(false),
-  image: text("image"),
-  role: roleEnum("role").notNull().default("member"),
-  teamId: uuid("team_id").references(() => teams.id, { onDelete: "set null" }),
-  active: boolean("active").notNull().default(true),
-  timeZone: text("time_zone"),
-  ...timestamps,
-});
+export const user = pgTable(
+  "users",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    email: text("email").notNull().unique(),
+    emailVerified: boolean("email_verified").notNull().default(false),
+    image: text("image"),
+    role: roleEnum("role").notNull().default("member"),
+    teamId: uuid("team_id").references(() => teams.id, { onDelete: "set null" }),
+    active: boolean("active").notNull().default(true),
+    timeZone: text("time_zone"),
+    ...timestamps,
+  },
+  (t) => [check("users_email_lowercase", sql`${t.email} = lower(${t.email})`)],
+);
 
 export const session = pgTable(
   "sessions",

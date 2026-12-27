@@ -47,7 +47,8 @@ CREATE TABLE "users" (
 	"time_zone" text,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "users_email_unique" UNIQUE("email")
+	CONSTRAINT "users_email_unique" UNIQUE("email"),
+	CONSTRAINT "users_email_lowercase" CHECK ("users"."email" = lower("users"."email"))
 );
 --> statement-breakpoint
 CREATE TABLE "verifications" (
@@ -70,7 +71,8 @@ CREATE TABLE "invites" (
 	"accepted_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "invites_token_hash_unique" UNIQUE("token_hash")
+	CONSTRAINT "invites_token_hash_unique" UNIQUE("token_hash"),
+	CONSTRAINT "invites_email_lowercase" CHECK ("invites"."email" = lower("invites"."email"))
 );
 --> statement-breakpoint
 CREATE TABLE "projects" (
