@@ -89,6 +89,8 @@ function createAuth() {
       maxPasswordLength: MAX_PASSWORD_LENGTH,
       resetPasswordTokenExpiresIn: 60 * 60,
       revokeSessionsOnPasswordReset: true,
+      // A new password ends the block that guesses at the old one caused.
+      onPasswordReset: async ({ user }) => emailLimiters.signIn.clear(emailKey(user.email)),
       sendResetPassword: async ({ user, url }) => {
         try {
           await enqueueEmail(resetPasswordEmail({ to: user.email, name: user.name, url }));

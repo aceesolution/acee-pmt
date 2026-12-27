@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSessionUser } from "@/server/auth/session";
-import { authPost } from "./helpers/auth-http";
+import { authPost, requestResetToken } from "./helpers/auth-http";
 import { createUser } from "./helpers/users";
 
 vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
@@ -60,6 +60,18 @@ describe("failed sign-ins per email", () => {
     expect(await getSessionUser(new Headers({ authorization: `Bearer ${ok.headers.get("set-auth-token")}` }))).not.toBeNull();
 
     expect(await statuses(11, () => signInAs(EMAIL, WRONG))).toEqual([...Array(10).fill(401), 429]);
+  });
+
+  it("is cleared by a password reset", async () => {
+    await createUser({ email: EMAIL });
+    await statuses(10, () => signInAs(EMAIL, WRONG));
+    expect((await signInAs(EMAIL, WRONG)).status).toBe(429);
+
+    const token = await requestResetToken(EMAIL);
+    const newPassword = "brand-new-password-456";
+    expect((await authPost("/reset-password", { token, newPassword })).status).toBe(200);
+
+    expect((await signInAs(EMAIL, newPassword)).status).toBe(200);
   });
 
   it("does not count successful sign-ins", async () => {
