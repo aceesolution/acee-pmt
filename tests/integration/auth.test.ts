@@ -141,23 +141,31 @@ describe("auth", () => {
     const [own, other] = await db.insert(teams).values([{ name: "Own" }, { name: "Other" }]).returning();
     const { user: u, headers } = await loginAs("member", { teamId: own.id });
     const unchanged = { role: "member", teamId: own.id, active: true };
+    // Server-side calls skip `disabledPaths`, so this still exercises `input: false`.
+    const update = (body: Record<string, unknown>) =>
+      getAuth().api.updateUser({ body, headers: new Headers(headers) });
 
-    // A permitted update works, so the refusals below are not caused by a broken request.
-    expect((await authPost("/update-user", { name: "Renamed" }, headers)).status).toBe(200);
+    // A permitted update works, so the refusals below are not caused by a broken call.
+    await update({ name: "Renamed" });
 
-    const attempts = [
-      { role: "admin" },
-      { teamId: other.id },
-      { active: false },
-      // Empty values are not rejected by Better Auth, so check they are ignored.
-      { name: "Again", role: "", teamId: null, active: false },
-    ];
-    for (const attempt of attempts) {
-      await authPost("/update-user", attempt, headers);
-      await authPost("/update-session", attempt, headers);
-      expect(await readUser(u.id)).toMatchObject(unchanged);
+    for (const attempt of [{ role: "admin" }, { teamId: other.id }, { active: true }]) {
+      await expect(update(attempt)).rejects.toThrow(/not allowed/);
     }
-    expect((await authPost("/update-user", { role: "admin" }, headers)).status).toBe(400);
+    // Empty values are not rejected by Better Auth, so check they are ignored.
+    await update({ name: "Again", role: "", teamId: null, active: false });
+    expect(await readUser(u.id)).toMatchObject({ ...unchanged, name: "Again" });
+
+    // Over HTTP the endpoints do not exist at all.
+    for (const path of ["/update-user", "/update-session"]) {
+      const res = await POST(
+        new Request(`http://localhost:3000/api/auth${path}`, {
+          method: "POST",
+          headers: { origin: "http://localhost:3000", "content-type": "application/json", ...headers },
+          body: JSON.stringify({ name: "Over HTTP" }),
+        }),
+      );
+      expect(res.status).toBe(404);
+    }
     expect((await readUser(u.id)).name).toBe("Again");
   });
 });

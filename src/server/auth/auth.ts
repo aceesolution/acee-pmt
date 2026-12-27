@@ -12,6 +12,34 @@ import { ApiError } from "@/server/http/errors";
 import { enqueueEmail } from "@/server/jobs/queue";
 import { emailKey, emailLimiters } from "./email-limits";
 
+// Every Better Auth endpoint the web and mobile apps have no use for. Profile edits go through
+// PATCH /api/v1/me, which validates them. `auth.api.*` calls on the server are not affected.
+const DISABLED_PATHS = [
+  "/account-info",
+  "/change-email",
+  "/change-password",
+  "/delete-user",
+  "/delete-user/callback",
+  "/error",
+  "/get-access-token",
+  "/link-social",
+  "/list-accounts",
+  "/list-sessions",
+  "/ok",
+  "/refresh-token",
+  "/revoke-other-sessions",
+  "/revoke-session",
+  "/revoke-sessions",
+  "/send-verification-email",
+  "/sign-in/social",
+  "/sign-up/email",
+  "/unlink-account",
+  "/update-session",
+  "/update-user",
+  "/verify-email",
+  "/verify-password",
+];
+
 const EMAIL_LIMITED_PATHS: Record<string, keyof typeof emailLimiters> = {
   "/sign-in/email": "signIn",
   "/request-password-reset": "reset",
@@ -44,6 +72,7 @@ function createAuth() {
       },
     }),
     advanced: { database: { generateId: "uuid" } },
+    disabledPaths: DISABLED_PATHS,
     // Reset tokens are stored hashed, so a leaked database cannot be used to reset passwords.
     verification: { storeIdentifier: "hashed" },
     emailAndPassword: {
@@ -67,6 +96,8 @@ function createAuth() {
     },
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
+        // The OAuth callback has a parameter in its path, which `disabledPaths` cannot match.
+        if (ctx.path === "/callback/:id") throw new APIError("NOT_FOUND");
         const kind = EMAIL_LIMITED_PATHS[ctx.path];
         // This runs before the body is validated.
         const email: unknown = ctx.body?.email;
