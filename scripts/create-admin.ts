@@ -31,14 +31,25 @@ async function askHidden(prompt: string): Promise<string> {
   }
 }
 
+/** The options given, or none if the arguments cannot be parsed. */
+function readOptions() {
+  try {
+    return parseArgs({ options: { email: { type: "string" }, name: { type: "string" } } }).values;
+  } catch {
+    // The error is dropped: its message repeats what was typed, which could be a password.
+    return {};
+  }
+}
+
 async function main() {
-  const { values } = parseArgs({ options: { email: { type: "string" }, name: { type: "string" } } });
+  const values: { email?: string; name?: string } = readOptions();
   if (!values.email || !values.name) {
     console.error('Usage: pnpm create-admin --email you@company.com --name "Your Name"');
     process.exit(1);
   }
 
-  // The invite API's rule, and the format Better Auth checks at sign-in: an address it refuses could never log in.
+  // The invite API's rule. Better Auth checks the same format at sign-in: an address it refuses could
+  // never log in.
   const email = values.email.trim().toLowerCase();
   if (!z.email().max(254).safeParse(email).success) {
     console.error(`${email} is not a valid email address.`);

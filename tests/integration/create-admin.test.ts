@@ -8,14 +8,16 @@ import { createUser, signIn } from "./helpers/users";
 
 const PASSWORD = "first-admin-password";
 
-type Options = { email?: string; name?: string; password?: string };
+type Options = { email?: string; name?: string; password?: string; extra?: string[] };
 
 /** Runs the real script. `undefined` leaves the option, or ADMIN_PASSWORD, out. */
 function createAdmin(options: Options = {}) {
-  const { email, name, password } = { email: "admin@example.com", name: "Dev Admin", password: PASSWORD, ...options };
+  const defaults = { email: "admin@example.com", name: "Dev Admin", password: PASSWORD, extra: [] };
+  const { email, name, password, extra } = { ...defaults, ...options };
   const args = ["--import", "tsx", "scripts/create-admin.ts"];
   if (email !== undefined) args.push("--email", email);
   if (name !== undefined) args.push("--name", name);
+  args.push(...extra);
 
   // Never the dev database: the child gets the test database, and reads no .env.
   if (!process.env.DATABASE_URL?.endsWith(`/${TEST_DATABASE_NAME}`)) throw new Error("not the test database");
@@ -81,6 +83,21 @@ describe("create-admin", () => {
 
   it.each(["email", "name"])("shows the usage when --%s is missing", async (option) => {
     await expectRejected({ [option]: undefined }, "Usage: pnpm create-admin --email");
+  });
+
+  it.each([
+    ["a stray argument", "typed-secret-value"],
+    ["an unknown option", "--password=typed-secret-value"],
+  ])("shows the usage for %s without repeating it", async (_, argument) => {
+    const result = await createAdmin({ extra: [argument] });
+
+    expect(result.stdout + result.stderr).not.toContain("typed-secret-value");
+    expect(result).toEqual({
+      code: 1,
+      stdout: "",
+      stderr: 'Usage: pnpm create-admin --email you@company.com --name "Your Name"\n',
+    });
+    expect(await users()).toEqual([]);
   });
 
   it("rejects an address that is not an email", async () => {
