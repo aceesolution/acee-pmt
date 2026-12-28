@@ -87,7 +87,7 @@ docker compose --env-file .env.production up -d
 
 **Warning:** a plain `up -d --build` also migrates first, but it stops the old version before it migrates. If a migration fails, the old version is already stopped.
 
-The old version runs against the new schema until `up -d`, so a migration must not break it.
+The old version runs against the new schema until `up -d`, so a migration must not break it. `migrate` also updates pg-boss's own tables. The old version's pg-boss keeps working on the newer tables.
 
 The app listens on 127.0.0.1:3000 only. Put Nginx in front with [deploy/nginx/teamboard.conf](deploy/nginx/teamboard.conf). That file also explains the first certificate and what to change behind Cloudflare.
 
