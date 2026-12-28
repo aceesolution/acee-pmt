@@ -44,6 +44,30 @@ describe("parseEnv", () => {
     expect(parseEnv({ ...valid, APP_URL: "http://localhost:3000/" }).APP_URL).toBe("http://localhost:3000");
   });
 
+  it("refuses an http APP_URL in production unless the host is this machine", () => {
+    const production = { ...valid, NODE_ENV: "production" };
+    for (const APP_URL of ["http://board.example.com", "http://localhost.example.com", "http://192.168.1.5:3000"]) {
+      expect(() => parseEnv({ ...production, APP_URL }), APP_URL).toThrow(/https[\s\S]*APP_URL/);
+    }
+    for (const APP_URL of ["https://board.example.com", "http://localhost:3000", "http://127.0.0.1:3000"]) {
+      expect(parseEnv({ ...production, APP_URL }).APP_URL).toBe(APP_URL);
+    }
+    expect(() => parseEnv({ ...valid, APP_URL: "http://board.example.com", NODE_ENV: "development" })).not.toThrow();
+  });
+
+  it("names every wrong variable and never shows a value", () => {
+    const wrong = Object.fromEntries([...Object.keys(valid), "SMTP_SECURE"].map((name) => [name, "leak"]));
+    wrong.SMTP_HOST = wrong.MAIL_FROM = "";
+    let message = "";
+    try {
+      parseEnv(wrong);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    for (const name of Object.keys(wrong)) expect(message).toContain(name);
+    expect(message).not.toContain("leak");
+  });
+
   it("rejects a DATABASE_URL that is not postgres", () => {
     expect(() => parseEnv({ ...valid, DATABASE_URL: "mysql://u:p@localhost:3306/db" })).toThrow(/DATABASE_URL/);
   });

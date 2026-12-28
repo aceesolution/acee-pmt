@@ -305,6 +305,7 @@ Until Flutter desktop builds exist, staff can install the web app from Chrome or
   - Rate limits on login, password reset and invite acceptance. Per email and client address in 15 minutes: 10 failed sign-ins, 3 reset requests. Per email from all addresses together: 50 and 10. The low limits count one address only, so that nobody can lock the owner out from elsewhere.
   - Invite and reset tokens are single-use, expire (invite 7 days, reset 1 hour) and are stored hashed. A completed reset ends the user's other reset links.
   - Passwords are hashed by Better Auth.
+  - In production `APP_URL` must use https, except for localhost and 127.0.0.1.
   - Rich text is sanitised on the server.
   - CSRF protection on cookie-authenticated requests.
 - **Time:** stored in UTC, shown in each user's time zone. Scheduled reminders use `office_time_zone`.

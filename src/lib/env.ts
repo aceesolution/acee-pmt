@@ -2,8 +2,15 @@ import { z } from "zod";
 
 const emptyToUndefined = (v: unknown) => (v === "" ? undefined : v);
 
+/** Passwords and session tokens must not cross a network unencrypted. */
+function isHttpsOrLocal(url: string): boolean {
+  const { protocol, hostname } = new URL(url);
+  return protocol === "https:" || ["localhost", "127.0.0.1"].includes(hostname);
+}
+
 const schema = z
   .object({
+    NODE_ENV: z.string().optional(),
     DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
     APP_URL: z.url({ protocol: /^https?$/ }).transform((v) => new URL(v).origin),
     BETTER_AUTH_SECRET: z
@@ -25,6 +32,10 @@ const schema = z
   .refine((v) => Boolean(v.SMTP_USER) === Boolean(v.SMTP_PASSWORD), {
     path: ["SMTP_PASSWORD"],
     message: "Set both SMTP_USER and SMTP_PASSWORD, or neither",
+  })
+  .refine((v) => v.NODE_ENV !== "production" || isHttpsOrLocal(v.APP_URL), {
+    path: ["APP_URL"],
+    message: "Use https in production; http is only for localhost and 127.0.0.1",
   });
 
 export type Env = z.infer<typeof schema>;
