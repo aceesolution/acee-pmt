@@ -32,6 +32,11 @@ export function createRateLimiter({ max, windowMs }: { max: number; windowMs: nu
       }
       bucket.count += 1;
     },
+    /** Takes back one hit. */
+    undo(key: string): void {
+      const bucket = buckets.get(key);
+      if (bucket && bucket.count > 0) bucket.count -= 1;
+    },
     clear(key: string): void {
       buckets.delete(key);
     },

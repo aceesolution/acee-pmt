@@ -48,6 +48,16 @@ describe("createRateLimiter", () => {
     expect(() => limiter.check("a", 0)).not.toThrow();
     expect(() => limiter.check("b", 0)).toThrow(ApiError);
   });
+
+  it("takes back one hit on undo", () => {
+    const limiter = createRateLimiter({ max: 2, windowMs: 1000 });
+    limiter.undo("a");
+    limiter.check("a", 0);
+    limiter.check("a", 0);
+    limiter.undo("a");
+    expect(() => limiter.check("a", 0)).not.toThrow();
+    expect(() => limiter.check("a", 0)).toThrow(ApiError);
+  });
 });
 
 describe("clientIp", () => {

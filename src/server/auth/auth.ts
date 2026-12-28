@@ -11,7 +11,7 @@ import { resetPasswordEmail } from "@/server/email/templates";
 import { ApiError } from "@/server/http/errors";
 import { errorSummary, withoutErrorValues } from "@/server/jobs/error-summary";
 import { enqueueEmail } from "@/server/jobs/queue";
-import { emailKey, emailLimiters } from "./email-limits";
+import { checkEmailLimit, type EmailLimit, passwordWasReset, signInSucceeded } from "./email-limits";
 
 // Every Better Auth endpoint the web and mobile apps have no use for. Profile edits go through
 // PATCH /api/v1/me, which validates them. `auth.api.*` calls on the server are not affected.
@@ -41,15 +41,15 @@ const DISABLED_PATHS = [
   "/verify-password",
 ];
 
-const EMAIL_LIMITED_PATHS: Record<string, keyof typeof emailLimiters> = {
+const EMAIL_LIMITED_PATHS: Record<string, EmailLimit> = {
   "/sign-in/email": "signIn",
   "/request-password-reset": "reset",
 };
 
 /** The same answer for every address, so it says nothing about which ones have an account. */
-function checkEmailLimit(kind: keyof typeof emailLimiters, email: string): void {
+function limitEmail(kind: EmailLimit, email: string, headers: Headers): void {
   try {
-    emailLimiters[kind].check(emailKey(email));
+    checkEmailLimit(kind, email, headers);
   } catch (err) {
     if (!(err instanceof ApiError)) throw err;
     throw new APIError("TOO_MANY_REQUESTS", { message: "Too many requests. Please try again later." });
@@ -99,9 +99,8 @@ function createAuth() {
       resetPasswordTokenExpiresIn: 60 * 60,
       revokeSessionsOnPasswordReset: true,
       // The new password is already saved here, so nothing in this hook may turn the answer into an error.
-      onPasswordReset: async ({ user }) => {
-        // A new password ends the block that guesses at the old one caused.
-        emailLimiters.signIn.clear(emailKey(user.email));
+      onPasswordReset: async ({ user }, request) => {
+        passwordWasReset(user.email, request?.headers ?? new Headers());
         try {
           // The user's other reset links, which someone else may have asked for or found.
           await db.delete(schema.verification).where(eq(schema.verification.value, user.id));
@@ -133,11 +132,11 @@ function createAuth() {
         const kind = EMAIL_LIMITED_PATHS[ctx.path];
         // This runs before the body is validated.
         const email: unknown = ctx.body?.email;
-        if (kind && typeof email === "string") checkEmailLimit(kind, email);
+        if (kind && typeof email === "string") limitEmail(kind, email, ctx.headers ?? new Headers());
       }),
       after: createAuthMiddleware(async (ctx) => {
         if (ctx.path === "/sign-in/email" && ctx.context.newSession) {
-          emailLimiters.signIn.clear(emailKey(ctx.body.email));
+          signInSucceeded(ctx.body.email, ctx.headers ?? new Headers());
         }
       }),
     },

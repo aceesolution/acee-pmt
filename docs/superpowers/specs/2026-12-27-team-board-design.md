@@ -302,7 +302,7 @@ Until Flutter desktop builds exist, staff can install the web app from Chrome or
 - **Email and push failures:** retried by pg-boss with exponential backoff (5 attempts), then recorded as failed. In-app notifications never depend on them. Invalid push tokens are deleted.
 - **Deactivated users:** all sessions and tokens are revoked and login is refused. Their name remains on cards, comments and activity, marked as inactive.
 - **Security:**
-  - Rate limits on login, password reset and invite acceptance.
+  - Rate limits on login, password reset and invite acceptance. Per email and client address in 15 minutes: 10 failed sign-ins, 3 reset requests. Per email from all addresses together: 50 and 10. The low limits count one address only, so that nobody can lock the owner out from elsewhere.
   - Invite and reset tokens are single-use, expire (invite 7 days, reset 1 hour) and are stored hashed. A completed reset ends the user's other reset links.
   - Passwords are hashed by Better Auth.
   - Rich text is sanitised on the server.

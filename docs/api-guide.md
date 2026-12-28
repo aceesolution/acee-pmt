@@ -212,9 +212,11 @@ No response has a `Retry-After` header.
 
 | Call | Limit | 429 response |
 |---|---|---|
-| Sign-in, per email | 10 attempts in 15 minutes. A successful sign-in or password reset clears the count | `message` only |
+| Sign-in, per email and IP address | 10 failures in 15 minutes. A successful sign-in or password reset from that address clears the count | `message` only |
+| Sign-in, per email from all addresses | 50 failures in 15 minutes. A password reset clears the count | `message` only |
 | Sign-in, per IP address | 30 requests. The count clears after 60 seconds without one | `message`, and an `X-Retry-After` header (seconds) |
-| Password reset request, per email | 3 in 15 minutes | `message` only |
+| Password reset request, per email and IP address | 3 in 15 minutes | `message` only |
+| Password reset request, per email from all addresses | 10 in 15 minutes | `message` only |
 | Password reset request, per IP address | 10 requests. The count clears after 5 minutes without one | `message`, and an `X-Retry-After` header |
 | `invites/accept`, per IP address | 60 in 15 minutes | `/api/v1` format with `details.retryAfterSeconds` |
 
