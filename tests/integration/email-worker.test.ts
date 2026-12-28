@@ -52,10 +52,24 @@ async function storedJob() {
   return rows[0];
 }
 
+/** The shortest time from the first attempt to the last: pg-boss doubles the wait and adds up to as much again. */
+function shortestRetrySeconds(job: { retry_limit: number; retry_delay: number; retry_delay_max: number }) {
+  let total = 0;
+  for (let n = 0; n < job.retry_limit; n++) total += Math.min(job.retry_delay_max, job.retry_delay * 2 ** n);
+  return total;
+}
+
 describe("enqueueEmail", () => {
+  it("retries an invite for at least as long as its link works", async () => {
+    await enqueueEmail(message("invite"));
+
+    const job = await storedJob();
+    expect(shortestRetrySeconds(job)).toBeGreaterThanOrEqual(job.lifetime);
+  });
+
   it.each([
     { kind: "reset", retryLimit: 12, retryDelayMax: 300, lifetime: 3600 },
-    { kind: "invite", retryLimit: 30, retryDelayMax: 3600, lifetime: 604_800 },
+    { kind: "invite", retryLimit: 174, retryDelayMax: 3600, lifetime: 604_800 },
   ] as const)("stores the delivery settings for a $kind email", async (expected) => {
     await enqueueEmail(message(expected.kind));
 

@@ -12,9 +12,12 @@ const LIFETIME_SECONDS: Record<EmailKind, number> = {
   invite: 7 * 24 * 60 * 60,
 };
 
+// The limits must cover the shortest waits: pg-boss doubles the delay (30 s, 60 s, ... up to the maximum)
+// and adds a random part of up to as much again. For an invite, 174 retries take 7 days or more, so
+// it is the worker's check of expiresAt that ends them.
 const SEND_OPTIONS: Record<EmailKind, SendOptions> = {
   reset: { retryLimit: 12, retryDelayMax: 5 * 60 },
-  invite: { retryLimit: 30, retryDelayMax: 60 * 60 },
+  invite: { retryLimit: 174, retryDelayMax: 60 * 60 },
 };
 
 /**
