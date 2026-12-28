@@ -59,13 +59,14 @@ Flutter web is not supported: the server sends no CORS headers.
 | 401 | `INVALID_EMAIL_OR_PASSWORD` | Wrong email or password |
 | 401 | `FAILED_TO_CREATE_SESSION` | Right password, but the account is deactivated |
 | 403 | `INVALID_ORIGIN`, `MISSING_OR_NULL_ORIGIN` | A cookie without an `Origin` header, or a foreign `Origin` header |
+| 413 | see below | The body is over 64 KB |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | The body was not sent as JSON |
 | 429 | none | Too many attempts |
 | 500 | do not rely on it | Server error |
 
 **For every 401 at sign-in, show the same message: "Wrong email or password".** Do not depend on `FAILED_TO_CREATE_SESSION`. It may change.
 
-Errors under `/api/auth` look like `{ "message": "...", "code": "..." }`. `code` can be missing. This is not the `/api/v1` format.
+Errors under `/api/auth` look like `{ "message": "...", "code": "..." }`. `code` can be missing. This is not the `/api/v1` format. Only 413 and 500 use the `/api/v1` format there.
 
 ### How long the token works
 
@@ -180,7 +181,7 @@ An invite email links to the web page `/invite/<token>`. The link works for 7 da
 1. `POST /api/v1/invites/accept` with `{ "token": "<token>", "name": "...", "password": "..." }`.
 2. On 201, sign in with the email from the response and the new password.
 
-Errors: 404 (link wrong, used or expired), 409 (the email already has an account), 422 (bad fields), 429 (too many attempts).
+Errors: 404 (link wrong, used or expired), 409 (the email already has an account), 413 (body over 64 KB), 422 (bad fields), 429 (too many attempts).
 
 ## Errors under `/api/v1`
 
@@ -194,13 +195,12 @@ Errors: 404 (link wrong, used or expired), 409 (the email already has an account
 | 403 | `FORBIDDEN` | Signed in but not allowed. Also a request with a foreign `Origin` header and no bearer token |
 | 404 | `NOT_FOUND` | It does not exist |
 | 409 | `CONFLICT` | It clashes with existing data, for example a team name that is taken |
+| 413 | `PAYLOAD_TOO_LARGE` | The body is over 64 KB |
 | 422 | `VALIDATION_FAILED` | Bad input |
 | 429 | `RATE_LIMITED` | Too many attempts. Only `invites/accept` does this |
 | 500 | `INTERNAL` | Server error |
 
 For 422, `details.issues` is usually a list of `{ "path": "...", "message": "..." }`. `path` is the field name, or `""` for the whole body. `details` is empty when the body is not JSON, and when admins try to change their own role or deactivate themselves. Then show `message`.
-
-The code `PAYLOAD_TOO_LARGE` (413) is in the contract, but no endpoint returns it yet.
 
 **The body is not always JSON.** An unknown path gives an HTML 404 page, a wrong method gives an empty 405, and the proxy in front of the server can send HTML errors. Check the status first.
 

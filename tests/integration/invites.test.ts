@@ -404,6 +404,16 @@ describe("accept field rules", () => {
     expect((await accept(body, headers)).status).toBe(429);
     expect((await accept(body, { "x-forwarded-for": "8.8.8.8" })).status).toBe(404);
   });
+
+  it("does not count invalid or oversized requests towards the accept limit", async () => {
+    const body = { token: "x".repeat(43), name: "A", password: PASSWORD };
+    const headers = { "x-forwarded-for": "9.9.9.9" };
+    for (let i = 0; i < 61; i++) {
+      expect((await accept({ ...body, password: "short" }, headers)).status).toBe(422);
+      expect((await accept({ ...body, name: "A".repeat(64 * 1024) }, headers)).status).toBe(413);
+    }
+    expect((await accept(body, headers)).status).toBe(404);
+  });
 });
 
 describe("an account that already exists at acceptance", () => {

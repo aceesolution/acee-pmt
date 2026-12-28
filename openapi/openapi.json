@@ -630,6 +630,16 @@
               }
             }
           },
+          "413": {
+            "description": "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Invalid input (VALIDATION_FAILED)",
             "content": {
@@ -737,6 +747,16 @@
           },
           "409": {
             "description": "Conflicts with existing data (CONFLICT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
             "content": {
               "application/json": {
                 "schema": {
@@ -873,6 +893,16 @@
           },
           "403": {
             "description": "Not allowed, or a cross-site request without a bearer token (FORBIDDEN)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1077,6 +1107,16 @@
               }
             }
           },
+          "413": {
+            "description": "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Invalid input (VALIDATION_FAILED)",
             "content": {
@@ -1240,6 +1280,16 @@
               }
             }
           },
+          "413": {
+            "description": "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Invalid input (VALIDATION_FAILED)",
             "content": {
@@ -1337,6 +1387,16 @@
           },
           "404": {
             "description": "Not found (NOT_FOUND)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1496,6 +1556,16 @@
           },
           "409": {
             "description": "Conflicts with existing data (CONFLICT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1666,6 +1736,16 @@
           },
           "409": {
             "description": "Conflicts with existing data (CONFLICT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
             "content": {
               "application/json": {
                 "schema": {

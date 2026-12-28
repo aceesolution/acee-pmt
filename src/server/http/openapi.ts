@@ -39,6 +39,7 @@ const errorDescriptions: Record<number, string> = {
   403: "Not allowed (FORBIDDEN)",
   404: "Not found (NOT_FOUND)",
   409: "Conflicts with existing data (CONFLICT)",
+  413: "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
   422: "Invalid input (VALIDATION_FAILED)",
   429: "Too many attempts (RATE_LIMITED)",
   500: "Server error (INTERNAL)",
@@ -57,7 +58,7 @@ function responseObject({ description, schema }: ResponseDoc) {
 
 /**
  * Documents one method of a route. `errors` lists what the route itself answers; what `handler()`
- * adds to it is filled in here: 422 for validated input, the cross-site 403 and 500.
+ * adds to it is filled in here: 422 for validated input, 413 for a body, the cross-site 403 and 500.
  */
 export function documentRoute(route: {
   method: Method;
@@ -79,6 +80,7 @@ export function documentRoute(route: {
   const changesState = route.method !== "get";
   const statuses = new Set(route.errors);
   if (route.params || route.query || route.body) statuses.add(422);
+  if (route.body) statuses.add(413);
   if (changesState) statuses.add(403);
   if (route.internalError !== false) statuses.add(500);
 

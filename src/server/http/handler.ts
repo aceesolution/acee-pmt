@@ -1,6 +1,7 @@
 import { env } from "@/lib/env";
 import { isBearerRequest } from "@/server/auth/bearer";
 import { type SessionUser, getSessionUser } from "@/server/auth/session";
+import { readBody } from "./body";
 import { ApiError, errorResponse } from "./errors";
 import type { z } from "./zod";
 
@@ -77,8 +78,9 @@ function parse<T extends z.ZodType>(schema: T, input: unknown): z.infer<T> {
 
 async function readJson(req: Request): Promise<unknown> {
   try {
-    return await req.json();
-  } catch {
+    return JSON.parse(new TextDecoder().decode(await readBody(req)));
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
     throw new ApiError("VALIDATION_FAILED", "Request body must be JSON");
   }
 }

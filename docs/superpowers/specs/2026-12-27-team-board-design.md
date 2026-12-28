@@ -288,6 +288,7 @@ Until Flutter desktop builds exist, staff can install the web app from Chrome or
 ## 9. Errors and edge cases
 
 - **Validation:** every request body, query and parameter is validated with Zod. Failure returns `VALIDATION_FAILED` with field details.
+- **Request size:** a JSON body over 64 KB returns 413 `PAYLOAD_TOO_LARGE`, under `/api/v1` and `/api/auth`. The size is counted while the body arrives. Uploads (M3) have their own limit.
 - **Concurrent edits:** card `version` check; 409 `CONFLICT` returns the current card, and the client shows it.
 - **Lists:**
   - A list with cards cannot be archived until its cards are moved or archived.
@@ -433,7 +434,7 @@ Field `name`, on `POST /api/v1/teams` and `PATCH /api/v1/teams/{id}`. Tests are 
 | Email, role and team of the new account come from the invite | schema, service | | other values in the body have no effect (`takes role, team and email from the invite, not the request`) |
 | An account created after the invite was sent: 409, and that account is not changed | service, unique constraint on `users.email` | | `refuses with 409 and changes nothing when the account appeared after the invite`, `gives 409 when the account appears while the invite is being accepted` |
 | A failed accept leaves a valid invite usable | service transaction | `leaves the invite usable after a 422`, `leaves the invite usable after a 404`, `leaves the invite usable after a 409`, `leaves the invite usable after a 500` | |
-| 60 accept requests per IP per 15 minutes: then 429. Requests that fail validation do not count | route | 60 requests, and another address (`rate-limits invite acceptance by IP`) | the 61st (same test) |
+| 60 accept requests per IP per 15 minutes: then 429. Requests that fail validation or are too large do not count (`does not count invalid or oversized requests towards the accept limit`) | route | 60 requests, and another address (`rate-limits invite acceptance by IP`) | the 61st (same test) |
 | Responses hold only the public fields. No response or log holds the token, its hash, the link or the password | service, error logging | `returns exactly the invite fields`, `keeps secrets out of responses and logs` | `logs a database error while inviting without the query values`, `logs a database error while accepting without the query values`, `logs a queue failure without the invite link` |
 
 ### First admin

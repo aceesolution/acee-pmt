@@ -6,6 +6,7 @@ vi.mock("@/lib/env", () => ({ env: () => ({ APP_URL: "http://localhost:3000" }) 
 const { getSessionUser } = await import("@/server/auth/session");
 const { handler, json } = await import("@/server/http/handler");
 const { ApiError } = await import("@/server/http/errors");
+const { MAX_BODY_BYTES } = await import("@/server/http/body");
 const { z } = await import("@/server/http/zod");
 
 const member = { id: "u1", name: "M", email: "m@x", role: "member", teamId: null, active: true } as const;
@@ -16,6 +17,21 @@ const post = (body: unknown, headers: Record<string, string> = {}) =>
     headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body),
   });
+
+/** A request that streams 1 MB, and how much of it has been taken so far. */
+function streamedPost(headers: Record<string, string>) {
+  let sent = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const chunk = new Uint8Array(16 * 1024).fill(0x20);
+      sent += chunk.length;
+      controller.enqueue(chunk);
+      if (sent >= 1024 * 1024) controller.close();
+    },
+  });
+  const init = { method: "POST", headers, body, duplex: "half" } as RequestInit;
+  return { req: new Request("http://localhost:3000/api/v1/x", init), sentBytes: () => sent };
+}
 
 beforeEach(() => {
   vi.mocked(getSessionUser).mockReset();
@@ -67,6 +83,41 @@ describe("handler", () => {
     const route = handler({ body: z.object({}) }, async () => json({}));
     const req = new Request("http://localhost:3000/api/v1/x", { method: "POST", body: "not json" });
     expect((await route(req, ctx())).status).toBe(422);
+  });
+
+  it("accepts a body of exactly 64 KB", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const route = handler({ body: z.object({ text: z.string() }) }, async ({ body }) => json(body.text.length));
+    const text = "x".repeat(MAX_BODY_BYTES - JSON.stringify({ text: "" }).length);
+    const res = await route(post({ text }), ctx());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toBe(text.length);
+  });
+
+  it("refuses one byte more than 64 KB with 413, counting bytes and not characters", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const fn = vi.fn(async () => json({}));
+    const route = handler({ body: z.object({ text: z.string() }) }, fn);
+    const empty = JSON.stringify({ text: "" }).length;
+    for (const text of ["x".repeat(MAX_BODY_BYTES - empty + 1), "म".repeat(MAX_BODY_BYTES / 3)]) {
+      const res = await route(post({ text }), ctx());
+      expect(res.status).toBe(413);
+      expect(await res.json()).toEqual({
+        error: { code: "PAYLOAD_TOO_LARGE", message: "The request body is over 64 KB", details: {} },
+      });
+    }
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Record<string, string>]>([
+    ["no Content-Length", {}],
+    ["a Content-Length that is too small", { "content-length": "2" }],
+  ])("stops reading a streamed body at the limit with %s", async (_, headers) => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const { req, sentBytes } = streamedPost(headers);
+    const res = await handler({ body: z.object({}) }, async () => json({}))(req, ctx());
+    expect(res.status).toBe(413);
+    expect(sentBytes()).toBeLessThan(2 * MAX_BODY_BYTES);
   });
 
   it("parses params and query", async () => {

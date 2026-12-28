@@ -87,6 +87,12 @@ describe("OpenAPI document", () => {
     expect(validated.filter((o) => !o.op.responses[422]).map((o) => o.name)).toEqual([]);
   });
 
+  it("documents 413 wherever a body is read, and nowhere else", () => {
+    const withBody = operations.filter((o) => o.op.requestBody).map((o) => o.name);
+    expect(withBody).toContain("POST /api/v1/invites/accept");
+    expect(operations.filter((o) => o.op.responses[413]).map((o) => o.name)).toEqual(withBody);
+  });
+
   it("documents the cross-site 403 on every state-changing operation", () => {
     const changing = operations.filter((o) => o.method !== "GET");
     expect(changing.filter((o) => !o.op.responses[403]).map((o) => o.name)).toEqual([]);
