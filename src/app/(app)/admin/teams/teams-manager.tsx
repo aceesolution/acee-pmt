@@ -70,7 +70,10 @@ function TeamRow({ team }: { team: Team }) {
     event.preventDefault();
     if (!editing) return;
     const { from, name } = editing;
-    if (name.trim() === from) return setEditing(null);
+    if (name.trim() === from) {
+      clearError();
+      return setEditing(null);
+    }
     void run(
       () => api(`/teams/${team.id}`, { method: "PATCH", body: { name } }),
       `Team renamed to ${name.trim()}`,
@@ -119,6 +122,7 @@ function TeamRow({ team }: { team: Team }) {
             className={secondaryButtonClass}
             aria-label={`Rename ${team.name}`}
             onClick={() => {
+              clearError();
               refocus.current = true;
               setEditing({ from: team.name, name: team.name });
             }}

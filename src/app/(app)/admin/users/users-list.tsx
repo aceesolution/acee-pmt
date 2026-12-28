@@ -98,8 +98,9 @@ function UserRow({ user, teams, isSelf }: { user: User; teams: Team[]; isSelf: b
             setEditing(null);
           }}
           onSave={(patch) => {
-            if (patch) submit(patch, `Saved changes to ${user.name}`);
-            else setEditing(null);
+            if (patch) return submit(patch, `Saved changes to ${user.name}`);
+            clearError();
+            setEditing(null);
           }}
         />
       ) : (

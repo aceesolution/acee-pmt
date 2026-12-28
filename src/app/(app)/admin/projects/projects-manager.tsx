@@ -149,7 +149,10 @@ function ProjectRow({ project, teams, people }: { project: Project } & Choices) 
     event.preventDefault();
     if (!editing) return;
     const changes = projectChanges(editing.from, editing.draft);
-    if (!changes) return setEditing(null);
+    if (!changes) {
+      clearError();
+      return setEditing(null);
+    }
     void patch(changes, `Saved changes to ${editing.draft.name.trim()}`, () => setEditing(null));
   }
 
