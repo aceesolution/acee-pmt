@@ -1,0 +1,120 @@
+import { expect, test } from "@playwright/test";
+import { ADMIN, TEAM_NAME, e2eEnv } from "./env";
+import { waitForLink } from "./mailpit";
+import { formError, hydrated, logIn, logInAs, welcome } from "./pages";
+import { createMember, newPerson } from "./users";
+
+const WRONG_LOGIN = "Email or password is incorrect.";
+
+test("wrong password shows an error", async ({ page }) => {
+  await logIn(page, ADMIN.email, "not-the-password");
+  await expect(formError(page)).toHaveText(WRONG_LOGIN);
+});
+
+test("logged-out visitors are sent to the login page", async ({ page }) => {
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/login$/);
+});
+
+test("admin invites a member, who accepts and lands on home", async ({ page, browser }) => {
+  const person = newPerson();
+
+  await logInAs(page, ADMIN);
+  await page.goto("/admin/users");
+  const form = page.getByRole("form", { name: "Invite someone" });
+  await hydrated(form);
+  await form.getByLabel("Email").fill(person.email);
+  await form.getByLabel("Role").selectOption("member");
+  await form.getByLabel("Team").selectOption({ label: TEAM_NAME });
+  await form.getByRole("button", { name: "Send invite" }).click();
+  await expect(page.getByRole("status")).toHaveText(`Invite sent to ${person.email}`);
+
+  const link = await waitForLink(person.email, new RegExp(`${e2eEnv.APP_URL}/invite/[A-Za-z0-9_-]+`));
+
+  const inviteeContext = await browser.newContext();
+  const invitee = await inviteeContext.newPage();
+  await invitee.goto(link);
+  const create = invitee.getByRole("button", { name: "Create account" });
+  await hydrated(create);
+  await invitee.getByLabel("Your name").fill(person.name);
+  await invitee.getByLabel("Password", { exact: true }).fill(person.password);
+  await invitee.getByLabel("Confirm password").fill(person.password);
+  await create.click();
+
+  await expect(welcome(invitee, person.name)).toBeVisible();
+  await expect(invitee.getByText(`Member · ${TEAM_NAME}`)).toBeVisible();
+  await inviteeContext.close();
+});
+
+test("a password reset by email replaces the old password", async ({ page }) => {
+  const person = await createMember();
+  const newPassword = "another-strong-password";
+
+  await page.goto("/login");
+  await page.getByRole("link", { name: "Forgot password?" }).click();
+  const send = page.getByRole("button", { name: "Send reset link" });
+  await hydrated(send);
+  await page.getByLabel("Email").fill(person.email);
+  await send.click();
+  await expect(page.getByRole("status")).toContainText("we've sent a reset link");
+
+  await page.goto(await waitForLink(person.email, new RegExp(`${e2eEnv.APP_URL}/api/auth/reset-password/\\S+`)));
+  const save = page.getByRole("button", { name: "Save password" });
+  await hydrated(save);
+  await page.getByLabel("New password").fill(newPassword);
+  await page.getByLabel("Confirm password").fill(newPassword);
+  await save.click();
+  await expect(page).toHaveURL(/\/login\?reset=1$/);
+
+  await logIn(page, person.email, person.password);
+  await expect(formError(page)).toHaveText(WRONG_LOGIN);
+  await logInAs(page, { ...person, password: newPassword });
+});
+
+test("a member sees no admin links and is sent home from an admin page", async ({ page }) => {
+  const person = await createMember();
+  await logInAs(page, person);
+  const adminNav = page.getByRole("navigation", { name: "Admin" });
+  await expect(adminNav).toHaveCount(0);
+
+  await page.goto("/admin/users");
+  await expect(page).toHaveURL(`${e2eEnv.APP_URL}/`);
+  await expect(welcome(page, person.name)).toBeVisible();
+  await expect(adminNav).toHaveCount(0);
+});
+
+test("deactivating a member ends their session and blocks logging in", async ({ page, browser }) => {
+  const person = await createMember();
+  const memberContext = await browser.newContext();
+  const member = await memberContext.newPage();
+  await logInAs(member, person);
+
+  await logInAs(page, ADMIN);
+  await expect(page.getByRole("navigation", { name: "Admin" })).toBeVisible();
+  await page.goto("/admin/users");
+  const deactivate = page.getByRole("button", { name: `Deactivate ${person.name}` });
+  await hydrated(deactivate);
+  await deactivate.click();
+  const dialog = page.getByRole("dialog", { name: `Deactivate ${person.name}?` });
+  await dialog.getByRole("button", { name: "Deactivate", exact: true }).click();
+  await expect(page.getByRole("status")).toHaveText(`${person.name} deactivated`);
+
+  await member.reload();
+  await expect(member).toHaveURL(/\/login$/);
+  await logIn(member, person.email, person.password);
+  await expect(formError(member)).toHaveText(WRONG_LOGIN);
+  await memberContext.close();
+});
+
+test("after logging out, home leads to the login page", async ({ page }) => {
+  const person = await createMember();
+  await logInAs(page, person);
+
+  const logOut = page.getByRole("button", { name: "Log out" });
+  await hydrated(logOut);
+  await logOut.click();
+  await expect(page).toHaveURL(/\/login$/);
+
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/login$/);
+});
