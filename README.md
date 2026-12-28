@@ -1,36 +1,94 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Team Board
 
-## Getting Started
+A self-hosted board for staff: server, API and web app.
 
-First, run the development server:
+- Design: [docs/superpowers/specs/2026-12-27-team-board-design.md](docs/superpowers/specs/2026-12-27-team-board-design.md)
+- For the Flutter developer: [docs/api-guide.md](docs/api-guide.md)
+
+## Local development
+
+You need Node 24, pnpm and Docker.
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+cp .env.example .env
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+In `.env`, replace `BETTER_AUTH_SECRET` with your own value, for example the output of `openssl rand -base64 48`. The app refuses the example value.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+docker compose -f compose.dev.yaml up -d
+pnpm install
+pnpm db:migrate
+pnpm create-admin --email you@company.com --name "Your Name"
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Docker starts Postgres on port 5432 and Mailpit on ports 1025 and 8025. `create-admin` asks for the password (10 to 128 characters) without showing it.
 
-## Learn More
+Then run these in two terminals:
 
-To learn more about Next.js, take a look at the following resources:
+```bash
+pnpm dev
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```bash
+pnpm worker
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+The app is at http://localhost:3000. The worker sends the emails. In development they arrive in Mailpit: http://localhost:8025.
 
-## Deploy on Vercel
+## Checks and tests
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+```bash
+pnpm lint
+pnpm typecheck
+pnpm test:unit
+pnpm test:integration
+pnpm test:e2e
+```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- `test:integration` needs Docker. It starts its own database.
+- `test:e2e` needs the services from `compose.dev.yaml`. It uses port 3100 and its own database, `teamboard_e2e`. Before the first run: `pnpm exec playwright install chromium`.
+- `pnpm test` runs the unit and integration tests.
+
+## API contract
+
+After you change an API schema, run `pnpm openapi:generate` and commit [openapi/openapi.json](openapi/openapi.json).
+
+## Branches and CI
+
+The default branch is `master`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `master`. It fails if `openapi/openapi.json` is out of date. On a pull request it also fails for breaking API changes.
+
+## Production
+
+One server with Docker and Nginx. The settings go in `.env.production`, which is never committed:
+
+```bash
+cp .env.production.example .env.production
+```
+
+Fill it in (the file explains how), then start and create the first admin:
+
+```bash
+docker compose --env-file .env.production up -d --build
+docker compose --env-file .env.production run --rm worker \
+  node --import tsx scripts/create-admin.ts --email you@company.com --name "Your Name"
+```
+
+`create-admin` asks for the password without showing it. Every `docker compose` command (`ps`, `logs`, `stop`) needs `--env-file .env.production`.
+
+To update, build and migrate before you replace what is running. If a command fails, the old version keeps running:
+
+```bash
+git pull
+docker compose --env-file .env.production build &&
+docker compose --env-file .env.production run --rm migrate &&
+docker compose --env-file .env.production up -d
+```
+
+**Warning:** a plain `up -d --build` also migrates first, but it stops the old version before it migrates. If a migration fails, the old version is already stopped.
+
+The old version runs against the new schema until `up -d`, so a migration must not break it.
+
+The app listens on 127.0.0.1:3000 only. Put Nginx in front with [deploy/nginx/teamboard.conf](deploy/nginx/teamboard.conf). That file also explains the first certificate and what to change behind Cloudflare.
+
+**Backups are not set up yet.** The design asks for a nightly `pg_dump`, stored off the server, and a tested restore.
