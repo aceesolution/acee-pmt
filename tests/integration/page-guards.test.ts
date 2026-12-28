@@ -1,9 +1,8 @@
+import { readdirSync } from "node:fs";
+import path from "node:path";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import ProjectsPage from "@/app/(app)/admin/projects/page";
-import TeamsPage from "@/app/(app)/admin/teams/page";
 import UsersPage from "@/app/(app)/admin/users/page";
-import HomePage from "@/app/(app)/page";
 import { db } from "@/db/client";
 import { invites, user } from "@/db/schema";
 import { requireAdmin, requireUser } from "@/server/auth/guards";
@@ -21,6 +20,24 @@ vi.mock("@/server/invites/service", { spy: true });
 vi.mock("@/server/projects/service", { spy: true });
 vi.mock("@/server/teams/service", { spy: true });
 vi.mock("@/server/users/service", { spy: true });
+
+const APP_DIR = path.resolve("src/app");
+
+/** Every page, as its folder inside src/app. */
+const pages = readdirSync(APP_DIR, { recursive: true, encoding: "utf8" })
+  .filter((file) => /^page\.[jt]sx?$/.test(path.basename(file)))
+  .map((file) => path.dirname(file))
+  .sort();
+
+/** Pages that anyone may open. Every other page is tested as one that needs a session. */
+const PUBLIC_PAGES = ["forgot-password", "invite/[token]", "login", "reset-password"];
+const signedInPages = pages.filter((page) => !PUBLIC_PAGES.includes(page));
+const adminPages = signedInPages.filter((page) => page.split("/").includes("admin"));
+
+async function openPage(page: string): Promise<unknown> {
+  const { default: Page } = await import(path.join(APP_DIR, page, "page"));
+  return Page({ params: Promise.resolve({}), searchParams: Promise.resolve({}) });
+}
 
 /** What `redirect` throws: the digest holds the target. */
 const redirectTo = (path: string) => ({ digest: expect.stringContaining(`;${path};`) });
@@ -50,24 +67,25 @@ describe("page guards", () => {
 });
 
 describe("signed-in pages", () => {
-  const adminPages = { users: UsersPage, teams: TeamsPage, projects: ProjectsPage };
   const reads = () => [listUsers, listTeams, listProjects, listPendingInvites];
 
   beforeEach(() => vi.clearAllMocks());
 
-  it.each(Object.entries({ home: HomePage, ...adminPages }))(
-    "%s sends a signed-out visitor to login before reading anything",
-    async (_name, Page) => {
-      await expect(Page()).rejects.toMatchObject(redirectTo("/login"));
-      for (const read of reads()) expect(read).not.toHaveBeenCalled();
-    },
-  );
+  it("finds the pages", () => {
+    expect(pages).toEqual(expect.arrayContaining([...PUBLIC_PAGES, "(app)"]));
+    expect(adminPages).toEqual(expect.arrayContaining(["(app)/admin/users"]));
+  });
 
-  it.each(Object.entries(adminPages))("%s sends a member home before reading anything", async (_name, Page) => {
+  it.each(signedInPages)("%s sends a signed-out visitor to login before reading anything", async (page) => {
+    await expect(openPage(page)).rejects.toMatchObject(redirectTo("/login"));
+    for (const read of reads()) expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each(adminPages)("%s sends a member home before reading anything", async (page) => {
     const { headers } = await loginAs("member");
     request.headers = new Headers(headers);
     vi.clearAllMocks();
-    await expect(Page()).rejects.toMatchObject(redirectTo("/"));
+    await expect(openPage(page)).rejects.toMatchObject(redirectTo("/"));
     for (const read of reads()) expect(read).not.toHaveBeenCalled();
   });
 
