@@ -436,6 +436,19 @@ Field `name`, on `POST /api/v1/teams` and `PATCH /api/v1/teams/{id}`. Tests are 
 | 60 accept requests per IP per 15 minutes: then 429. Requests that fail validation do not count | route | 60 requests, and another address (`rate-limits invite acceptance by IP`) | the 61st (same test) |
 | Responses hold only the public fields. No response or log holds the token, its hash, the link or the password | service, error logging | `returns exactly the invite fields`, `keeps secrets out of responses and logs` | `logs a database error while inviting without the query values`, `logs a database error while accepting without the query values`, `logs a queue failure without the invite link` |
 
+### First admin
+
+`pnpm create-admin --email <email> --name <name>`, run on the server. It writes to the database without the API, so it applies these rules itself; a run that breaks one exits with code 1 and creates no user. The account is an active admin with no team. Tests are in `tests/integration/create-admin.test.ts`, which runs the script as a child process.
+
+| Rule | Where enforced | Positive test | Negative test |
+|---|---|---|---|
+| `--email` and `--name` are both required, otherwise the usage text | script | both given (`creates an active admin with no team who can sign in`) | `shows the usage when --email is missing`, `shows the usage when --name is missing` |
+| `email`: a valid address, trimmed, stored in lower case | script | " Admin@Example.com " stored as "admin@example.com" (`creates an active admin with no team who can sign in`) | "not-an-email" (`rejects an address that is not an email`) |
+| `email` has no account yet, ignoring case, also when one appears during the run; the existing user and password are not changed | script, unique constraint on `users.email` | new address (`creates an active admin with no team who can sign in`) | `refuses an email that already has an account`, `refuses an email that differs only in case from an account`, `reports an account that appears while it is being created` |
+| `name`: the same rule as a user's name in the API | script (`singleLineName(80)`) | 80 characters (`accepts a name of 80 characters`) | `rejects a blank name`, `rejects a name of 81 characters`, `rejects a name with a line break` |
+| `password`: 10 to 128 characters | script, credentials | `accepts a password of 10 characters`, `accepts a password of 128 characters` | `rejects a password of 9 characters`, `rejects a password of 129 characters` |
+| The password comes from `ADMIN_PASSWORD`, or is typed at a terminal prompt that does not show it. Without either, the script does not wait | script | `ADMIN_PASSWORD` set (`creates an active admin with no team who can sign in`); the prompt is checked by hand | no terminal and no `ADMIN_PASSWORD` (`asks for ADMIN_PASSWORD instead of waiting when there is no terminal`) |
+
 ### Error logging
 
 A database or queue error can carry query values: password hashes, session tokens, addresses and invite links. Only the message, code and stack of the driver's error are logged, never the error object or Drizzle's own message.
@@ -444,4 +457,5 @@ A database or queue error can carry query values: password hashes, session token
 |---|---|---|
 | Unexpected errors in `/api/v1` routes | `errorResponse`, `errorSummary` | `tests/unit/http/errors.test.ts` (`logs a database error without its query parameters`), `tests/integration/error-summary.test.ts` (`keeps a stack that shows the calling line and no query values`) |
 | Errors under `/api/auth` and in session reads | Better Auth settings (`onAPIError.throw`, `logger.log`), the auth route | `tests/integration/auth-logging.test.ts` (`keeps the password hash and reset token out of a failed password reset`, `keeps the session token out of a failed sign-in`, `keeps the email address out of a sign-in that cannot look the user up`, `keeps the session token out of a failed GET /api/auth/get-session`, `keeps the session token out of a failed GET /api/v1/me`, `summarises errors that are nested inside another log argument`) |
+| Errors in the create-admin script | `errorSummary` | `tests/integration/create-admin.test.ts` (`keeps the password and its hash out of the output when the insert fails`) |
 | Ordinary Better Auth errors keep their status and body | the auth route | `tests/integration/auth-logging.test.ts` (`answers a wrong password with 401 and logs no error`, `answers too many sign-ins with 429`, `answers an unknown reset token with 400`) |
