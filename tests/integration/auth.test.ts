@@ -304,6 +304,19 @@ describe("password reset", () => {
     await expect(signIn(u.email, newPassword)).resolves.toBeTruthy();
   });
 
+  it("stops the user's other reset links, and nobody else's", async () => {
+    const [u, other] = [await createUser(), await createUser()];
+    const [first, second] = [await requestResetToken(u.email), await requestResetToken(u.email)];
+    const others = await requestResetToken(other.email);
+    const reset = (token: string) => authPost("/reset-password", { newPassword: `password-of-${token}`, token });
+
+    expect((await reset(first)).status).toBe(200);
+
+    expect(await reset(second)).toMatchObject({ status: 400, body: { code: "INVALID_TOKEN" } });
+    await expect(signIn(u.email, `password-of-${first}`)).resolves.toBeTruthy();
+    expect((await reset(others)).status).toBe(200);
+  });
+
   it("answers without waiting for the email to be queued", async () => {
     const u = await createUser();
     vi.mocked(enqueueEmail).mockImplementationOnce(() => new Promise<void>(() => {}));

@@ -303,7 +303,7 @@ Until Flutter desktop builds exist, staff can install the web app from Chrome or
 - **Deactivated users:** all sessions and tokens are revoked and login is refused. Their name remains on cards, comments and activity, marked as inactive.
 - **Security:**
   - Rate limits on login, password reset and invite acceptance.
-  - Invite and reset tokens are single-use, expire (invite 7 days, reset 1 hour) and are stored hashed.
+  - Invite and reset tokens are single-use, expire (invite 7 days, reset 1 hour) and are stored hashed. A completed reset ends the user's other reset links.
   - Passwords are hashed by Better Auth.
   - Rich text is sanitised on the server.
   - CSRF protection on cookie-authenticated requests.

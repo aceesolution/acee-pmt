@@ -98,8 +98,17 @@ function createAuth() {
       maxPasswordLength: MAX_PASSWORD_LENGTH,
       resetPasswordTokenExpiresIn: 60 * 60,
       revokeSessionsOnPasswordReset: true,
-      // A new password ends the block that guesses at the old one caused.
-      onPasswordReset: async ({ user }) => emailLimiters.signIn.clear(emailKey(user.email)),
+      // The new password is already saved here, so nothing in this hook may turn the answer into an error.
+      onPasswordReset: async ({ user }) => {
+        // A new password ends the block that guesses at the old one caused.
+        emailLimiters.signIn.clear(emailKey(user.email));
+        try {
+          // The user's other reset links, which someone else may have asked for or found.
+          await db.delete(schema.verification).where(eq(schema.verification.value, user.id));
+        } catch (err) {
+          console.error("other reset links could not be removed", errorSummary(err));
+        }
+      },
       sendResetPassword: async ({ user, url }) => {
         try {
           await enqueueEmail(resetPasswordEmail({ to: user.email, name: user.name, url }));

@@ -170,7 +170,7 @@ curl -X POST https://test-server.example.com/api/auth/sign-out \
 
 1. `POST /api/auth/request-password-reset` with `{ "email": "...", "redirectTo": "/reset-password" }`.
 2. The answer is 200 whether or not the email has an account.
-3. The user gets an email with a link. It works for 1 hour. The new password is entered on the web page.
+3. The user gets an email with a link. It works for 1 hour. The new password is entered on the web page. After that, the user's other reset links stop working.
 
 **Always send `redirectTo`, with exactly this value.** Without it the answer is still 200, but the link in the email does not work.
 
