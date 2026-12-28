@@ -44,10 +44,10 @@ export function useAction() {
       setSending(false);
       return;
     }
-    announce(success);
     startRefresh(() => {
       router.refresh();
       onSuccess?.();
+      announce(success);
     });
     busy.current = false;
     setSending(false);

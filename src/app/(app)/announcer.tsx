@@ -23,12 +23,28 @@ export function Announcer({ children }: { children: React.ReactNode }) {
     <AnnounceContext value={setMessage}>
       {children}
       <div role="status" className="pointer-events-none fixed inset-x-4 inset-be-4 z-10 flex justify-center">
-        {message && (
-          <p className="max-w-md rounded-lg border border-success/30 bg-success-soft px-4 py-2 text-sm font-semibold text-success shadow-lg shadow-ink/10 wrap-anywhere">
-            {message}
-          </p>
-        )}
+        {message && <Message>{message}</Message>}
       </div>
     </AnnounceContext>
+  );
+}
+
+/**
+ * Added a moment after the update that asked for it. A dialog that closes in that update hides the
+ * status region from screen readers until then, and what is added to a hidden region is not read out.
+ */
+function Message({ children }: { children: string }) {
+  const [shown, setShown] = useState(false);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setShown(true));
+    return () => clearTimeout(timer);
+  }, []);
+
+  if (!shown) return null;
+  return (
+    <p className="max-w-md rounded-lg border border-success/30 bg-success-soft px-4 py-2 text-sm font-semibold text-success shadow-lg shadow-ink/10 wrap-anywhere">
+      {children}
+    </p>
   );
 }
