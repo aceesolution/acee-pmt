@@ -401,6 +401,21 @@ describe("GET /api/v1/projects", () => {
     expect(listed.slice(7).map(label)).toEqual(["Acme web", "beta site", "Émile site"]);
   });
 
+  it("returns both active and archived projects with includeArchived=true", async () => {
+    const { admin, team } = await setup();
+    const active = await insertProject(team.id);
+    const archived = await insertProject(team.id);
+    await updateProject(archived.id, { archived: true });
+
+    const all = await call(GET, { path: "/api/v1/projects?includeArchived=true", headers: admin.headers });
+    const ids = all.body.projects.map((p: { id: string }) => p.id);
+    expect(ids).toHaveLength(2);
+    expect(ids).toEqual(expect.arrayContaining([active.id, archived.id]));
+
+    const visible = await call(GET, { headers: admin.headers });
+    expect(visible.body.projects.map((p: { id: string }) => p.id)).toEqual([active.id]);
+  });
+
   it("rejects an includeArchived value other than true or false", async () => {
     const { admin } = await setup();
     const res = await call(GET, { path: "/api/v1/projects?includeArchived=yes", headers: admin.headers });
