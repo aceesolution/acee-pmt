@@ -388,13 +388,12 @@ describe("sessions on activation changes", () => {
 });
 
 describe("updateUser last-admin guard", () => {
-  it("allows demoting an admin while another stays, but refuses to remove the last one", async () => {
+  it("allows demoting an admin while another stays", async () => {
     const remaining = await createUser({ role: "admin" });
     const other = await createUser({ role: "admin" });
     const actor = { id: remaining.id, role: "admin" as const, teamId: null };
 
     await expect(updateUser(actor, other.id, { role: "front_desk" })).resolves.toMatchObject({ role: "front_desk" });
-
   });
 
   // Through the API the actor is an active admin who cannot demote themselves, so one always remains.
