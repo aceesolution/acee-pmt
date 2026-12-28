@@ -10,6 +10,8 @@ export function createSmtpMailer(): Mailer {
     host: e.SMTP_HOST,
     port: e.SMTP_PORT,
     secure: e.SMTP_SECURE,
+    // Without this, nodemailer goes on unencrypted when the server does not offer STARTTLS.
+    requireTLS: !e.SMTP_SECURE && Boolean(e.SMTP_USER),
     // nodemailer waits minutes by default, which would hold up the queue and a worker shutdown.
     connectionTimeout: 10_000,
     greetingTimeout: 10_000,
