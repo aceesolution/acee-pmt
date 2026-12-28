@@ -5,17 +5,26 @@ import { startEmailWorker } from "@/server/jobs/email-worker";
 import { errorSummary } from "@/server/jobs/error-summary";
 import { createShutdown } from "./shutdown";
 
-async function main() {
-  const boss = await getBoss();
-  await startEmailWorker(boss, createSmtpMailer());
-  console.log("worker ready");
+let stopping = false;
 
+async function main() {
   const shutdown = createShutdown(stopBoss, (code) => process.exit(code));
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+  const onSignal = () => {
+    stopping = true;
+    void shutdown();
+  };
+  // Before anything starts, because a stop can come while the database is still being reached.
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+
+  const boss = await getBoss();
+  if (stopping) return;
+  await startEmailWorker(boss, createSmtpMailer());
+  if (!stopping) console.log("worker ready");
 }
 
 main().catch((err) => {
+  if (stopping) return; // the stop made the start fail, or no longer needs it; shutdown() exits
   console.error("worker failed to start", errorSummary(err));
   process.exit(1);
 });
