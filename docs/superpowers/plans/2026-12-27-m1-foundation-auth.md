@@ -42,6 +42,8 @@ scripts/
   generate-openapi.ts                writes openapi/openapi.json
   e2e-seed.ts                        resets the e2e database
 src/
+  instrumentation.ts                 runs once when the web server starts
+  instrumentation-node.ts            stops it when a setting is wrong
   lib/
     env.ts                           validated environment (lazy)
     roles.ts                         roles, labels, roleRequiresTeam
@@ -54,7 +56,8 @@ src/
     auth-messages.ts                 what the auth pages say for each failure
   db/
     client.ts                        pg Pool + Drizzle instance, Tx types
-    errors.ts                        unique / foreign-key violation helpers
+    errors.ts                        unique violation helper
+    by-name.ts                       sort order for names
     schema/columns.ts                timestamps, roleEnum
     schema/teams.ts
     schema/auth.ts                   users, sessions, accounts, verifications
@@ -66,6 +69,7 @@ src/
     http/id-schema.ts                idSchema for ids sent by clients
     http/errors.ts                   ApiError + error responses
     http/handler.ts                  route wrapper
+    http/body.ts                     64 KB limit on request bodies
     http/rate-limit.ts               in-memory limiter + clientIp
     http/openapi.ts                  registry + documentRoute helper
     http/openapi-document.ts         builds the OpenAPI document
@@ -73,6 +77,7 @@ src/
     auth/auth.ts                     Better Auth instance (lazy)
     auth/bearer.ts                   isBearerRequest
     auth/session.ts                  getSessionUser
+    auth/active-admin.ts             re-check of the admin inside a write
     auth/guards.ts                   requireUser, requireAdmin (pages)
     auth/email-limits.ts             per-email sign-in and reset limits
     email/templates.ts               invite + reset emails
@@ -287,8 +292,8 @@ git commit -m 'chore: scaffold next.js app with dev postgres and mailpit'
 ### Task 2: Validated environment
 
 **Files:**
-- Create: `src/lib/env.ts`
-- Test: `tests/unit/lib/env.test.ts`
+- Create: `src/lib/env.ts`, `src/instrumentation.ts`, `src/instrumentation-node.ts`
+- Test: `tests/unit/lib/env.test.ts`, `tests/unit/instrumentation.test.ts`
 - Create: `vitest.config.mts`
 
 - [ ] **Step 1: Create `vitest.config.mts`**
@@ -378,6 +383,30 @@ describe("parseEnv", () => {
     expect(parseEnv({ ...valid, APP_URL: "http://localhost:3000/" }).APP_URL).toBe("http://localhost:3000");
   });
 
+  it("refuses an http APP_URL in production unless the host is this machine", () => {
+    const production = { ...valid, NODE_ENV: "production" };
+    for (const APP_URL of ["http://board.example.com", "http://localhost.example.com", "http://192.168.1.5:3000"]) {
+      expect(() => parseEnv({ ...production, APP_URL }), APP_URL).toThrow(/https[\s\S]*APP_URL/);
+    }
+    for (const APP_URL of ["https://board.example.com", "http://localhost:3000", "http://127.0.0.1:3000"]) {
+      expect(parseEnv({ ...production, APP_URL }).APP_URL).toBe(APP_URL);
+    }
+    expect(() => parseEnv({ ...valid, APP_URL: "http://board.example.com", NODE_ENV: "development" })).not.toThrow();
+  });
+
+  it("names every wrong variable and never shows a value", () => {
+    const wrong = Object.fromEntries([...Object.keys(valid), "SMTP_SECURE"].map((name) => [name, "leak"]));
+    wrong.SMTP_HOST = wrong.MAIL_FROM = "";
+    let message = "";
+    try {
+      parseEnv(wrong);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    for (const name of Object.keys(wrong)) expect(message).toContain(name);
+    expect(message).not.toContain("leak");
+  });
+
   it("rejects a DATABASE_URL that is not postgres", () => {
     expect(() => parseEnv({ ...valid, DATABASE_URL: "mysql://u:p@localhost:3306/db" })).toThrow(/DATABASE_URL/);
   });
@@ -419,8 +448,15 @@ import { z } from "zod";
 
 const emptyToUndefined = (v: unknown) => (v === "" ? undefined : v);
 
+/** Passwords and session tokens must not cross a network unencrypted. */
+function isHttpsOrLocal(url: string): boolean {
+  const { protocol, hostname } = new URL(url);
+  return protocol === "https:" || ["localhost", "127.0.0.1"].includes(hostname);
+}
+
 const schema = z
   .object({
+    NODE_ENV: z.string().optional(),
     DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
     APP_URL: z.url({ protocol: /^https?$/ }).transform((v) => new URL(v).origin),
     BETTER_AUTH_SECRET: z
@@ -442,6 +478,10 @@ const schema = z
   .refine((v) => Boolean(v.SMTP_USER) === Boolean(v.SMTP_PASSWORD), {
     path: ["SMTP_PASSWORD"],
     message: "Set both SMTP_USER and SMTP_PASSWORD, or neither",
+  })
+  .refine((v) => v.NODE_ENV !== "production" || isHttpsOrLocal(v.APP_URL), {
+    path: ["APP_URL"],
+    message: "Use https in production; http is only for localhost and 127.0.0.1",
   });
 
 export type Env = z.infer<typeof schema>;
@@ -468,12 +508,95 @@ This file imports `zod` directly on purpose: it has no OpenAPI schemas and is al
 - [ ] **Step 5: Run the test to verify it passes**
 
 Run: `pnpm test:unit tests/unit/lib/env.test.ts`
-Expected: 13 passed.
+Expected: 15 passed.
+
+- [ ] **Step 5b: Check the settings when the web server starts**
+
+A thrown error does not stop Next.js, so the check ends the process itself. `next build` does not run it. Write the test `tests/unit/instrumentation.test.ts` first:
+
+```ts
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { register } from "@/instrumentation";
+
+const settings = {
+  DATABASE_URL: "postgres://u:p@localhost:5432/db",
+  APP_URL: "http://localhost:3000",
+  BETTER_AUTH_SECRET: "x".repeat(32),
+  SMTP_HOST: "localhost",
+  SMTP_PORT: "1025",
+  MAIL_FROM: "noreply@localhost",
+};
+
+beforeEach(() => {
+  for (const [name, value] of Object.entries(settings)) vi.stubEnv(name, value);
+  vi.stubEnv("NEXT_RUNTIME", "nodejs");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+async function start() {
+  const exit = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  await register();
+  return { exit, output: error.mock.calls.flat().join("\n") };
+}
+
+// Only the exit ends the server: Next.js logs an error thrown from `register` and keeps running.
+it("ends the web server when a setting is wrong, and names it without its value", async () => {
+  vi.stubEnv("BETTER_AUTH_SECRET", "too-short");
+  const { exit, output } = await start();
+  expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+  expect(output).toContain("BETTER_AUTH_SECRET");
+  expect(output).not.toContain("too-short");
+});
+
+it("lets the web server start when all settings are valid", async () => {
+  const { exit, output } = await start();
+  expect(exit).not.toHaveBeenCalled();
+  expect(output).toBe("");
+});
+```
+
+Then `src/instrumentation.ts`:
+
+```ts
+/** Next.js runs this once when the server starts, but not during `next build`, which has no settings. */
+export async function register(): Promise<void> {
+  // The app has no Edge code, but Next.js compiles this file for Edge too, where process.exit is missing.
+  if (process.env.NEXT_RUNTIME === "nodejs") {
+    const { checkSettings } = await import("./instrumentation-node");
+    checkSettings();
+  }
+}
+```
+
+And `src/instrumentation-node.ts`:
+
+```ts
+import { env } from "@/lib/env";
+
+/** Ends the process with a readable message when a setting is missing or wrong. */
+export function checkSettings(): void {
+  try {
+    env();
+  } catch (err) {
+    console.error((err as Error).message);
+    // Next.js would log a thrown error and keep running, with every request failing.
+    process.exit(1);
+  }
+}
+```
+
+Run: `pnpm test:unit tests/unit/instrumentation.test.ts`
+Expected: 2 passed.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add vitest.config.mts src/lib/env.ts tests/unit/lib/env.test.ts
+git add vitest.config.mts src/lib/env.ts src/instrumentation.ts src/instrumentation-node.ts tests/unit/lib/env.test.ts tests/unit/instrumentation.test.ts
 git commit -m 'feat(env): validated lazy environment config'
 ```
 
@@ -775,7 +898,7 @@ export async function closeDb(): Promise<void> {
 
 ```ts
 import { describe, expect, it } from "vitest";
-import { isForeignKeyViolation, isUniqueViolation } from "@/db/errors";
+import { isUniqueViolation } from "@/db/errors";
 
 describe("database error helpers", () => {
   it("detects a unique violation on the error itself", () => {
@@ -784,10 +907,6 @@ describe("database error helpers", () => {
 
   it("detects a unique violation wrapped by Drizzle in `cause`", () => {
     expect(isUniqueViolation({ cause: { code: "23505" } })).toBe(true);
-  });
-
-  it("detects a foreign key violation", () => {
-    expect(isForeignKeyViolation({ cause: { code: "23503" } })).toBe(true);
   });
 
   it("returns false for other errors and non-objects", () => {
@@ -835,14 +954,12 @@ export function isUniqueViolation(err: unknown, constraint?: string): boolean {
   const e = pgError(err);
   return e?.code === "23505" && (constraint === undefined || e.constraint === constraint);
 }
-
-export const isForeignKeyViolation = (err: unknown) => pgError(err)?.code === "23503";
 ```
 
 - [ ] **Step 11: Run it to verify it passes**
 
 Run: `pnpm test:unit tests/unit/db/errors.test.ts`
-Expected: 7 passed.
+Expected: 6 passed.
 
 - [ ] **Step 12: Create `drizzle.config.ts`**
 
@@ -905,7 +1022,10 @@ export async function teardown() {
 - [ ] **Step 15: Create `tests/integration/helpers/db.ts`**
 
 ```ts
-import { pool } from "@/db/client";
+import { sql } from "drizzle-orm";
+import { expect } from "vitest";
+import { db, pool } from "@/db/client";
+import { teams } from "@/db/schema";
 import { TEST_DATABASE_NAME } from "./test-database";
 
 /**
@@ -930,6 +1050,39 @@ export async function resetDb(target = pool): Promise<void> {
   } finally {
     client.release();
   }
+}
+
+/** Makes `operation` on `table` fail inside the database while `run` is running. */
+export async function whileWritesFail<T>(table: "sessions" | "accounts", operation: "insert" | "update", run: () => Promise<T>) {
+  await db.execute(sql`create function test_reject_write() returns trigger language plpgsql
+    as $$ begin raise exception 'rejected by test'; end $$`);
+  try {
+    await db.execute(
+      sql.raw(`create trigger test_reject_write before ${operation} on ${table}
+        for each row execute function test_reject_write()`),
+    );
+    return await run();
+  } finally {
+    await db.execute(sql`drop function test_reject_write() cascade`);
+  }
+}
+
+/** Waits until `count` database connections are blocked on a lock. */
+export async function waitForBlocked(count: number) {
+  await expect
+    .poll(async () => {
+      const { rows } = await db.execute(
+        sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+      );
+      return rows.length;
+    })
+    .toBe(count);
+}
+
+/** A team written straight to the database, so that it needs no admin. */
+export async function insertTeam(name: string) {
+  const [team] = await db.insert(teams).values({ name }).returning();
+  return team;
 }
 ```
 
@@ -1792,6 +1945,8 @@ A Drizzle error lists the query parameters in its message and stack, so both com
 ```ts
 import { DrizzleQueryError } from "drizzle-orm";
 
+const MAX_LOG_TEXT = 300;
+
 /** What is safe to log from a database error: the whole object can carry query values. */
 export function errorSummary(err: unknown): { message?: string; code?: string; stack?: string } {
   // Drizzle's own message, and so its stack, lists the query parameters; the driver's error
@@ -1801,12 +1956,19 @@ export function errorSummary(err: unknown): { message?: string; code?: string; s
   return { message, code, stack };
 }
 
+/** One log line of bounded length: text from a request must not forge lines or fill the log. */
+function logText(text: string): string {
+  const start = text.slice(0, MAX_LOG_TEXT).replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ");
+  return text.length > MAX_LOG_TEXT ? `${start}...` : start;
+}
+
 /**
  * A log argument with every error in it, however deeply nested in objects and arrays, replaced by
- * its summary. Anything nested too deeply to check is left out, which also ends cycles.
+ * its summary, and all other text by one short line. Anything nested too deeply to check is left out, which also ends cycles.
  */
 export function withoutErrorValues(value: unknown, depth = 0): unknown {
   if (value instanceof Error) return errorSummary(value);
+  if (typeof value === "string") return logText(value);
   if (typeof value !== "object" || value === null) return value;
   if (depth === 4) return "[not logged]";
   const clean = (item: unknown) => withoutErrorValues(item, depth + 1);
@@ -2151,7 +2313,7 @@ It runs the real worker process against a slow SMTP server.
 ```ts
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type AddressInfo } from "node:net";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { pool } from "@/db/client";
 import { QUEUES, getBoss, stopBoss } from "@/server/jobs/boss";
 import { enqueueEmail } from "@/server/jobs/queue";
@@ -2186,18 +2348,25 @@ function slowSmtpServer() {
   return { server, receivingData };
 }
 
-const smtp = slowSmtpServer();
+let smtp: ReturnType<typeof slowSmtpServer>;
 let worker: ChildProcess | undefined;
 
-afterAll(async () => {
+afterEach(async () => {
   worker?.kill("SIGKILL");
   smtp.server.close();
   await (await getBoss()).deleteAllJobs(QUEUES.email);
-  await stopBoss();
 });
 
+afterAll(() => stopBoss());
+
 describe("worker process", () => {
-  it("finishes the email it is sending when told twice to stop", async () => {
+  // Ctrl+C pressed twice, or a second "docker stop", sends the same signal again.
+  it.each([
+    ["SIGTERM", "SIGINT"],
+    ["SIGTERM", "SIGTERM"],
+    ["SIGINT", "SIGINT"],
+  ] as const)("finishes the email it is sending when told to stop by %s and then %s", async (first, second) => {
+    smtp = slowSmtpServer();
     await new Promise<void>((resolve) => smtp.server.listen(0, "127.0.0.1", resolve));
     await enqueueEmail({ kind: "reset", to: "slow@x.com", subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
 
@@ -2217,9 +2386,9 @@ describe("worker process", () => {
     const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
 
     await smtp.receivingData;
-    child.kill("SIGTERM");
+    child.kill(first);
     await new Promise((r) => setTimeout(r, 500));
-    child.kill("SIGINT");
+    child.kill(second);
 
     expect(await exited).toBe(0);
     const { rows } = await pool.query("select state from pgboss.job where name = $1 and data->>'to' = $2", [
@@ -2288,7 +2457,7 @@ main().catch((err) => {
 - [ ] **Step 22: Run them to verify they pass**
 
 Run: `pnpm test:unit tests/unit/worker && pnpm test:integration tests/integration/worker-shutdown.test.ts`
-Expected: 3 passed.
+Expected: 5 passed.
 
 - [ ] **Step 23: Run the worker against the dev database**
 
@@ -2307,16 +2476,18 @@ git commit -m 'feat(jobs): email templates, pg-boss queue and worker'
 ### Task 8: Better Auth, session helper and user credentials
 
 **Files:**
-- Create: `src/server/users/credentials.ts`, `src/server/auth/auth.ts`, `src/server/auth/bearer.ts`, `src/server/auth/session.ts`, `src/server/auth/email-limits.ts`, `src/app/api/auth/[...all]/route.ts`
-- Modify: `src/server/http/rate-limit.ts` (from Task 5: pruning, `clear` and `size`), `tests/integration/setup.ts`
+- Create: `src/server/http/body.ts`, `src/server/users/credentials.ts`, `src/server/auth/auth.ts`, `src/server/auth/bearer.ts`, `src/server/auth/session.ts`, `src/server/auth/email-limits.ts`, `src/app/api/auth/[...all]/route.ts`
+- Modify: `src/server/http/rate-limit.ts` (from Task 5: pruning, `clear`, `undo` and `size`, IPv6 networks), `tests/integration/setup.ts`
 - Create: `tests/integration/helpers/{users,http,auth-http}.ts`
-- Test: `tests/integration/{auth,auth-logging,auth-limits,auth-ip-limits,auth-endpoints,credentials}.test.ts`, `tests/unit/http/rate-limit.test.ts`
+- Test: `tests/integration/{auth,auth-logging,auth-limits,auth-ip-limits,auth-endpoints,auth-body-limit,session-cookie,credentials}.test.ts`, `tests/unit/http/rate-limit.test.ts`
 
 Decisions that later tasks depend on:
 - Under `/api/auth` only sign-in, sign-out, get-session and the password reset endpoints exist.
 - Apps authenticate with the signed token from the `set-auth-token` header. The raw `token` in the sign-in body is refused.
 - `getSessionUser` renews a session for bearer requests only. Web cookies are renewed by GET `/api/auth/get-session`.
-- Sign-in is limited per IP (30 a minute) and per email (10 failures in 15 minutes); reset requests per IP (10 in 5 minutes) and per email (3 in 15 minutes).
+- Sign-in is limited per IP (30 a minute) and per email in 15 minutes: 10 failures from one address, 50 from all addresses. Reset requests are limited per IP (10 in 5 minutes) and per email in 15 minutes: 3 from one address, 10 from all addresses.
+- A password reset is one transaction. After it, the user's other reset links stop working.
+- A body over 64 KB gets 413 before Better Auth reads it.
 
 - [ ] **Step 1: Implement `src/server/users/credentials.ts`**
 
@@ -2371,9 +2542,10 @@ export async function createUserWithPassword(executor: DbExecutor, input: NewUse
 }
 ```
 
-- [ ] **Step 2: Add pruning and `clear` to `src/server/http/rate-limit.ts`**
+- [ ] **Step 2: Add pruning, `clear`, `undo` and IPv6 networks to `src/server/http/rate-limit.ts`**
 
 ```ts
+import { isIPv6 } from "node:net";
 import { ApiError } from "./errors";
 
 type Bucket = { count: number; resetAt: number };
@@ -2407,6 +2579,11 @@ export function createRateLimiter({ max, windowMs }: { max: number; windowMs: nu
       }
       bucket.count += 1;
     },
+    /** Takes back one hit. */
+    undo(key: string): void {
+      const bucket = buckets.get(key);
+      if (bucket && bucket.count > 0) bucket.count -= 1;
+    },
     clear(key: string): void {
       buckets.delete(key);
     },
@@ -2420,10 +2597,27 @@ export function createRateLimiter({ max, windowMs }: { max: number; windowMs: nu
   };
 }
 
-/** Nginx sets X-Forwarded-For / X-Real-IP; see deploy/nginx/teamboard.conf. */
-export function clientIp(req: Request): string {
-  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  return forwarded || req.headers.get("x-real-ip") || "unknown";
+/**
+ * Nginx sets X-Forwarded-For / X-Real-IP; see deploy/nginx/teamboard.conf. An IPv6 address counts as
+ * its /64 network, because one customer usually has the whole network to pick addresses from.
+ */
+export function clientIp({ headers }: { headers: Headers }): string {
+  const forwarded = headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  const address = forwarded || headers.get("x-real-ip") || "unknown";
+  if (!isIPv6(address)) return address;
+
+  const groups = ipv6Groups(address);
+  if (groups.slice(0, 6).join(":") === "0:0:0:0:0:ffff") {
+    return groups.slice(6).flatMap((g) => [parseInt(g, 16) >> 8, parseInt(g, 16) & 255]).join(".");
+  }
+  return `${groups.slice(0, 4).join(":")}::/64`;
+}
+
+/** The URL parser brings every way of writing the address into one form; `::` is filled in here. */
+function ipv6Groups(address: string): string[] {
+  const { hostname } = new URL(`http://[${address.split("%")[0]}]`);
+  const [start, end] = hostname.slice(1, -1).split("::").map((part) => (part ? part.split(":") : []));
+  return [...start, ...Array(8 - start.length - (end?.length ?? 0)).fill("0"), ...(end ?? [])];
 }
 ```
 
@@ -2431,25 +2625,60 @@ export function clientIp(req: Request): string {
 
 ```ts
 import { createHash } from "node:crypto";
-import { createRateLimiter } from "@/server/http/rate-limit";
+import { clientIp, createRateLimiter } from "@/server/http/rate-limit";
 
 const WINDOW_MS = 15 * 60 * 1000;
 
-/** Per account, whatever the address: staff share one office IP, and an attacker can use many. */
-export const emailLimiters = {
-  /** Attempts are counted up front and cleared on success, so parallel guesses cannot slip past. */
-  signIn: createRateLimiter({ max: 10, windowMs: WINDOW_MS }),
-  reset: createRateLimiter({ max: 3, windowMs: WINDOW_MS }),
+/**
+ * Two counts per email. The low one is for one client address, so that nobody can lock the owner
+ * out from elsewhere. The high one is for all addresses together, because an attacker can use many.
+ */
+const limiters = {
+  signIn: {
+    address: createRateLimiter({ max: 10, windowMs: WINDOW_MS }),
+    overall: createRateLimiter({ max: 50, windowMs: WINDOW_MS }),
+  },
+  reset: {
+    address: createRateLimiter({ max: 3, windowMs: WINDOW_MS }),
+    overall: createRateLimiter({ max: 10, windowMs: WINDOW_MS }),
+  },
 };
 
+export type EmailLimit = keyof typeof limiters;
+
 /** Hashed so that a very long made-up address cannot make the limiter hold much memory. */
-export function emailKey(email: string): string {
-  return createHash("sha256").update(email.trim().toLowerCase()).digest("base64");
+function keys(email: string, headers: Headers) {
+  const overall = createHash("sha256").update(email.trim().toLowerCase()).digest("base64");
+  return { overall, address: `${overall} ${clientIp({ headers })}` };
+}
+
+/** Counted up front and taken back on success, so parallel guesses cannot slip past. */
+export function checkEmailLimit(kind: EmailLimit, email: string, headers: Headers): void {
+  const key = keys(email, headers);
+  // This order matters: attempts from a blocked address must not use up the overall count.
+  limiters[kind].address.check(key.address);
+  limiters[kind].overall.check(key.overall);
+}
+
+export function signInSucceeded(email: string, headers: Headers): void {
+  const key = keys(email, headers);
+  limiters.signIn.address.clear(key.address);
+  // Only its own attempt: the guesses from other addresses still count.
+  limiters.signIn.overall.undo(key.overall);
+}
+
+/** A new password ends the block that guesses at the old one caused. */
+export function passwordWasReset(email: string, headers: Headers): void {
+  const key = keys(email, headers);
+  limiters.signIn.address.clear(key.address);
+  limiters.signIn.overall.clear(key.overall);
 }
 
 export function resetEmailLimiters(): void {
-  emailLimiters.signIn.reset();
-  emailLimiters.reset.reset();
+  for (const { address, overall } of Object.values(limiters)) {
+    address.reset();
+    overall.reset();
+  }
 }
 ```
 
@@ -2469,7 +2698,7 @@ import { resetPasswordEmail } from "@/server/email/templates";
 import { ApiError } from "@/server/http/errors";
 import { errorSummary, withoutErrorValues } from "@/server/jobs/error-summary";
 import { enqueueEmail } from "@/server/jobs/queue";
-import { emailKey, emailLimiters } from "./email-limits";
+import { checkEmailLimit, type EmailLimit, passwordWasReset, signInSucceeded } from "./email-limits";
 
 // Every Better Auth endpoint the web and mobile apps have no use for. Profile edits go through
 // PATCH /api/v1/me, which validates them. `auth.api.*` calls on the server are not affected.
@@ -2499,15 +2728,15 @@ const DISABLED_PATHS = [
   "/verify-password",
 ];
 
-const EMAIL_LIMITED_PATHS: Record<string, keyof typeof emailLimiters> = {
+const EMAIL_LIMITED_PATHS: Record<string, EmailLimit> = {
   "/sign-in/email": "signIn",
   "/request-password-reset": "reset",
 };
 
 /** The same answer for every address, so it says nothing about which ones have an account. */
-function checkEmailLimit(kind: keyof typeof emailLimiters, email: string): void {
+function limitEmail(kind: EmailLimit, email: string, headers: Headers): void {
   try {
-    emailLimiters[kind].check(emailKey(email));
+    checkEmailLimit(kind, email, headers);
   } catch (err) {
     if (!(err instanceof ApiError)) throw err;
     throw new APIError("TOO_MANY_REQUESTS", { message: "Too many requests. Please try again later." });
@@ -2523,6 +2752,8 @@ function createAuth() {
     trustedOrigins: [e.APP_URL],
     database: drizzleAdapter(db, {
       provider: "pg",
+      // Off by default. A password reset that fails halfway must not end the sessions or use up the link.
+      transaction: true,
       schema: {
         user: schema.user,
         session: schema.session,
@@ -2554,8 +2785,16 @@ function createAuth() {
       maxPasswordLength: MAX_PASSWORD_LENGTH,
       resetPasswordTokenExpiresIn: 60 * 60,
       revokeSessionsOnPasswordReset: true,
-      // A new password ends the block that guesses at the old one caused.
-      onPasswordReset: async ({ user }) => emailLimiters.signIn.clear(emailKey(user.email)),
+      // The new password is already saved here, so nothing in this hook may turn the answer into an error.
+      onPasswordReset: async ({ user }, request) => {
+        passwordWasReset(user.email, request?.headers ?? new Headers());
+        try {
+          // The user's other reset links, which someone else may have asked for or found.
+          await db.delete(schema.verification).where(eq(schema.verification.value, user.id));
+        } catch (err) {
+          console.error("other reset links could not be removed", errorSummary(err));
+        }
+      },
       sendResetPassword: async ({ user, url }) => {
         try {
           await enqueueEmail(resetPasswordEmail({ to: user.email, name: user.name, url }));
@@ -2580,11 +2819,11 @@ function createAuth() {
         const kind = EMAIL_LIMITED_PATHS[ctx.path];
         // This runs before the body is validated.
         const email: unknown = ctx.body?.email;
-        if (kind && typeof email === "string") checkEmailLimit(kind, email);
+        if (kind && typeof email === "string") limitEmail(kind, email, ctx.headers ?? new Headers());
       }),
       after: createAuthMiddleware(async (ctx) => {
         if (ctx.path === "/sign-in/email" && ctx.context.newSession) {
-          emailLimiters.signIn.clear(emailKey(ctx.body.email));
+          signInSucceeded(ctx.body.email, ctx.headers ?? new Headers());
         }
       }),
     },
@@ -2643,6 +2882,7 @@ export function isBearerRequest(headers: Headers): boolean {
 ```
 
 ```ts
+import { isAPIError } from "better-auth/api";
 import type { Role } from "@/lib/roles";
 import { getAuth } from "./auth";
 import { isBearerRequest } from "./bearer";
@@ -2663,7 +2903,14 @@ export type SessionUser = {
  * the row alone would stop GET /api/auth/get-session from renewing the cookie.
  */
 export async function getSessionUser(headers: Headers): Promise<SessionUser | null> {
-  const result = await getAuth().api.getSession({ headers, query: { disableRefresh: !isBearerRequest(headers) } });
+  const result = await getAuth()
+    .api.getSession({ headers, query: { disableRefresh: !isBearerRequest(headers) } })
+    .catch((err: unknown) => {
+      // The session was deleted while Better Auth was extending it. Other failures have the same code.
+      const deleted = isAPIError(err) && err.status === "UNAUTHORIZED" && err.body?.code === "FAILED_TO_GET_SESSION";
+      if (deleted) return null;
+      throw err;
+    });
   if (!result) return null;
   const u = result.user;
   if (!u.active) return null;
@@ -2678,16 +2925,52 @@ export async function getSessionUser(headers: Headers): Promise<SessionUser | nu
 }
 ```
 
+- [ ] **Step 5b: Create `src/server/http/body.ts`**
+
+Counted while reading, because `Content-Length` can be missing or wrong. The route wrapper (Task 9) uses it too.
+
+```ts
+import { ApiError } from "./errors";
+
+/** For JSON. deploy/nginx/teamboard.conf allows more, so that this limit gives the answer. */
+export const MAX_BODY_BYTES = 64 * 1024;
+
+/** Reads the body, counting as it arrives: Content-Length can be missing or wrong. */
+export async function readBody(req: Request): Promise<Uint8Array<ArrayBuffer>> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = req.body?.getReader();
+  for (let next = await reader?.read(); next && !next.done; next = await reader?.read()) {
+    size += next.value.byteLength;
+    if (size > MAX_BODY_BYTES) {
+      throw new ApiError("PAYLOAD_TOO_LARGE", "The request body is over 64 KB");
+    }
+    chunks.push(next.value);
+  }
+  return Buffer.concat(chunks);
+}
+```
+
 - [ ] **Step 6: Create `src/app/api/auth/[...all]/route.ts`**
 
 ```ts
 import { toNextJsHandler } from "better-auth/next-js";
 import { getAuth } from "@/server/auth/auth";
+import { readBody } from "@/server/http/body";
 import { errorResponse } from "@/server/http/errors";
 
 // Better Auth answers its own API errors and throws the rest; see `onAPIError` in its settings.
 export const GET = (req: Request) => toNextJsHandler(getAuth()).GET(req).catch(errorResponse);
-export const POST = (req: Request) => toNextJsHandler(getAuth()).POST(req).catch(errorResponse);
+export const POST = (req: Request) =>
+  withLimitedBody(req)
+    .then((limited) => toNextJsHandler(getAuth()).POST(limited))
+    .catch(errorResponse);
+
+/** Better Auth reads a body of any size, so it gets a copy of the request with a body already read. */
+async function withLimitedBody(req: Request): Promise<Request> {
+  if (!req.body) return req;
+  return new Request(req.url, { method: req.method, headers: req.headers, body: await readBody(req) });
+}
 ```
 
 - [ ] **Step 7: Create `tests/integration/helpers/users.ts`**
@@ -2830,7 +3113,7 @@ afterAll(async () => {
 
 ```ts
 import { eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/db/client";
 import { session, teams, user, verification } from "@/db/schema";
 import { GET, POST } from "@/app/api/auth/[...all]/route";
@@ -2838,6 +3121,7 @@ import { getAuth } from "@/server/auth/auth";
 import { getSessionUser } from "@/server/auth/session";
 import type { EmailMessage } from "@/server/email/templates";
 import { authPost, lastResetToken, readUser, requestResetToken } from "./helpers/auth-http";
+import { whileWritesFail } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, loginAs, signIn } from "./helpers/users";
 
@@ -2846,6 +3130,10 @@ const { enqueueEmail } = await import("@/server/jobs/queue");
 
 beforeEach(() => {
   vi.mocked(enqueueEmail).mockClear();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("auth", () => {
@@ -3029,6 +3317,27 @@ describe("session renewal", () => {
     expect(await readExpiry()).toBeGreaterThan(Date.now() + 6 * day);
   });
 
+  it("treats a session that is deleted while it is being extended as signed out", async () => {
+    const { token } = await agedSession();
+    const { internalAdapter } = await getAuth().$context;
+    const update = internalAdapter.updateSession;
+    const spy = vi.spyOn(internalAdapter, "updateSession").mockImplementationOnce(async (...args) => {
+      await db.delete(session);
+      return update(...args);
+    });
+    expect(await getSessionUser(new Headers({ authorization: `Bearer ${token}` }))).toBeNull();
+    expect(spy).toHaveBeenCalledOnce();
+  });
+
+  it("still throws when extending the session fails for another reason", async () => {
+    const { token } = await agedSession();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const read = whileWritesFail("sessions", "update", () =>
+      getSessionUser(new Headers({ authorization: `Bearer ${token}` })),
+    );
+    await expect(read).rejects.toMatchObject({ status: "INTERNAL_SERVER_ERROR" });
+  });
+
   it("renews both the row and the cookie on GET /api/auth/get-session", async () => {
     const { cookie, readExpiry } = await agedSession();
     const res = await call(GET, { path: "/api/auth/get-session", headers: { cookie } });
@@ -3094,6 +3403,23 @@ describe("password reset", () => {
     await expect(signIn(u.email, u.password)).resolves.toBeTruthy();
   });
 
+  it("keeps a reset link working for an hour", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const u = await createUser();
+    const token = await requestResetToken(u.email);
+    const opened = async () =>
+      (await call(GET, { path: `/api/auth/reset-password/${token}?callbackURL=%2Freset-password` })).headers.get(
+        "location",
+      );
+
+    vi.advanceTimersByTime(59 * 60 * 1000);
+    expect(await opened()).toContain(`token=${token}`);
+    vi.advanceTimersByTime(2 * 60 * 1000);
+    expect(await opened()).toContain("error=INVALID_TOKEN");
+    const res = await authPost("/reset-password", { newPassword: "a-brand-new-password", token });
+    expect(res.status).toBe(400);
+  });
+
   it("refuses passwords that are too short or too long, and keeps the token usable", async () => {
     const u = await createUser();
     const token = await requestResetToken(u.email);
@@ -3113,6 +3439,38 @@ describe("password reset", () => {
     const token = lastResetToken();
     expect((await authPost("/reset-password", { newPassword: "a-brand-new-password", token })).status).toBe(200);
     expect((await authPost("/sign-in/email", { email, password: "a-brand-new-password" })).status).toBe(200);
+  });
+
+  it("changes nothing when the new password cannot be saved, so that the same link works on a retry", async () => {
+    const u = await createUser();
+    const { cookie } = await signIn(u.email, u.password);
+    const token = await requestResetToken(u.email);
+    const newPassword = "a-brand-new-password";
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const failed = await whileWritesFail("accounts", "update", () => authPost("/reset-password", { newPassword, token }));
+    log.mockRestore();
+
+    expect(failed.status).toBe(500);
+    expect((await getSessionUser(new Headers({ cookie })))?.id).toBe(u.id);
+    await expect(signIn(u.email, u.password)).resolves.toBeTruthy();
+
+    expect((await authPost("/reset-password", { newPassword, token })).status).toBe(200);
+    expect(await getSessionUser(new Headers({ cookie }))).toBeNull();
+    await expect(signIn(u.email, newPassword)).resolves.toBeTruthy();
+  });
+
+  it("stops the user's other reset links, and nobody else's", async () => {
+    const [u, other] = [await createUser(), await createUser()];
+    const [first, second] = [await requestResetToken(u.email), await requestResetToken(u.email)];
+    const others = await requestResetToken(other.email);
+    const reset = (token: string) => authPost("/reset-password", { newPassword: `password-of-${token}`, token });
+
+    expect((await reset(first)).status).toBe(200);
+
+    expect(await reset(second)).toMatchObject({ status: 400, body: { code: "INVALID_TOKEN" } });
+    await expect(signIn(u.email, `password-of-${first}`)).resolves.toBeTruthy();
+    expect((await reset(others)).status).toBe(200);
   });
 
   it("answers without waiting for the email to be queued", async () => {
@@ -3174,9 +3532,13 @@ afterEach(() => {
 const EMAIL = "staff@test.local";
 const UNKNOWN = "nobody@test.local";
 const WRONG = "wrong-password-123";
+const OWNER_IP = "198.51.100.9";
 
 const signInAs = (email: string, password: string, ip = "203.0.113.1") =>
   authPost("/sign-in/email", { email, password }, { "x-forwarded-for": ip });
+
+const resetFrom = (ip: string, token: string, newPassword: string) =>
+  authPost("/reset-password", { token, newPassword }, { "x-forwarded-for": ip });
 
 async function statuses(count: number, request: (i: number) => Promise<{ status: number }>) {
   const seen: number[] = [];
@@ -3185,16 +3547,40 @@ async function statuses(count: number, request: (i: number) => Promise<{ status:
 }
 
 describe("failed sign-ins per email", () => {
-  it("allows 10, then refuses even the right password, from any address", async () => {
+  it("allows 10 from one address, then refuses even the right password there", async () => {
     const u = await createUser({ email: EMAIL });
     const other = await createUser();
 
-    expect(await statuses(10, (i) => signInAs(EMAIL, WRONG, `203.0.113.${i}`))).toEqual(Array(10).fill(401));
+    expect(await statuses(10, () => signInAs(EMAIL, WRONG))).toEqual(Array(10).fill(401));
 
-    const blocked = await signInAs(EMAIL, u.password, "198.51.100.9");
+    const blocked = await signInAs(EMAIL, u.password);
     expect(blocked.status).toBe(429);
     expect(blocked.headers.get("set-auth-token")).toBeNull();
     expect((await signInAs(other.email, other.password)).status).toBe(200);
+  });
+
+  it("does not stop the owner at another address, however often the blocked one tries", async () => {
+    const u = await createUser({ email: EMAIL });
+    await statuses(60, () => signInAs(EMAIL, WRONG));
+    expect((await signInAs(EMAIL, u.password, OWNER_IP)).status).toBe(200);
+  });
+
+  it("allows 50 from all addresses together", async () => {
+    const u = await createUser({ email: EMAIL });
+    expect(await statuses(50, (i) => signInAs(EMAIL, WRONG, `203.0.113.${i}`))).toEqual(Array(50).fill(401));
+    expect((await signInAs(EMAIL, u.password, OWNER_IP)).status).toBe(429);
+  });
+
+  it("keeps the count of other addresses after a successful sign-in", async () => {
+    const u = await createUser({ email: EMAIL });
+    await statuses(10, () => signInAs(EMAIL, WRONG));
+    await statuses(39, (i) => signInAs(EMAIL, WRONG, `203.0.113.${100 + i}`));
+
+    expect((await signInAs(EMAIL, u.password, OWNER_IP)).status).toBe(200);
+
+    expect((await signInAs(EMAIL, u.password)).status).toBe(429);
+    expect((await signInAs(EMAIL, WRONG, OWNER_IP)).status).toBe(401);
+    expect((await signInAs(EMAIL, WRONG, "198.51.100.10")).status).toBe(429);
   });
 
   it("opens again after 15 minutes", async () => {
@@ -3225,14 +3611,28 @@ describe("failed sign-ins per email", () => {
 
     const token = await requestResetToken(EMAIL);
     const newPassword = "brand-new-password-456";
-    expect((await authPost("/reset-password", { token, newPassword })).status).toBe(200);
+    expect((await resetFrom("203.0.113.1", token, newPassword)).status).toBe(200);
 
     expect((await signInAs(EMAIL, newPassword)).status).toBe(200);
   });
 
+  it("of all addresses together is cleared by a password reset, but not the block of another address", async () => {
+    await createUser({ email: EMAIL });
+    await statuses(10, () => signInAs(EMAIL, WRONG));
+    await statuses(40, (i) => signInAs(EMAIL, WRONG, `203.0.113.${100 + i}`));
+    expect((await signInAs(EMAIL, WRONG, OWNER_IP)).status).toBe(429);
+
+    const token = await requestResetToken(EMAIL);
+    const newPassword = "brand-new-password-456";
+    expect((await resetFrom(OWNER_IP, token, newPassword)).status).toBe(200);
+
+    expect((await signInAs(EMAIL, newPassword, OWNER_IP)).status).toBe(200);
+    expect((await signInAs(EMAIL, newPassword)).status).toBe(429);
+  });
+
   it("does not count successful sign-ins", async () => {
     const u = await createUser({ email: EMAIL });
-    expect(await statuses(15, () => signInAs(EMAIL, u.password))).toEqual(Array(15).fill(200));
+    expect(await statuses(55, () => signInAs(EMAIL, u.password))).toEqual(Array(55).fill(200));
   });
 
   it("counts differently written forms of an address together", async () => {
@@ -3262,22 +3662,48 @@ describe("failed sign-ins per email", () => {
     expect(unknown.body).toEqual(known.body);
     expect([...unknown.headers.keys()]).toEqual([...known.headers.keys()]);
   });
+
+  it("answers the same way for an address with no account when all addresses are blocked", async () => {
+    await createUser({ email: EMAIL });
+    for (const email of [EMAIL, UNKNOWN]) await statuses(50, (i) => signInAs(email, WRONG, `203.0.113.${i}`));
+
+    const known = await signInAs(EMAIL, WRONG, OWNER_IP);
+    const unknown = await signInAs(UNKNOWN, WRONG, OWNER_IP);
+    expect([known.status, unknown.status]).toEqual([429, 429]);
+    expect(unknown.body).toEqual(known.body);
+  });
 });
 
 describe("reset requests per email", () => {
   const request = (email: string, ip = "203.0.113.1") =>
     authPost("/request-password-reset", { email, redirectTo: "/reset-password" }, { "x-forwarded-for": ip });
 
-  it("allows 3 in 15 minutes, from any address", async () => {
+  it("allows 3 in 15 minutes from one address", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     await createUser({ email: EMAIL });
 
-    expect(await statuses(3, (i) => request(EMAIL, `203.0.113.${i}`))).toEqual([200, 200, 200]);
-    expect((await request("Staff@TEST.local", "198.51.100.9")).status).toBe(429);
+    expect(await statuses(3, () => request(EMAIL))).toEqual([200, 200, 200]);
+    expect((await request("Staff@TEST.local")).status).toBe(429);
     expect(enqueueEmail).toHaveBeenCalledTimes(3);
 
-    vi.advanceTimersByTime(15 * 60 * 1000);
+    vi.advanceTimersByTime(15 * 60 * 1000 - 1000);
+    expect((await request(EMAIL)).status).toBe(429);
+    vi.advanceTimersByTime(1000);
     expect((await request(EMAIL)).status).toBe(200);
+  });
+
+  it("does not stop the owner at another address, however often the blocked one asks", async () => {
+    await createUser({ email: EMAIL });
+    await statuses(20, () => request(EMAIL));
+    expect((await request(EMAIL, OWNER_IP)).status).toBe(200);
+    expect(enqueueEmail).toHaveBeenCalledTimes(4);
+  });
+
+  it("allows 10 from all addresses together", async () => {
+    await createUser({ email: EMAIL });
+    expect(await statuses(10, (i) => request(EMAIL, `203.0.113.${i}`))).toEqual(Array(10).fill(200));
+    expect((await request(EMAIL, OWNER_IP)).status).toBe(429);
+    expect(enqueueEmail).toHaveBeenCalledTimes(10);
   });
 
   it("answers the same way for an address with no account", async () => {
@@ -3526,6 +3952,16 @@ describe("createRateLimiter", () => {
     expect(() => limiter.check("a", 0)).not.toThrow();
     expect(() => limiter.check("b", 0)).toThrow(ApiError);
   });
+
+  it("takes back one hit on undo", () => {
+    const limiter = createRateLimiter({ max: 2, windowMs: 1000 });
+    limiter.undo("a");
+    limiter.check("a", 0);
+    limiter.check("a", 0);
+    limiter.undo("a");
+    expect(() => limiter.check("a", 0)).not.toThrow();
+    expect(() => limiter.check("a", 0)).toThrow(ApiError);
+  });
 });
 
 describe("clientIp", () => {
@@ -3537,6 +3973,28 @@ describe("clientIp", () => {
   it("falls back to x-real-ip, then 'unknown'", () => {
     expect(clientIp(new Request("http://x", { headers: { "x-real-ip": "3.3.3.3" } }))).toBe("3.3.3.3");
     expect(clientIp(new Request("http://x"))).toBe("unknown");
+  });
+
+  const ipOf = (address: string) => clientIp(new Request("http://x", { headers: { "x-forwarded-for": address } }));
+
+  it("counts an IPv6 network (/64) as one address, however it is written", () => {
+    const network = ipOf("2001:db8:1:2::1");
+    for (const same of ["2001:0DB8:0001:0002:ffff:ffff:ffff:ffff", "2001:db8:1:2:3::", "2001:db8:1:2::192.0.2.1"]) {
+      expect(ipOf(same), same).toBe(network);
+    }
+    for (const other of ["2001:db8:1:3::1", "2001:db8::1", "::1"]) expect(ipOf(other), other).not.toBe(network);
+    expect(ipOf("fe80::1%eth0")).toBe(ipOf("fe80::2"));
+  });
+
+  it("treats an IPv4 address written as IPv6 as that IPv4 address", () => {
+    for (const mapped of ["::ffff:192.0.2.1", "::FFFF:c000:201", "0:0:0:0:0:ffff:192.0.2.1"]) {
+      expect(ipOf(mapped), mapped).toBe("192.0.2.1");
+    }
+    expect(ipOf("::ffff:192.0.2.2")).toBe("192.0.2.2");
+  });
+
+  it("leaves text that is not an address as it is", () => {
+    expect(ipOf("not-an-address:1")).toBe("not-an-address:1");
   });
 });
 ```
@@ -3555,6 +4013,7 @@ import { db } from "@/db/client";
 import { account, session, verification } from "@/db/schema";
 import { getAuth } from "@/server/auth/auth";
 import { authPost, requestResetToken } from "./helpers/auth-http";
+import { whileWritesFail } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, signIn } from "./helpers/users";
 
@@ -3592,21 +4051,6 @@ async function signedInUser() {
   const [{ password: hash }] = await db.select().from(account);
   const secrets = [token, hash!, user.password, NEW_PASSWORD, EMAIL, decodeURIComponent(cookie.split("=")[1])];
   return { user, cookie, secrets };
-}
-
-/** Makes `operation` on `table` fail inside the database while `run` is running. */
-async function whileWritesFail<T>(table: "sessions" | "accounts", operation: "insert" | "update", run: () => Promise<T>) {
-  await db.execute(sql`create function test_reject_write() returns trigger language plpgsql
-    as $$ begin raise exception 'rejected by test'; end $$`);
-  try {
-    await db.execute(
-      sql.raw(`create trigger test_reject_write before ${operation} on ${table}
-        for each row execute function test_reject_write()`),
-    );
-    return await run();
-  } finally {
-    await db.execute(sql`drop function test_reject_write() cascade`);
-  }
 }
 
 /** Makes every query on `table` fail while `run` is running. */
@@ -3700,6 +4144,30 @@ describe("logging when the database fails under Better Auth", () => {
   });
 });
 
+describe("text from a request in Better Auth's own log lines", () => {
+  it("cannot start a new line, send terminal codes or fill the log", async () => {
+    const lines = vi.spyOn(console, "error").mockImplementation(() => {});
+    const redirectTo = `https://evil.test/\n[Better Auth] forged\u001b[2J\u2028${"x".repeat(5000)}`;
+
+    const res = await authPost("/request-password-reset", { email: EMAIL, redirectTo });
+
+    expect(res.status).toBe(403);
+    const line = lines.mock.calls.map((args) => args.join(" ")).find((text) => text.includes("evil.test"));
+    expect(line).toContain("forged");
+    expect(line).not.toMatch(/[\p{Cc}\p{Zl}\p{Zp}]/u);
+    expect(line!.length).toBeLessThan(400);
+  });
+
+  it("is also cleaned inside an object", async () => {
+    const { logger } = await getAuth().$context;
+    const lines = vi.spyOn(console, "error").mockImplementation(() => {});
+    logger.error("something failed", { path: `/a\nb${"x".repeat(5000)}` });
+    const { path } = lines.mock.calls[0].at(-1) as { path: string };
+    expect(path).toMatch(/^\/a b/);
+    expect(path.length).toBeLessThan(400);
+  });
+});
+
 // Errors are now thrown out of Better Auth rather than handled in it, which must not change these.
 describe("ordinary Better Auth errors", () => {
   it("answers a wrong password with 401 and logs no error", async () => {
@@ -3725,6 +4193,103 @@ describe("ordinary Better Auth errors", () => {
     expect(res.status).toBe(400);
     expect(res.body).toEqual({ code: "INVALID_TOKEN", message: "Invalid token" });
   });
+});
+```
+
+- [ ] **Step 16c: Write the test `tests/integration/auth-body-limit.test.ts`**
+
+```ts
+import { describe, expect, it, vi } from "vitest";
+import { POST } from "@/app/api/auth/[...all]/route";
+import { getAuth } from "@/server/auth/auth";
+import { MAX_BODY_BYTES } from "@/server/http/body";
+import { authPost } from "./helpers/auth-http";
+import { createUser } from "./helpers/users";
+
+const URL = "http://localhost:3000/api/auth/sign-in/email?from=test";
+const headers = { origin: "http://localhost:3000", "content-type": "application/json", "x-test": "kept" };
+
+/** What Better Auth is given for this request. */
+async function received(req: Request): Promise<Request> {
+  const handle = vi.spyOn(getAuth(), "handler").mockResolvedValue(new Response(null));
+  try {
+    await POST(req);
+    return handle.mock.calls[0][0];
+  } finally {
+    handle.mockRestore();
+  }
+}
+
+describe("body size under /api/auth", () => {
+  it.each(["/sign-in/email", "/request-password-reset", "/reset-password", "/sign-out", "/no-such-path"])(
+    "refuses more than 64 KB on %s with 413 before Better Auth sees it",
+    async (path) => {
+      const handle = vi.spyOn(getAuth(), "handler");
+      const res = await authPost(path, { email: "a".repeat(MAX_BODY_BYTES) });
+      expect(res.status).toBe(413);
+      expect(res.body).toEqual({
+        error: { code: "PAYLOAD_TOO_LARGE", message: "The request body is over 64 KB", details: {} },
+      });
+      expect(handle).not.toHaveBeenCalled();
+      handle.mockRestore();
+    },
+  );
+
+  it("still signs in with a body just under the limit", async () => {
+    const u = await createUser({ email: "a@x.com" });
+    const padding = "x".repeat(MAX_BODY_BYTES - 200);
+    const res = await authPost("/sign-in/email", { email: u.email, password: u.password, padding });
+    expect(res.status).toBe(200);
+  });
+
+  it("passes on the method, URL, headers and body unchanged", async () => {
+    const body = JSON.stringify({ email: "सीता@x.com" });
+    const req = await received(new Request(URL, { method: "POST", headers, body }));
+    expect(req.method).toBe("POST");
+    expect(req.url).toBe(URL);
+    expect(Object.fromEntries(req.headers)).toEqual(headers);
+    expect(await req.text()).toBe(body);
+  });
+
+  it("does not turn a missing body into an empty one, or the other way round", async () => {
+    expect((await received(new Request(URL, { method: "POST", headers }))).body).toBeNull();
+    const empty = await received(new Request(URL, { method: "POST", headers, body: "" }));
+    expect(empty.body).not.toBeNull();
+    expect(await empty.text()).toBe("");
+  });
+});
+```
+
+- [ ] **Step 16d: Write the test `tests/integration/session-cookie.test.ts`**
+
+```ts
+import { afterEach, expect, it, vi } from "vitest";
+import { createUser } from "./helpers/users";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+/** The attributes of the cookies that a sign-in sets when the app runs at `appUrl`. */
+async function sessionCookie(appUrl: string) {
+  vi.stubEnv("APP_URL", appUrl);
+  vi.resetModules(); // the settings and the Better Auth instance are kept after the first use
+  const { getAuth } = await import("@/server/auth/auth");
+  const { email, password } = await createUser();
+  const res = await getAuth().api.signInEmail({ body: { email, password }, asResponse: true });
+  const cookie = res.headers.getSetCookie().find((c) => c.includes("session_token="));
+  return cookie!.split("; ").slice(1);
+}
+
+it("keeps the session cookie from scripts and from other sites' requests", async () => {
+  const attributes = await sessionCookie("http://localhost:3000");
+  expect(attributes).toEqual(expect.arrayContaining(["HttpOnly", "SameSite=Lax"]));
+  expect(attributes).not.toContain("Secure"); // a browser would not keep it on http
+});
+
+it("sends the session cookie only over https when the app uses https", async () => {
+  const attributes = await sessionCookie("https://board.example.com");
+  expect(attributes).toEqual(expect.arrayContaining(["HttpOnly", "SameSite=Lax", "Secure"]));
 });
 ```
 
@@ -3761,6 +4326,7 @@ vi.mock("@/lib/env", () => ({ env: () => ({ APP_URL: "http://localhost:3000" }) 
 const { getSessionUser } = await import("@/server/auth/session");
 const { handler, json } = await import("@/server/http/handler");
 const { ApiError } = await import("@/server/http/errors");
+const { MAX_BODY_BYTES } = await import("@/server/http/body");
 const { z } = await import("@/server/http/zod");
 
 const member = { id: "u1", name: "M", email: "m@x", role: "member", teamId: null, active: true } as const;
@@ -3771,6 +4337,21 @@ const post = (body: unknown, headers: Record<string, string> = {}) =>
     headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body),
   });
+
+/** A request that streams 1 MB, and how much of it has been taken so far. */
+function streamedPost(headers: Record<string, string>) {
+  let sent = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const chunk = new Uint8Array(16 * 1024).fill(0x20);
+      sent += chunk.length;
+      controller.enqueue(chunk);
+      if (sent >= 1024 * 1024) controller.close();
+    },
+  });
+  const init = { method: "POST", headers, body, duplex: "half" } as RequestInit;
+  return { req: new Request("http://localhost:3000/api/v1/x", init), sentBytes: () => sent };
+}
 
 beforeEach(() => {
   vi.mocked(getSessionUser).mockReset();
@@ -3824,6 +4405,41 @@ describe("handler", () => {
     expect((await route(req, ctx())).status).toBe(422);
   });
 
+  it("accepts a body of exactly 64 KB", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const route = handler({ body: z.object({ text: z.string() }) }, async ({ body }) => json(body.text.length));
+    const text = "x".repeat(MAX_BODY_BYTES - JSON.stringify({ text: "" }).length);
+    const res = await route(post({ text }), ctx());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toBe(text.length);
+  });
+
+  it("refuses one byte more than 64 KB with 413, counting bytes and not characters", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const fn = vi.fn(async () => json({}));
+    const route = handler({ body: z.object({ text: z.string() }) }, fn);
+    const empty = JSON.stringify({ text: "" }).length;
+    for (const text of ["x".repeat(MAX_BODY_BYTES - empty + 1), "म".repeat(MAX_BODY_BYTES / 3)]) {
+      const res = await route(post({ text }), ctx());
+      expect(res.status).toBe(413);
+      expect(await res.json()).toEqual({
+        error: { code: "PAYLOAD_TOO_LARGE", message: "The request body is over 64 KB", details: {} },
+      });
+    }
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Record<string, string>]>([
+    ["no Content-Length", {}],
+    ["a Content-Length that is too small", { "content-length": "2" }],
+  ])("stops reading a streamed body at the limit with %s", async (_, headers) => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const { req, sentBytes } = streamedPost(headers);
+    const res = await handler({ body: z.object({}) }, async () => json({}))(req, ctx());
+    expect(res.status).toBe(413);
+    expect(sentBytes()).toBeLessThan(2 * MAX_BODY_BYTES);
+  });
+
   it("parses params and query", async () => {
     vi.mocked(getSessionUser).mockResolvedValue(member);
     const route = handler(
@@ -3844,11 +4460,17 @@ describe("handler", () => {
     expect(res.status).toBe(404);
   });
 
-  it("blocks cookie-authenticated mutations from another origin", async () => {
+  it.each(["POST", "PATCH", "PUT", "DELETE"])("blocks a cookie-authenticated %s from another origin", async (method) => {
     vi.mocked(getSessionUser).mockResolvedValue(member);
-    const route = handler({ body: z.object({}) }, async () => json({}));
-    const res = await route(post({}, { origin: "https://evil.example" }), ctx());
-    expect(res.status).toBe(403);
+    const run = vi.fn(async () => json({}));
+    const send = (origin: string) =>
+      handler({}, run)(new Request("http://localhost:3000/api/v1/x", { method, headers: { origin } }), ctx());
+
+    expect((await send("https://evil.example")).status).toBe(403);
+    expect(run).not.toHaveBeenCalled();
+
+    expect((await send("http://localhost:3000")).status).toBe(200);
+    expect(run).toHaveBeenCalledOnce();
   });
 
   it("allows same-origin and bearer-authenticated mutations", async () => {
@@ -3884,6 +4506,7 @@ Expected: FAIL — cannot resolve `@/server/http/handler`.
 import { env } from "@/lib/env";
 import { isBearerRequest } from "@/server/auth/bearer";
 import { type SessionUser, getSessionUser } from "@/server/auth/session";
+import { readBody } from "./body";
 import { ApiError, errorResponse } from "./errors";
 import type { z } from "./zod";
 
@@ -3960,8 +4583,9 @@ function parse<T extends z.ZodType>(schema: T, input: unknown): z.infer<T> {
 
 async function readJson(req: Request): Promise<unknown> {
   try {
-    return await req.json();
-  } catch {
+    return JSON.parse(new TextDecoder().decode(await readBody(req)));
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
     throw new ApiError("VALIDATION_FAILED", "Request body must be JSON");
   }
 }
@@ -3970,7 +4594,7 @@ async function readJson(req: Request): Promise<unknown> {
 - [ ] **Step 4: Run it to verify it passes**
 
 Run: `pnpm test:unit tests/unit/http/handler.test.ts`
-Expected: 11 passed.
+Expected: 18 passed.
 
 - [ ] **Step 5: Write the failing test `tests/integration/health.test.ts`**
 
@@ -4061,7 +4685,7 @@ git commit -m 'feat(api): route handler wrapper and health endpoint'
 ### Task 10: Teams API
 
 **Files:**
-- Create: `src/lib/single-line-name.ts`, `src/server/teams/schemas.ts`, `src/server/teams/service.ts`, `src/app/api/v1/teams/route.ts`, `src/app/api/v1/teams/[id]/route.ts`
+- Create: `src/lib/single-line-name.ts`, `src/db/by-name.ts`, `src/server/auth/active-admin.ts`, `src/server/teams/schemas.ts`, `src/server/teams/service.ts`, `src/app/api/v1/teams/route.ts`, `src/app/api/v1/teams/[id]/route.ts`
 - Modify: `src/db/schema/teams.ts`
 - Create (generated): `drizzle/0001_teams_name_case_insensitive.sql`, `drizzle/meta/0001_snapshot.json`
 - Test: `tests/integration/teams.test.ts`
@@ -4096,6 +4720,7 @@ import { PATCH } from "@/app/api/v1/teams/[id]/route";
 import { GET, POST } from "@/app/api/v1/teams/route";
 import { db } from "@/db/client";
 import { teams } from "@/db/schema";
+import { insertTeam } from "./helpers/db";
 import { call } from "./helpers/http";
 import { loginAs } from "./helpers/users";
 
@@ -4106,11 +4731,6 @@ type Headers = Record<string, string>;
 const create = (headers: Headers, body: unknown) => call(POST, { method: "POST", headers, body });
 const rename = (headers: Headers, id: string, body: unknown) =>
   call(PATCH, { method: "PATCH", headers, params: { id }, body });
-
-async function insertTeam(name: string) {
-  const [team] = await db.insert(teams).values({ name }).returning();
-  return team;
-}
 
 const storedNames = async () => (await db.select().from(teams)).map((t) => t.name).sort();
 
@@ -4125,6 +4745,21 @@ describe("teams API", () => {
     const list = await call(GET, { headers: member.headers });
     expect(list.status).toBe(200);
     expect(list.body.teams.map((t: { name: string }) => t.name)).toEqual(["Development"]);
+  });
+
+  it("lists teams without regard to case, with accented letters beside the plain ones", async () => {
+    for (const name of ["Zebra", "apple", "मिडिया", "Émile", "Banana", "echo", "Fox"]) await insertTeam(name);
+    const { headers } = await loginAs("member");
+    const list = await call(GET, { headers });
+    expect(list.body.teams.map((t: { name: string }) => t.name)).toEqual([
+      "apple",
+      "Banana",
+      "echo",
+      "Émile",
+      "Fox",
+      "Zebra",
+      "मिडिया",
+    ]);
   });
 
   it("forbids non-admins from creating teams", async () => {
@@ -4219,6 +4854,11 @@ describe.each(["POST", "PATCH"] as const)("team name rules on %s", (method) => {
     ["a NUL inside the name", { name: "Med\u0000ia" }, control],
     ["a newline inside the name", { name: "Med\nia" }, control],
     ["a tab inside the name", { name: "Med\tia" }, control],
+    ["a line separator inside the name", { name: "Med\u2028ia" }, control],
+    ["a paragraph separator inside the name", { name: "Med\u2029ia" }, control],
+    ["a right-to-left override inside the name", { name: "Med\u202eia" }, control],
+    ["a bidi isolate inside the name", { name: "Med\u2066ia" }, control],
+    ["a right-to-left mark inside the name", { name: "Med\u200fia" }, control],
     ["punctuation only", { name: "---" }, noLetter],
     ["a zero-width space only", { name: "\u200b" }, noLetter],
   ])("rejects %s with 422", async (_label, body, message) => {
@@ -4330,8 +4970,9 @@ export function singleLineName(max: number) {
     .trim()
     .min(1, { error: "Enter a name", abort: true })
     .max(max, { error: `Use ${max} characters or fewer`, abort: true })
-    // PostgreSQL refuses NUL, which would otherwise surface as a 500.
-    .refine((name) => !/\p{Cc}/u.test(name), {
+    // PostgreSQL refuses NUL, which would otherwise surface as a 500. The line and paragraph separators
+    // also break a line, and bidi controls can make a name read as a different one.
+    .refine((name) => !/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(name), {
       error: "Remove line breaks, tabs and other control characters",
       abort: true,
     })
@@ -4352,36 +4993,89 @@ export const teamIdParams = z.object({ id: idSchema });
 export const teamBody = z.object({ name: singleLineName(60) }).openapi("TeamInput");
 ```
 
+- [ ] **Step 5b: Create `src/db/by-name.ts`**
+
+```ts
+import { type SQL, sql } from "drizzle-orm";
+import type { PgColumn } from "drizzle-orm/pg-core";
+
+/**
+ * Sorts a name column the way people expect: "apple" before "Banana", "É" beside "E". The Alpine
+ * image of PostgreSQL has only byte order in its own locales, so this names a collation of ICU,
+ * which every official image has. Names that are equal here need an id after them for a fixed order.
+ */
+export function byName(column: PgColumn): SQL {
+  return sql`lower(${column} collate "und-x-icu")`;
+}
+```
+
+- [ ] **Step 5c: Create `src/server/auth/active-admin.ts`**
+
+The team, project and invite services call it first in the transaction of each write. `tests/integration/removed-admin.test.ts` (Task 13) covers them all.
+
+```ts
+import { eq } from "drizzle-orm";
+import type { Tx } from "@/db/client";
+import { user } from "@/db/schema";
+import { ApiError } from "@/server/http/errors";
+
+/**
+ * The session was read before this transaction, so the actor may have lost admin since. The lock
+ * makes updateUser wait for this write to finish, or this wait for updateUser and refuse.
+ * It must be the transaction's first lock: taken after another row, it can deadlock with updateUser.
+ */
+export async function assertStillActiveAdmin(tx: Tx, userId: string): Promise<void> {
+  // "share", not "update": one admin's writes need not wait for each other.
+  const [actor] = await tx
+    .select({ role: user.role, active: user.active })
+    .from(user)
+    .where(eq(user.id, userId))
+    .for("share");
+  if (!actor?.active || actor.role !== "admin") {
+    throw new ApiError("FORBIDDEN", "You don't have permission to do this");
+  }
+}
+```
+
 - [ ] **Step 6: Implement `src/server/teams/service.ts`**
 
 ```ts
-import { asc, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
+import { byName } from "@/db/by-name";
 import { type DbExecutor, db } from "@/db/client";
 import { isUniqueViolation } from "@/db/errors";
 import { teams } from "@/db/schema";
+import { assertStillActiveAdmin } from "@/server/auth/active-admin";
 import { ApiError } from "@/server/http/errors";
+import type { Actor } from "@/server/permissions/permissions";
 
 const teamColumns = { id: teams.id, name: teams.name };
 
 export async function listTeams() {
-  return db.select(teamColumns).from(teams).orderBy(asc(teams.name));
+  return db.select(teamColumns).from(teams).orderBy(byName(teams.name), teams.id);
 }
 
-export async function createTeam(name: string) {
+export async function createTeam(actor: Actor, name: string) {
   try {
-    const [team] = await db.insert(teams).values({ name }).returning(teamColumns);
-    return team;
+    return await db.transaction(async (tx) => {
+      await assertStillActiveAdmin(tx, actor.id);
+      const [team] = await tx.insert(teams).values({ name }).returning(teamColumns);
+      return team;
+    });
   } catch (err) {
     if (isUniqueViolation(err)) throw new ApiError("CONFLICT", "A team with this name already exists");
     throw err;
   }
 }
 
-export async function renameTeam(id: string, name: string) {
+export async function renameTeam(actor: Actor, id: string, name: string) {
   try {
-    const [team] = await db.update(teams).set({ name }).where(eq(teams.id, id)).returning(teamColumns);
-    if (!team) throw new ApiError("NOT_FOUND", "Team not found");
-    return team;
+    return await db.transaction(async (tx) => {
+      await assertStillActiveAdmin(tx, actor.id);
+      const [team] = await tx.update(teams).set({ name }).where(eq(teams.id, id)).returning(teamColumns);
+      if (!team) throw new ApiError("NOT_FOUND", "Team not found");
+      return team;
+    });
   } catch (err) {
     if (isUniqueViolation(err)) throw new ApiError("CONFLICT", "A team with this name already exists");
     throw err;
@@ -4414,7 +5108,7 @@ export const GET = handler({}, async ({ user }) => {
 
 export const POST = handler({ body: teamBody }, async ({ user, body }) => {
   assertCan(user, "teams.manage");
-  return json({ team: await createTeam(body.name) }, 201);
+  return json({ team: await createTeam(user, body.name) }, 201);
 });
 ```
 
@@ -4428,19 +5122,19 @@ import { renameTeam } from "@/server/teams/service";
 
 export const PATCH = handler({ params: teamIdParams, body: teamBody }, async ({ user, params, body }) => {
   assertCan(user, "teams.manage");
-  return json({ team: await renameTeam(params.id, body.name) });
+  return json({ team: await renameTeam(user, params.id, body.name) });
 });
 ```
 
 - [ ] **Step 9: Run it to verify it passes**
 
 Run: `pnpm test:integration tests/integration/teams.test.ts`
-Expected: 54 passed.
+Expected: 65 passed.
 
 - [ ] **Step 10: Commit**
 
 ```bash
-git add src/lib/single-line-name.ts src/server/teams/ src/app/api/v1/teams/ tests/integration/teams.test.ts
+git add src/lib/single-line-name.ts src/db/by-name.ts src/server/auth/active-admin.ts src/server/teams/ src/app/api/v1/teams/ tests/integration/teams.test.ts
 git commit -m 'feat(teams): list, create and rename teams'
 ```
 
@@ -4464,9 +5158,9 @@ import { PATCH as patchUser } from "@/app/api/v1/users/[id]/route";
 import { GET as listUsers } from "@/app/api/v1/users/route";
 import { db } from "@/db/client";
 import { session, teams, user } from "@/db/schema";
-import { createTeam } from "@/server/teams/service";
 import { updateUser } from "@/server/users/service";
 import { readUser } from "./helpers/auth-http";
+import { insertTeam } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, loginAs } from "./helpers/users";
 
@@ -4545,7 +5239,7 @@ describe("PATCH /api/v1/me", () => {
 
   it("changes only the name when role, team, active and email are sent with it", async () => {
     const me = await loginAs("member");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const before = await readUser(me.user.id);
 
     const res = await updateOwn(me.headers, {
@@ -4616,6 +5310,11 @@ describe.each(["PATCH /users/[id]", "PATCH /me"] as const)("user name rules on %
     ["a NUL inside the name", "Si\u0000ta", control],
     ["a newline inside the name", "Si\nta", control],
     ["a tab inside the name", "Si\tta", control],
+    ["a line separator inside the name", "Si\u2028ta", control],
+    ["a paragraph separator inside the name", "Si\u2029ta", control],
+    ["a right-to-left override inside the name", "Si\u202eta", control],
+    ["a bidi isolate inside the name", "Si\u2066ta", control],
+    ["a right-to-left mark inside the name", "Si\u200fta", control],
     ["punctuation only", "---", noLetter],
     ["a zero-width space only", "\u200b", noLetter],
   ])("rejects %s with 422", async (_label, name, message) => {
@@ -4655,6 +5354,20 @@ describe("GET /api/v1/users", () => {
     );
   });
 
+  it("sorts names without regard to case, and equal names always the same way", async () => {
+    const me = await loginAs("member", { name: "zoe" });
+    const same = [];
+    for (let i = 0; i < 6; i++) same.push(await createUser({ name: i % 2 ? "Asha" : "asha" }));
+    await createUser({ name: "Émile" });
+    await createUser({ name: "Bina" });
+
+    const res = await call(listUsers, { headers: me.headers });
+
+    const listed = res.body.users as { id: string; name: string }[];
+    expect(listed.slice(0, 6).map((u) => u.id)).toEqual(same.map((u) => u.id).sort());
+    expect(listed.slice(6).map((u) => u.name)).toEqual(["Bina", "Émile", "zoe"]);
+  });
+
   it("rejects an includeInactive value other than true or false", async () => {
     const admin = await loginAs("admin");
     const res = await call(listUsers, { path: "/api/v1/users?includeInactive=yes", headers: admin.headers });
@@ -4669,7 +5382,7 @@ describe("GET /api/v1/users", () => {
 describe("PATCH /api/v1/users/[id]", () => {
   it("lets an admin change role and team", async () => {
     const admin = await loginAs("admin");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const target = await createUser({ role: "front_desk" });
 
     const res = await patch(admin.headers, target.id, { role: "team_lead", teamId: team.id });
@@ -4679,7 +5392,7 @@ describe("PATCH /api/v1/users/[id]", () => {
 
   it("lets an admin change the role of a user who already has a team", async () => {
     const admin = await loginAs("admin");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const target = await createUser({ teamId: team.id });
 
     const res = await patch(admin.headers, target.id, { role: "team_lead" });
@@ -4689,7 +5402,7 @@ describe("PATCH /api/v1/users/[id]", () => {
 
   it("lets an admin clear the team while moving a user to a role without one", async () => {
     const admin = await loginAs("admin");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const target = await createUser({ teamId: team.id });
 
     const res = await patch(admin.headers, target.id, { role: "front_desk", teamId: null });
@@ -4708,7 +5421,7 @@ describe("PATCH /api/v1/users/[id]", () => {
 
   it("refuses to clear a member's team", async () => {
     const admin = await loginAs("admin");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const target = await createUser({ teamId: team.id });
     const res = await patch(admin.headers, target.id, { teamId: null });
     expect(res.status).toBe(422);
@@ -5010,6 +5723,7 @@ The actor must be one of the locked active admins: their session was read before
 
 ```ts
 import { and, asc, eq, isNull } from "drizzle-orm";
+import { byName } from "@/db/by-name";
 import { db } from "@/db/client";
 import { invites, session, user } from "@/db/schema";
 import { roleRequiresTeam, type Role } from "@/lib/roles";
@@ -5029,7 +5743,7 @@ const userColumns = {
 };
 
 export async function listUsers({ includeInactive }: { includeInactive: boolean }) {
-  const query = db.select(userColumns).from(user).orderBy(asc(user.name));
+  const query = db.select(userColumns).from(user).orderBy(byName(user.name), user.id);
   return includeInactive ? query : query.where(eq(user.active, true));
 }
 
@@ -5053,12 +5767,14 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
     // Lock every active admin, in a fixed order and before the target row, so two admins
     // demoting each other at the same moment can neither both succeed nor deadlock. The actor must
     // be one of them: their session was read before the body, which they can hold back.
+    // "no key update", not "update": saving a project makes a foreign key lock on its default assignee
+    // while it holds its editor, and that must not wait for this.
     const activeAdmins = await tx
       .select({ id: user.id })
       .from(user)
       .where(and(eq(user.role, "admin"), eq(user.active, true)))
       .orderBy(asc(user.id))
-      .for("update");
+      .for("no key update");
     if (!activeAdmins.some((admin) => admin.id === actor.id)) {
       throw new ApiError("FORBIDDEN", "You don't have permission to do this");
     }
@@ -5089,7 +5805,7 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
 
     const [updated] = await tx.update(user).set(next).where(eq(user.id, userId)).returning(userColumns);
     // Their unused invites go too: a link they sent themselves could otherwise undo this.
-    // createInvite locks its sender's row, so none can be stored after this commits.
+    // createInvite locks its sender's row (assertStillActiveAdmin), so none can be stored after this commits.
     if (losesAdmin) await tx.delete(invites).where(and(eq(invites.invitedBy, userId), isNull(invites.acceptedAt)));
     // Both directions: a session must not outlive deactivation, nor come back with reactivation.
     if (next.active !== current.active) await tx.delete(session).where(eq(session.userId, userId));
@@ -5152,7 +5868,7 @@ export const PATCH = handler({ body: updateMeBody }, async ({ user, body }) => {
 - [ ] **Step 8: Run it to verify it passes**
 
 Run: `pnpm test:integration tests/integration/users.test.ts`
-Expected: 86 passed.
+Expected: 102 passed.
 
 - [ ] **Step 9: Commit**
 
@@ -5174,15 +5890,15 @@ git commit -m 'feat(users): list and manage users, me endpoint, last-admin guard
 - [ ] **Step 1: Write the failing test `tests/integration/projects.test.ts`**
 
 ```ts
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { PATCH } from "@/app/api/v1/projects/[id]/route";
 import { GET, POST } from "@/app/api/v1/projects/route";
 import { db } from "@/db/client";
 import { projects } from "@/db/schema";
-import { createProject, updateProject } from "@/server/projects/service";
-import { createTeam } from "@/server/teams/service";
+import { updateProject } from "@/server/projects/service";
 import { updateUser } from "@/server/users/service";
+import { insertTeam, waitForBlocked } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, loginAs } from "./helpers/users";
 
@@ -5197,13 +5913,19 @@ const update = (headers: Headers, id: string, body: unknown) =>
 const storedProjects = () => db.select().from(projects);
 const readProject = async (id: string) => (await db.select().from(projects).where(eq(projects.id, id)))[0];
 
-/** A project written through the service, so that it needs no request. */
-const insertProject = (teamId: string, defaultAssigneeId: string | null = null) =>
-  createProject({ name: "Original", clientName: "Original client", teamId, defaultAssigneeId });
+/** A project written straight to the database, so that it needs no admin. */
+async function insertProject(
+  teamId: string,
+  defaultAssigneeId: string | null = null,
+  names = { name: "Original", clientName: "Original client" },
+) {
+  const [project] = await db.insert(projects).values({ ...names, teamId, defaultAssigneeId }).returning();
+  return project;
+}
 
 async function setup() {
   const admin = await loginAs("admin");
-  const team = await createTeam("Development");
+  const team = await insertTeam("Development");
   const dev = await createUser({ role: "member", teamId: team.id, name: "Dev" });
   return { admin, team, dev };
 }
@@ -5332,15 +6054,16 @@ describe("updating a project", () => {
 
   it("leaves the other fields unchanged", async () => {
     const { admin, team, dev } = await setup();
-    const project = await insertProject(team.id, dev.id);
-    const res = await update(admin.headers, project.id, { name: "Renamed" });
+    const { id } = await insertProject(team.id, dev.id);
+    const before = await readProject(id);
+    const res = await update(admin.headers, id, { name: "Renamed" });
     expect(res.status).toBe(200);
-    expect(res.body.project).toEqual({ ...project, name: "Renamed" });
+    expect(await readProject(id)).toEqual({ ...before, name: "Renamed", updatedAt: expect.any(Date) });
   });
 
   it("moves a project to another team", async () => {
     const { admin, team } = await setup();
-    const other = await createTeam("Media");
+    const other = await insertTeam("Media");
     const project = await insertProject(team.id);
     const res = await update(admin.headers, project.id, { teamId: other.id });
     expect(res.status).toBe(200);
@@ -5402,7 +6125,7 @@ describe("default assignee rules", () => {
 
   it("accepts an active user from another team or none", async () => {
     const { admin, team } = await setup();
-    const other = await createTeam("Media");
+    const other = await insertTeam("Media");
     const outsider = await createUser({ role: "member", teamId: other.id });
     const teamless = await createUser({ role: "front_desk" });
 
@@ -5509,15 +6232,9 @@ describe("archive dates", () => {
   });
 
   it("gives simultaneous archive requests one date", async () => {
-    const { team } = await setup();
+    const { admin, team } = await setup();
     const project = await insertProject(team.id);
-    const archive = () => updateProject(project.id, { archived: true });
-    const waitingOnLocks = async () => {
-      const { rows } = await db.execute(
-        sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
-      );
-      return rows.length;
-    };
+    const archive = () => updateProject(admin.user, project.id, { archived: true });
 
     // Holding the row lock keeps both requests in flight together. The pause gives them different
     // clock readings, so two requests that each write their own date cannot agree by chance.
@@ -5526,7 +6243,7 @@ describe("archive dates", () => {
       const first = archive();
       await new Promise((resolve) => setTimeout(resolve, 20));
       const second = archive();
-      await expect.poll(waitingOnLocks).toBe(2);
+      await waitForBlocked(2);
       return [first, second];
     });
 
@@ -5545,7 +6262,7 @@ describe("GET /api/v1/projects", () => {
       ["Acme", "Web"],
       ["Acme", "App"],
     ]) {
-      await createProject({ name, clientName, teamId: team.id, defaultAssigneeId: null });
+      await insertProject(team.id, null, { name, clientName });
     }
 
     const res = await call(GET, { path: "/api/v1/projects?includeArchived=false", headers: admin.headers });
@@ -5555,6 +6272,40 @@ describe("GET /api/v1/projects", () => {
       ["Acme", "Web"],
       ["Beta", "Alpha site"],
     ]);
+  });
+
+  it("sorts without regard to case, and equal names always the same way", async () => {
+    const { admin, team } = await setup();
+    const add = (clientName: string, name: string) => insertProject(team.id, null, { name, clientName });
+    await add("beta", "site");
+    await add("Émile", "site");
+    await add("Acme", "web");
+    await add("acme", "App");
+    const same = [];
+    for (let i = 0; i < 6; i++) same.push(await add("Acme", i % 2 ? "Blog" : "blog"));
+
+    const { body } = await call(GET, { headers: admin.headers });
+
+    const listed = body.projects as { id: string; clientName: string; name: string }[];
+    const label = (p: { clientName: string; name: string }) => `${p.clientName} ${p.name}`;
+    expect(label(listed[0])).toBe("acme App");
+    expect(listed.slice(1, 7).map((p) => p.id)).toEqual(same.map((p) => p.id).sort());
+    expect(listed.slice(7).map(label)).toEqual(["Acme web", "beta site", "Émile site"]);
+  });
+
+  it("returns both active and archived projects with includeArchived=true", async () => {
+    const { admin, team } = await setup();
+    const active = await insertProject(team.id);
+    const archived = await insertProject(team.id);
+    await db.update(projects).set({ archivedAt: new Date() }).where(eq(projects.id, archived.id));
+
+    const all = await call(GET, { path: "/api/v1/projects?includeArchived=true", headers: admin.headers });
+    const ids = all.body.projects.map((p: { id: string }) => p.id);
+    expect(ids).toHaveLength(2);
+    expect(ids).toEqual(expect.arrayContaining([active.id, archived.id]));
+
+    const visible = await call(GET, { headers: admin.headers });
+    expect(visible.body.projects.map((p: { id: string }) => p.id)).toEqual([active.id]);
   });
 
   it("rejects an includeArchived value other than true or false", async () => {
@@ -5617,6 +6368,11 @@ describe.each([
     ["a NUL inside the name", "Ac\u0000me", control],
     ["a newline inside the name", "Ac\nme", control],
     ["a tab inside the name", "Ac\tme", control],
+    ["a line separator inside the name", "Ac\u2028me", control],
+    ["a paragraph separator inside the name", "Ac\u2029me", control],
+    ["a right-to-left override inside the name", "Ac\u202eme", control],
+    ["a bidi isolate inside the name", "Ac\u2066me", control],
+    ["a right-to-left mark inside the name", "Ac\u200fme", control],
     ["punctuation only", "---", noLetter],
     ["a zero-width space only", "\u200b", noLetter],
   ] as const)("rejects %s with 422", async (_label, value, message) => {
@@ -5684,10 +6440,13 @@ export const updateProjectBody = z
 - [ ] **Step 4: Implement `src/server/projects/service.ts`**
 
 ```ts
-import { asc, eq, isNull, sql } from "drizzle-orm";
-import { db } from "@/db/client";
+import { eq, isNull, sql } from "drizzle-orm";
+import { byName } from "@/db/by-name";
+import { type Tx, db } from "@/db/client";
 import { projects, user } from "@/db/schema";
+import { assertStillActiveAdmin } from "@/server/auth/active-admin";
 import { ApiError } from "@/server/http/errors";
+import type { Actor } from "@/server/permissions/permissions";
 import { assertTeamExists } from "@/server/teams/service";
 
 const projectColumns = {
@@ -5699,8 +6458,8 @@ const projectColumns = {
   archivedAt: projects.archivedAt,
 };
 
-async function assertActiveUser(userId: string): Promise<void> {
-  const [row] = await db.select({ active: user.active }).from(user).where(eq(user.id, userId));
+async function assertActiveUser(tx: Tx, userId: string): Promise<void> {
+  const [row] = await tx.select({ active: user.active }).from(user).where(eq(user.id, userId));
   if (!row?.active) {
     throw new ApiError("VALIDATION_FAILED", "Some fields are invalid", {
       issues: [{ path: "defaultAssigneeId", message: "Default assignee must be an active user" }],
@@ -5709,23 +6468,28 @@ async function assertActiveUser(userId: string): Promise<void> {
 }
 
 export async function listProjects({ includeArchived }: { includeArchived: boolean }) {
-  const query = db.select(projectColumns).from(projects).orderBy(asc(projects.clientName), asc(projects.name));
+  const query = db
+    .select(projectColumns)
+    .from(projects)
+    .orderBy(byName(projects.clientName), byName(projects.name), projects.id);
   return includeArchived ? query : query.where(isNull(projects.archivedAt));
 }
 
-export async function createProject(input: {
-  name: string;
-  clientName: string;
-  teamId: string;
-  defaultAssigneeId: string | null;
-}) {
-  await assertTeamExists(input.teamId);
-  if (input.defaultAssigneeId) await assertActiveUser(input.defaultAssigneeId);
-  const [project] = await db.insert(projects).values(input).returning(projectColumns);
-  return project;
+export async function createProject(
+  actor: Actor,
+  input: { name: string; clientName: string; teamId: string; defaultAssigneeId: string | null },
+) {
+  return db.transaction(async (tx) => {
+    await assertStillActiveAdmin(tx, actor.id);
+    await assertTeamExists(input.teamId, tx);
+    if (input.defaultAssigneeId) await assertActiveUser(tx, input.defaultAssigneeId);
+    const [project] = await tx.insert(projects).values(input).returning(projectColumns);
+    return project;
+  });
 }
 
 export async function updateProject(
+  actor: Actor,
   id: string,
   patch: {
     name?: string;
@@ -5736,20 +6500,18 @@ export async function updateProject(
   },
 ) {
   const { archived, ...fields } = patch;
-  if (fields.teamId) await assertTeamExists(fields.teamId);
-  if (fields.defaultAssigneeId) await assertActiveUser(fields.defaultAssigneeId);
-
   // Decided inside the UPDATE, so that archiving again keeps the first date even when two
   // requests arrive at the same moment.
   const archivedAt = archived ? sql`coalesce(${projects.archivedAt}, now())` : null;
   const values = { ...fields, ...(archived === undefined ? {} : { archivedAt }) };
-  const [project] = await db
-    .update(projects)
-    .set(values)
-    .where(eq(projects.id, id))
-    .returning(projectColumns);
-  if (!project) throw new ApiError("NOT_FOUND", "Project not found");
-  return project;
+  return db.transaction(async (tx) => {
+    await assertStillActiveAdmin(tx, actor.id);
+    if (fields.teamId) await assertTeamExists(fields.teamId, tx);
+    if (fields.defaultAssigneeId) await assertActiveUser(tx, fields.defaultAssigneeId);
+    const [project] = await tx.update(projects).set(values).where(eq(projects.id, id)).returning(projectColumns);
+    if (!project) throw new ApiError("NOT_FOUND", "Project not found");
+    return project;
+  });
 }
 ```
 
@@ -5768,7 +6530,7 @@ export const GET = handler({ query: listProjectsQuery }, async ({ user, query })
 
 export const POST = handler({ body: createProjectBody }, async ({ user, body }) => {
   assertCan(user, "projects.manage");
-  return json({ project: await createProject(body) }, 201);
+  return json({ project: await createProject(user, body) }, 201);
 });
 ```
 
@@ -5782,14 +6544,14 @@ import { updateProject } from "@/server/projects/service";
 
 export const PATCH = handler({ params: projectIdParams, body: updateProjectBody }, async ({ user, params, body }) => {
   assertCan(user, "projects.manage");
-  return json({ project: await updateProject(params.id, body) });
+  return json({ project: await updateProject(user, params.id, body) });
 });
 ```
 
 - [ ] **Step 7: Run it to verify it passes**
 
 Run: `pnpm test:integration tests/integration/projects.test.ts`
-Expected: 104 passed.
+Expected: 126 passed.
 
 - [ ] **Step 8: Commit**
 
@@ -5805,7 +6567,7 @@ git commit -m 'feat(projects): client projects with team and default assignee'
 **Files:**
 - Create: `src/server/invites/token.ts`, `src/server/invites/schemas.ts`, `src/server/invites/service.ts`, `src/server/invites/accept-limiter.ts`, `src/app/api/v1/invites/route.ts`, `src/app/api/v1/invites/[id]/route.ts`, `src/app/api/v1/invites/accept/route.ts`
 - Modify: `src/server/http/errors.ts`, `src/server/users/service.ts`
-- Test: `tests/unit/invites/token.test.ts`, `tests/integration/{invites,invite-queue,error-summary}.test.ts`, `tests/unit/http/errors.test.ts`
+- Test: `tests/unit/invites/token.test.ts`, `tests/integration/{invites,invite-queue,error-summary,removed-admin,pool}.test.ts`, `tests/unit/http/errors.test.ts`
 
 The validation rules are in the "Invites" table of the spec.
 
@@ -5952,8 +6714,8 @@ import type { Role } from "@/lib/roles";
 import type { EmailMessage } from "@/server/email/templates";
 import { inviteSchema } from "@/server/invites/schemas";
 import { hashInviteToken } from "@/server/invites/token";
-import { createTeam } from "@/server/teams/service";
 import { updateUser } from "@/server/users/service";
+import { insertTeam, waitForBlocked } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, loginAs, signIn } from "./helpers/users";
 
@@ -6005,31 +6767,20 @@ async function pendingInvite(overrides: { email?: string; role?: Role; teamId?: 
 const expire = (id: string) =>
   db.update(invites).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(invites.id, id));
 
-/** Waits until `count` database connections are blocked on a lock. */
-async function waitForBlocked(count: number) {
-  await expect
-    .poll(async () => {
-      const { rows } = await db.execute(
-        sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
-      );
-      return rows.length;
-    })
-    .toBe(count);
-}
-
 beforeEach(() => {
   vi.mocked(enqueueEmail).mockReset();
   acceptLimiter.reset();
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
 describe("invites API", () => {
   it("admin invites a member, who accepts and can log in with the right role and team", async () => {
     const admin = await loginAs("admin", { name: "Boss" });
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
 
     const created = await invite(admin.headers, { email: "New.Dev@Example.com", role: "member", teamId: team.id });
     expect(created.status).toBe(201);
@@ -6171,7 +6922,7 @@ describe("invite rules", () => {
 
   it.each(["admin", "front_desk"] as const)("accepts the role %s with or without a team", async (role) => {
     const admin = await loginAs("admin");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const without = await invite(admin.headers, { email: "a@x.com", role, teamId: null });
     expect(without.status).toBe(201);
     expect(without.body.invite.teamId).toBeNull();
@@ -6323,6 +7074,11 @@ describe("accept field rules", () => {
       ["a NUL inside the name", "Si\u0000ta"],
       ["a newline inside the name", "Si\nta"],
       ["a tab inside the name", "Si\tta"],
+      ["a line separator inside the name", "Si\u2028ta"],
+      ["a paragraph separator inside the name", "Si\u2029ta"],
+      ["a right-to-left override inside the name", "Si\u202eta"],
+      ["a bidi isolate inside the name", "Si\u2066ta"],
+      ["a right-to-left mark inside the name", "Si\u200fta"],
       ["punctuation only", "---"],
       ["a zero-width space only", "\u200b"],
     ])("rejects %s with 422", async (_label, name) => {
@@ -6331,8 +7087,8 @@ describe("accept field rules", () => {
   });
 
   it("takes role, team and email from the invite, not the request", async () => {
-    const team = await createTeam("Development");
-    const other = await createTeam("Media");
+    const team = await insertTeam("Development");
+    const other = await insertTeam("Media");
     const { token } = await pendingInvite({ role: "member", teamId: team.id });
     const res = await acceptWith(token, { role: "admin", teamId: other.id, email: "evil@x.com", active: false });
     expect(res.status).toBe(201);
@@ -6349,12 +7105,34 @@ describe("accept field rules", () => {
     expect((await accept(body, headers)).status).toBe(429);
     expect((await accept(body, { "x-forwarded-for": "8.8.8.8" })).status).toBe(404);
   });
+
+  it("allows new accepts from the address 15 minutes after the first ones", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const attempt = () =>
+      accept({ token: "x".repeat(43), name: "A", password: PASSWORD }, { "x-forwarded-for": "9.9.9.9" });
+    for (let i = 0; i < 60; i++) await attempt();
+
+    vi.advanceTimersByTime(15 * 60 * 1000 - 1000);
+    expect((await attempt()).status).toBe(429);
+    vi.advanceTimersByTime(1000);
+    expect((await attempt()).status).toBe(404);
+  });
+
+  it("does not count invalid or oversized requests towards the accept limit", async () => {
+    const body = { token: "x".repeat(43), name: "A", password: PASSWORD };
+    const headers = { "x-forwarded-for": "9.9.9.9" };
+    for (let i = 0; i < 61; i++) {
+      expect((await accept({ ...body, password: "short" }, headers)).status).toBe(422);
+      expect((await accept({ ...body, name: "A".repeat(64 * 1024) }, headers)).status).toBe(413);
+    }
+    expect((await accept(body, headers)).status).toBe(404);
+  });
 });
 
 describe("an account that already exists at acceptance", () => {
   it("refuses with 409 and changes nothing when the account appeared after the invite", async () => {
-    const team = await createTeam("Development");
-    const other = await createTeam("Media");
+    const team = await insertTeam("Development");
+    const other = await insertTeam("Media");
     const { token } = await pendingInvite({ role: "admin", teamId: team.id });
     const existing = await createUser({ email: "a@x.com", role: "member", teamId: other.id });
     const before = { users: await usersWithEmail("a@x.com"), accounts: await accountsOf(existing.id) };
@@ -6677,7 +7455,7 @@ describe("invites of an admin who stops being an active admin", () => {
 
   it("deletes nothing when the admin is renamed, moved to a team or sent their current values", async () => {
     const { sender, other } = await twoAdmins();
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     await sendInvite(sender.headers, "a@x.com");
     const before = await storedInvites();
 
@@ -6858,15 +7636,17 @@ A unique violation on the pending invite or on the user email becomes 409. The a
 
 ```ts
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
-import { type DbExecutor, type Tx, db } from "@/db/client";
+import { type DbExecutor, db } from "@/db/client";
 import { isUniqueViolation } from "@/db/errors";
 import { invites, user } from "@/db/schema";
 import { env } from "@/lib/env";
 import type { Role } from "@/lib/roles";
+import { assertStillActiveAdmin } from "@/server/auth/active-admin";
 import type { SessionUser } from "@/server/auth/session";
 import { inviteEmail } from "@/server/email/templates";
 import { ApiError } from "@/server/http/errors";
 import { enqueueEmail } from "@/server/jobs/queue";
+import type { Actor } from "@/server/permissions/permissions";
 import { assertTeamExists } from "@/server/teams/service";
 import { createUserWithPassword } from "@/server/users/credentials";
 import { INVITE_TTL_MS, generateInviteToken, hashInviteToken } from "./token";
@@ -6883,23 +7663,6 @@ function toInviteDto(row: InviteRow, now = new Date()) {
     createdAt: row.createdAt,
     expired: row.expiresAt <= now,
   };
-}
-
-/**
- * The session was read before this transaction, so the sender may have lost admin since. The lock
- * makes updateUser wait for this invite and then delete it, or this wait for updateUser and refuse.
- * It must be the transaction's first lock: taken after an invite row, it can deadlock with updateUser.
- */
-async function assertStillActiveAdmin(tx: Tx, userId: string): Promise<void> {
-  // "share", not "update": one admin's invites need not wait for each other.
-  const [sender] = await tx
-    .select({ role: user.role, active: user.active })
-    .from(user)
-    .where(eq(user.id, userId))
-    .for("share");
-  if (!sender?.active || sender.role !== "admin") {
-    throw new ApiError("FORBIDDEN", "You don't have permission to do this");
-  }
 }
 
 const emailTaken = () => new ApiError("CONFLICT", "A user with this email already exists");
@@ -6956,11 +7719,14 @@ export async function listPendingInvites() {
   return rows.map((r) => toInviteDto(r, now));
 }
 
-export async function revokeInvite(id: string): Promise<void> {
-  const deleted = await db
-    .delete(invites)
-    .where(and(eq(invites.id, id), isNull(invites.acceptedAt)))
-    .returning({ id: invites.id });
+export async function revokeInvite(actor: Actor, id: string): Promise<void> {
+  const deleted = await db.transaction(async (tx) => {
+    await assertStillActiveAdmin(tx, actor.id);
+    return tx
+      .delete(invites)
+      .where(and(eq(invites.id, id), isNull(invites.acceptedAt)))
+      .returning({ id: invites.id });
+  });
   if (deleted.length === 0) throw new ApiError("NOT_FOUND", "Invite not found");
 }
 
@@ -7026,7 +7792,7 @@ import { assertCan } from "@/server/permissions/permissions";
 
 export const DELETE = handler({ params: inviteIdParams }, async ({ user, params }) => {
   assertCan(user, "invites.manage");
-  await revokeInvite(params.id);
+  await revokeInvite(user, params.id);
   return noContent();
 });
 ```
@@ -7221,10 +7987,187 @@ describe("errorSummary of a failed query", () => {
 });
 ```
 
+- [ ] **Step 12c: Write the tests `tests/integration/removed-admin.test.ts` and `tests/integration/pool.test.ts`**
+
+`updateUser` locks the admins with `for no key update`. With `for update`, the deadlock test in the first file fails.
+
+```ts
+import { eq } from "drizzle-orm";
+import { describe, expect, it, vi } from "vitest";
+import { DELETE as deleteInvite } from "@/app/api/v1/invites/[id]/route";
+import { PATCH as patchProject } from "@/app/api/v1/projects/[id]/route";
+import { POST as postProject } from "@/app/api/v1/projects/route";
+import { PATCH as patchTeam } from "@/app/api/v1/teams/[id]/route";
+import { POST as postTeam } from "@/app/api/v1/teams/route";
+import { db } from "@/db/client";
+import { invites, projects, teams, user } from "@/db/schema";
+import { updateProject } from "@/server/projects/service";
+import { updateUser } from "@/server/users/service";
+import { insertTeam, waitForBlocked } from "./helpers/db";
+import { call } from "./helpers/http";
+import { createUser, loginAs } from "./helpers/users";
+
+vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
+
+type Headers = Record<string, string>;
+
+/** One team, one project and one pending invite. */
+async function setup() {
+  const admin = await loginAs("admin");
+  const team = await insertTeam("Development");
+  const [project] = await db.insert(projects).values({ name: "Shop", clientName: "Acme", teamId: team.id }).returning();
+  const [invite] = await db
+    .insert(invites)
+    .values({
+      email: "a@x.com",
+      role: "front_desk",
+      tokenHash: "hash",
+      expiresAt: new Date(Date.now() + 60_000),
+      invitedBy: admin.user.id,
+    })
+    .returning();
+  return { admin, team, project, invite };
+}
+type Ids = { team: { id: string }; project: { id: string }; invite: { id: string } };
+
+const stored = async () => [
+  await db.select().from(teams),
+  await db.select().from(projects),
+  await db.select().from(invites),
+];
+
+const WRITES: [string, (headers: Headers, ids: Ids) => ReturnType<typeof call>][] = [
+  ["creating a team", (headers) => call(postTeam, { method: "POST", headers, body: { name: "Media" } })],
+  [
+    "renaming a team",
+    (headers, { team }) =>
+      call(patchTeam, { method: "PATCH", headers, params: { id: team.id }, body: { name: "Media" } }),
+  ],
+  [
+    "creating a project",
+    (headers, { team }) =>
+      call(postProject, { method: "POST", headers, body: { name: "New", clientName: "Acme", teamId: team.id } }),
+  ],
+  [
+    "editing a project",
+    (headers, { project }) =>
+      call(patchProject, { method: "PATCH", headers, params: { id: project.id }, body: { name: "New" } }),
+  ],
+  [
+    "revoking an invite",
+    (headers, { invite }) => call(deleteInvite, { method: "DELETE", headers, params: { id: invite.id } }),
+  ],
+];
+
+const LOSSES = [
+  ["demoted", { role: "front_desk" as const }],
+  ["deactivated", { active: false }],
+] as const;
+
+describe.each(WRITES)("%s", (_write, send) => {
+  it.each(LOSSES)("is refused when the admin is %s while the request is in flight", async (_label, change) => {
+    const { admin, ...ids } = await setup();
+    const before = await stored();
+
+    // The request reads its session before this commits, and its write comes after.
+    const request = await db.transaction(async (tx) => {
+      await tx.update(user).set(change).where(eq(user.id, admin.user.id));
+      const response = send(admin.headers, ids);
+      await waitForBlocked(1);
+      return { response };
+    });
+
+    expect((await request.response).status).toBe(403);
+    expect(await stored()).toEqual(before);
+  });
+});
+
+it("does not deadlock when a project gets an admin as default assignee during a user change", async () => {
+  const { project } = await setup();
+  // updateUser locks the admins in this order: the assignee first, then the one who edits the project.
+  const [assignee, editor] = [await createUser({ role: "admin" }), await createUser({ role: "admin" })].sort((a, b) =>
+    a.id < b.id ? -1 : 1,
+  );
+  const target = await createUser({ role: "front_desk" });
+
+  const requests = await db.transaction(async (tx) => {
+    await tx.select().from(projects).where(eq(projects.id, project.id)).for("update");
+    const edit = updateProject(editor, project.id, { defaultAssigneeId: assignee.id });
+    await waitForBlocked(1);
+    const change = updateUser(assignee, target.id, { name: "Renamed" });
+    await waitForBlocked(2);
+    return { edit, change };
+  });
+
+  await expect(requests.edit).resolves.toMatchObject({ defaultAssigneeId: assignee.id });
+  await expect(requests.change).resolves.toMatchObject({ name: "Renamed" });
+});
+```
+
+More simultaneous sign-ins, accepts and resets than there are database connections must not wait for each other:
+
+```ts
+import { describe, expect, it, vi } from "vitest";
+import { POST as acceptInvite } from "@/app/api/v1/invites/accept/route";
+import { pool } from "@/db/client";
+import { getAuth } from "@/server/auth/auth";
+import { getSessionUser } from "@/server/auth/session";
+import type { EmailMessage } from "@/server/email/templates";
+import { createInvite } from "@/server/invites/service";
+import { enqueueEmail } from "@/server/jobs/queue";
+import { authPost, requestResetToken } from "./helpers/auth-http";
+import { call } from "./helpers/http";
+import { createUser, loginAs } from "./helpers/users";
+
+vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
+
+// A request that waits for a second connection while it holds one can only get stuck when there are
+// more of them than connections. The pool then gives up after 5 seconds, which shows here as a 500.
+const REQUESTS = pool.options.max * 2 + 5;
+const each = <T>(run: (i: number) => Promise<T>) => Promise.all(Array.from({ length: REQUESTS }, (_, i) => run(i)));
+const allGive = (status: number) => Array(REQUESTS).fill(status);
+
+describe("more simultaneous requests than database connections", () => {
+  it("signs everyone in", async () => {
+    const users = await each(() => createUser());
+    // Checking real passwords takes so long that only a few sign-ins would reach the database at once.
+    const { password } = await getAuth().$context;
+    const verify = vi.spyOn(password, "verify").mockResolvedValue(true);
+    const results = await each((i) => authPost("/sign-in/email", { email: users[i].email, password: users[i].password }));
+    expect(verify).toHaveBeenCalledTimes(REQUESTS);
+    verify.mockRestore();
+    expect(results.map((r) => r.status)).toEqual(allGive(200));
+  });
+
+  it("resets every password", async () => {
+    const users = await each(() => createUser());
+    const tokens: string[] = [];
+    for (const u of users) tokens.push(await requestResetToken(u.email));
+    const results = await each((i) => authPost("/reset-password", { token: tokens[i], newPassword: "a-brand-new-password" }));
+    expect(results.map((r) => r.status)).toEqual(allGive(200));
+  });
+
+  it("accepts every invite", async () => {
+    const { headers } = await loginAs("admin");
+    const admin = (await getSessionUser(new Headers(headers)))!;
+    const tokens: string[] = [];
+    for (let i = 0; i < REQUESTS; i++) {
+      await createInvite(admin, { email: `new${i}@x.com`, role: "admin", teamId: null });
+      const message = vi.mocked(enqueueEmail).mock.lastCall![0] as EmailMessage;
+      tokens.push(message.text.match(/invite\/([\w-]+)/)![1]);
+    }
+    const results = await each((i) =>
+      call(acceptInvite, { method: "POST", body: { token: tokens[i], name: "New", password: "a-long-password" } }),
+    );
+    expect(results.map((r) => r.status)).toEqual(allGive(201));
+  }, 30_000);
+});
+```
+
 - [ ] **Step 13: Commit the API**
 
 ```bash
-git add src/server/invites/ src/app/api/v1/invites/ tests/unit/invites/ tests/integration/invites.test.ts tests/integration/invite-queue.test.ts tests/integration/error-summary.test.ts
+git add src/server/invites/ src/app/api/v1/invites/ tests/unit/invites/ tests/integration/invites.test.ts tests/integration/invite-queue.test.ts tests/integration/error-summary.test.ts tests/integration/removed-admin.test.ts tests/integration/pool.test.ts
 git commit -m 'feat(invites): create, list, revoke and accept email invites'
 ```
 
@@ -7236,7 +8179,7 @@ Deactivating an admin, or changing their role, deletes every invite they sent th
     if (losesAdmin) await tx.delete(invites).where(and(eq(invites.invitedBy, userId), isNull(invites.acceptedAt)));
 ```
 
-`createInvite` locks its sender's row first and refuses with 403 if they are no longer an active admin. The tests are the "invites of an admin who stops being an active admin" block in Step 6.
+`createInvite` locks its sender's row first (`assertStillActiveAdmin`) and refuses with 403 if they are no longer an active admin. The tests are the "invites of an admin who stops being an active admin" block in Step 6.
 
 - [ ] **Step 15: Run everything**
 
@@ -7332,6 +8275,11 @@ describe("create-admin", () => {
       stderr: "",
     });
     await expect(signIn("admin@example.com", PASSWORD)).resolves.toBeTruthy();
+  });
+
+  it("removes the spaces around the name", async () => {
+    expect((await createAdmin({ name: "  Dev Admin  " })).code).toBe(0);
+    expect(await users()).toMatchObject([{ name: "Dev Admin" }]);
   });
 
   it("accepts a name of 80 characters", async () => {
@@ -7588,7 +8536,7 @@ main()
 - [ ] **Step 4: Run it to verify it passes**
 
 Run: `pnpm test:integration tests/integration/create-admin.test.ts`
-Expected: 21 passed.
+Expected: 22 passed.
 
 - [ ] **Step 5: Run it against the dev database**
 
@@ -7716,6 +8664,12 @@ describe("OpenAPI document", () => {
     expect(validated.filter((o) => !o.op.responses[422]).map((o) => o.name)).toEqual([]);
   });
 
+  it("documents 413 wherever a body is read, and nowhere else", () => {
+    const withBody = operations.filter((o) => o.op.requestBody).map((o) => o.name);
+    expect(withBody).toContain("POST /api/v1/invites/accept");
+    expect(operations.filter((o) => o.op.responses[413]).map((o) => o.name)).toEqual(withBody);
+  });
+
   it("documents the cross-site 403 on every state-changing operation", () => {
     const changing = operations.filter((o) => o.method !== "GET");
     expect(changing.filter((o) => !o.op.responses[403]).map((o) => o.name)).toEqual([]);
@@ -7827,6 +8781,7 @@ const errorDescriptions: Record<number, string> = {
   403: "Not allowed (FORBIDDEN)",
   404: "Not found (NOT_FOUND)",
   409: "Conflicts with existing data (CONFLICT)",
+  413: "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
   422: "Invalid input (VALIDATION_FAILED)",
   429: "Too many attempts (RATE_LIMITED)",
   500: "Server error (INTERNAL)",
@@ -7845,7 +8800,7 @@ function responseObject({ description, schema }: ResponseDoc) {
 
 /**
  * Documents one method of a route. `errors` lists what the route itself answers; what `handler()`
- * adds to it is filled in here: 422 for validated input, the cross-site 403 and 500.
+ * adds to it is filled in here: 422 for validated input, 413 for a body, the cross-site 403 and 500.
  */
 export function documentRoute(route: {
   method: Method;
@@ -7867,6 +8822,7 @@ export function documentRoute(route: {
   const changesState = route.method !== "get";
   const statuses = new Set(route.errors);
   if (route.params || route.query || route.body) statuses.add(422);
+  if (route.body) statuses.add(413);
   if (changesState) statuses.add(403);
   if (route.internalError !== false) statuses.add(500);
 
@@ -11019,12 +11975,11 @@ function ProjectRow({ project, teams, people }: { project: Project } & Choices) 
 `tests/integration/page-guards.test.ts`:
 
 ```ts
+import { readdirSync } from "node:fs";
+import path from "node:path";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import ProjectsPage from "@/app/(app)/admin/projects/page";
-import TeamsPage from "@/app/(app)/admin/teams/page";
 import UsersPage from "@/app/(app)/admin/users/page";
-import HomePage from "@/app/(app)/page";
 import { db } from "@/db/client";
 import { invites, user } from "@/db/schema";
 import { requireAdmin, requireUser } from "@/server/auth/guards";
@@ -11042,6 +11997,24 @@ vi.mock("@/server/invites/service", { spy: true });
 vi.mock("@/server/projects/service", { spy: true });
 vi.mock("@/server/teams/service", { spy: true });
 vi.mock("@/server/users/service", { spy: true });
+
+const APP_DIR = path.resolve("src/app");
+
+/** Every page, as its folder inside src/app. */
+const pages = readdirSync(APP_DIR, { recursive: true, encoding: "utf8" })
+  .filter((file) => /^page\.[jt]sx?$/.test(path.basename(file)))
+  .map((file) => path.dirname(file))
+  .sort();
+
+/** Pages that anyone may open. Every other page is tested as one that needs a session. */
+const PUBLIC_PAGES = ["forgot-password", "invite/[token]", "login", "reset-password"];
+const signedInPages = pages.filter((page) => !PUBLIC_PAGES.includes(page));
+const adminPages = signedInPages.filter((page) => page.split("/").includes("admin"));
+
+async function openPage(page: string): Promise<unknown> {
+  const { default: Page } = await import(path.join(APP_DIR, page, "page"));
+  return Page({ params: Promise.resolve({}), searchParams: Promise.resolve({}) });
+}
 
 /** What `redirect` throws: the digest holds the target. */
 const redirectTo = (path: string) => ({ digest: expect.stringContaining(`;${path};`) });
@@ -11071,24 +12044,25 @@ describe("page guards", () => {
 });
 
 describe("signed-in pages", () => {
-  const adminPages = { users: UsersPage, teams: TeamsPage, projects: ProjectsPage };
   const reads = () => [listUsers, listTeams, listProjects, listPendingInvites];
 
   beforeEach(() => vi.clearAllMocks());
 
-  it.each(Object.entries({ home: HomePage, ...adminPages }))(
-    "%s sends a signed-out visitor to login before reading anything",
-    async (_name, Page) => {
-      await expect(Page()).rejects.toMatchObject(redirectTo("/login"));
-      for (const read of reads()) expect(read).not.toHaveBeenCalled();
-    },
-  );
+  it("finds the pages", () => {
+    expect(pages).toEqual(expect.arrayContaining([...PUBLIC_PAGES, "(app)"]));
+    expect(adminPages).toEqual(expect.arrayContaining(["(app)/admin/users"]));
+  });
 
-  it.each(Object.entries(adminPages))("%s sends a member home before reading anything", async (_name, Page) => {
+  it.each(signedInPages)("%s sends a signed-out visitor to login before reading anything", async (page) => {
+    await expect(openPage(page)).rejects.toMatchObject(redirectTo("/login"));
+    for (const read of reads()) expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each(adminPages)("%s sends a member home before reading anything", async (page) => {
     const { headers } = await loginAs("member");
     request.headers = new Headers(headers);
     vi.clearAllMocks();
-    await expect(Page()).rejects.toMatchObject(redirectTo("/"));
+    await expect(openPage(page)).rejects.toMatchObject(redirectTo("/"));
     for (const read of reads()) expect(read).not.toHaveBeenCalled();
   });
 
@@ -11838,7 +12812,7 @@ volumes:
 # It is set when the database is first created; changing it here later does not change the database.
 POSTGRES_PASSWORD=
 
-# The address staff open, with https.
+# The address staff open, with https. The app refuses http here, except for localhost.
 APP_URL=https://board.example.com
 # At least 32 characters. Make one with: openssl rand -base64 48
 BETTER_AUTH_SECRET=
@@ -11895,7 +12869,9 @@ server {
     add_header X-Frame-Options DENY always;
     add_header Referrer-Policy strict-origin-when-cross-origin always;
 
-    client_max_body_size 25m;
+    # Above the app's own 64 KB limit, so that the app gives its JSON answer just above that limit.
+    # The upload route in M3 needs a location of its own with a larger value.
+    client_max_body_size 128k;
 
     # If Cloudflare proxies this site, $remote_addr is Cloudflare's address, so all staff would share
     # one set of sign-in limits. Then uncomment both directives, with one set_real_ip_from line for
@@ -12179,13 +13155,14 @@ Flutter web is not supported: the server sends no CORS headers.
 | 401 | `INVALID_EMAIL_OR_PASSWORD` | Wrong email or password |
 | 401 | `FAILED_TO_CREATE_SESSION` | Right password, but the account is deactivated |
 | 403 | `INVALID_ORIGIN`, `MISSING_OR_NULL_ORIGIN` | A cookie without an `Origin` header, or a foreign `Origin` header |
+| 413 | see below | The body is over 64 KB |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | The body was not sent as JSON |
 | 429 | none | Too many attempts |
 | 500 | do not rely on it | Server error |
 
 **For every 401 at sign-in, show the same message: "Wrong email or password".** Do not depend on `FAILED_TO_CREATE_SESSION`. It may change.
 
-Errors under `/api/auth` look like `{ "message": "...", "code": "..." }`. `code` can be missing. This is not the `/api/v1` format.
+Errors under `/api/auth` look like `{ "message": "...", "code": "..." }`. `code` can be missing. This is not the `/api/v1` format. Only 413 and 500 use the `/api/v1` format there.
 
 ### How long the token works
 
@@ -12289,7 +13266,7 @@ curl -X POST https://test-server.example.com/api/auth/sign-out \
 
 1. `POST /api/auth/request-password-reset` with `{ "email": "...", "redirectTo": "/reset-password" }`.
 2. The answer is 200 whether or not the email has an account.
-3. The user gets an email with a link. It works for 1 hour. The new password is entered on the web page.
+3. The user gets an email with a link. It works for 1 hour. The new password is entered on the web page. After that, the user's other reset links stop working.
 
 **Always send `redirectTo`, with exactly this value.** Without it the answer is still 200, but the link in the email does not work.
 
@@ -12300,7 +13277,7 @@ An invite email links to the web page `/invite/<token>`. The link works for 7 da
 1. `POST /api/v1/invites/accept` with `{ "token": "<token>", "name": "...", "password": "..." }`.
 2. On 201, sign in with the email from the response and the new password.
 
-Errors: 404 (link wrong, used or expired), 409 (the email already has an account), 422 (bad fields), 429 (too many attempts).
+Errors: 404 (link wrong, used or expired), 409 (the email already has an account), 413 (body over 64 KB), 422 (bad fields), 429 (too many attempts).
 
 ## Errors under `/api/v1`
 
@@ -12314,13 +13291,12 @@ Errors: 404 (link wrong, used or expired), 409 (the email already has an account
 | 403 | `FORBIDDEN` | Signed in but not allowed. Also a request with a foreign `Origin` header and no bearer token |
 | 404 | `NOT_FOUND` | It does not exist |
 | 409 | `CONFLICT` | It clashes with existing data, for example a team name that is taken |
+| 413 | `PAYLOAD_TOO_LARGE` | The body is over 64 KB |
 | 422 | `VALIDATION_FAILED` | Bad input |
 | 429 | `RATE_LIMITED` | Too many attempts. Only `invites/accept` does this |
 | 500 | `INTERNAL` | Server error |
 
 For 422, `details.issues` is usually a list of `{ "path": "...", "message": "..." }`. `path` is the field name, or `""` for the whole body. `details` is empty when the body is not JSON, and when admins try to change their own role or deactivate themselves. Then show `message`.
-
-The code `PAYLOAD_TOO_LARGE` (413) is in the contract, but no endpoint returns it yet.
 
 **The body is not always JSON.** An unknown path gives an HTML 404 page, a wrong method gives an empty 405, and the proxy in front of the server can send HTML errors. Check the status first.
 
@@ -12332,17 +13308,19 @@ No response has a `Retry-After` header.
 
 | Call | Limit | 429 response |
 |---|---|---|
-| Sign-in, per email | 10 attempts in 15 minutes. A successful sign-in or password reset clears the count | `message` only |
+| Sign-in, per email and IP address | 10 failures in 15 minutes. A successful sign-in or password reset from that address clears the count | `message` only |
+| Sign-in, per email from all addresses | 50 failures in 15 minutes. A password reset clears the count | `message` only |
 | Sign-in, per IP address | 30 requests. The count clears after 60 seconds without one | `message`, and an `X-Retry-After` header (seconds) |
-| Password reset request, per email | 3 in 15 minutes | `message` only |
+| Password reset request, per email and IP address | 3 in 15 minutes | `message` only |
+| Password reset request, per email from all addresses | 10 in 15 minutes | `message` only |
 | Password reset request, per IP address | 10 requests. The count clears after 5 minutes without one | `message`, and an `X-Retry-After` header |
 | `invites/accept`, per IP address | 60 in 15 minutes | `/api/v1` format with `details.retryAfterSeconds` |
 
-The other `/api/auth` calls have higher limits per IP address. People in one office can share one IP address.
+The other `/api/auth` calls have higher limits per IP address. People in one office can share one IP address. An IPv6 address counts as its /64 network.
 
 ## Field rules
 
-**Names** (user, team, project, client): spaces at both ends are removed. One line, no tabs or other control characters, at least one letter or number. Any language is fine.
+**Names** (user, team, project, client): spaces at both ends are removed. One line, no tabs or other control characters (this includes U+2028, U+2029 and the characters that change the text direction, such as U+202E and U+200F), at least one letter or number. Any language is fine.
 
 | Field | Maximum length |
 |---|---|
@@ -12385,7 +13363,7 @@ Lengths count like Dart's `String.length`.
 | `DELETE /api/v1/invites/{id}` | admin |
 | `POST /api/v1/invites/accept` | public |
 
-Lists return everything. There are no pages yet.
+Lists return everything. There are no pages yet. Users, teams and projects are sorted by name without regard to upper and lower case, projects by client name first.
 
 Boards and cards come in M2 and M3. Live events and push notifications come in M4.
 
