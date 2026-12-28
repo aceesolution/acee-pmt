@@ -2,6 +2,7 @@ import "dotenv/config";
 import { createSmtpMailer } from "@/server/email/mailer";
 import { getBoss, stopBoss } from "@/server/jobs/boss";
 import { startEmailWorker } from "@/server/jobs/email-worker";
+import { errorSummary } from "@/server/jobs/error-summary";
 import { createShutdown } from "./shutdown";
 
 async function main() {
@@ -15,6 +16,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(err);
+  console.error("worker failed to start", errorSummary(err));
   process.exit(1);
 });
