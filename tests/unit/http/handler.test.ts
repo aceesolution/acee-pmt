@@ -140,11 +140,17 @@ describe("handler", () => {
     expect(res.status).toBe(404);
   });
 
-  it("blocks cookie-authenticated mutations from another origin", async () => {
+  it.each(["POST", "PATCH", "PUT", "DELETE"])("blocks a cookie-authenticated %s from another origin", async (method) => {
     vi.mocked(getSessionUser).mockResolvedValue(member);
-    const route = handler({ body: z.object({}) }, async () => json({}));
-    const res = await route(post({}, { origin: "https://evil.example" }), ctx());
-    expect(res.status).toBe(403);
+    const run = vi.fn(async () => json({}));
+    const send = (origin: string) =>
+      handler({}, run)(new Request("http://localhost:3000/api/v1/x", { method, headers: { origin } }), ctx());
+
+    expect((await send("https://evil.example")).status).toBe(403);
+    expect(run).not.toHaveBeenCalled();
+
+    expect((await send("http://localhost:3000")).status).toBe(200);
+    expect(run).toHaveBeenCalledOnce();
   });
 
   it("allows same-origin and bearer-authenticated mutations", async () => {
