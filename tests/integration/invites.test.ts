@@ -7,8 +7,8 @@ import type { Role } from "@/lib/roles";
 import type { EmailMessage } from "@/server/email/templates";
 import { inviteSchema } from "@/server/invites/schemas";
 import { hashInviteToken } from "@/server/invites/token";
-import { createTeam } from "@/server/teams/service";
 import { updateUser } from "@/server/users/service";
+import { insertTeam, waitForBlocked } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, loginAs, signIn } from "./helpers/users";
 
@@ -60,18 +60,6 @@ async function pendingInvite(overrides: { email?: string; role?: Role; teamId?: 
 const expire = (id: string) =>
   db.update(invites).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(invites.id, id));
 
-/** Waits until `count` database connections are blocked on a lock. */
-async function waitForBlocked(count: number) {
-  await expect
-    .poll(async () => {
-      const { rows } = await db.execute(
-        sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
-      );
-      return rows.length;
-    })
-    .toBe(count);
-}
-
 beforeEach(() => {
   vi.mocked(enqueueEmail).mockReset();
   acceptLimiter.reset();
@@ -84,7 +72,7 @@ afterEach(() => {
 describe("invites API", () => {
   it("admin invites a member, who accepts and can log in with the right role and team", async () => {
     const admin = await loginAs("admin", { name: "Boss" });
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
 
     const created = await invite(admin.headers, { email: "New.Dev@Example.com", role: "member", teamId: team.id });
     expect(created.status).toBe(201);
@@ -226,7 +214,7 @@ describe("invite rules", () => {
 
   it.each(["admin", "front_desk"] as const)("accepts the role %s with or without a team", async (role) => {
     const admin = await loginAs("admin");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const without = await invite(admin.headers, { email: "a@x.com", role, teamId: null });
     expect(without.status).toBe(201);
     expect(without.body.invite.teamId).toBeNull();
@@ -391,8 +379,8 @@ describe("accept field rules", () => {
   });
 
   it("takes role, team and email from the invite, not the request", async () => {
-    const team = await createTeam("Development");
-    const other = await createTeam("Media");
+    const team = await insertTeam("Development");
+    const other = await insertTeam("Media");
     const { token } = await pendingInvite({ role: "member", teamId: team.id });
     const res = await acceptWith(token, { role: "admin", teamId: other.id, email: "evil@x.com", active: false });
     expect(res.status).toBe(201);
@@ -423,8 +411,8 @@ describe("accept field rules", () => {
 
 describe("an account that already exists at acceptance", () => {
   it("refuses with 409 and changes nothing when the account appeared after the invite", async () => {
-    const team = await createTeam("Development");
-    const other = await createTeam("Media");
+    const team = await insertTeam("Development");
+    const other = await insertTeam("Media");
     const { token } = await pendingInvite({ role: "admin", teamId: team.id });
     const existing = await createUser({ email: "a@x.com", role: "member", teamId: other.id });
     const before = { users: await usersWithEmail("a@x.com"), accounts: await accountsOf(existing.id) };
@@ -747,7 +735,7 @@ describe("invites of an admin who stops being an active admin", () => {
 
   it("deletes nothing when the admin is renamed, moved to a team or sent their current values", async () => {
     const { sender, other } = await twoAdmins();
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     await sendInvite(sender.headers, "a@x.com");
     const before = await storedInvites();
 

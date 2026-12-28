@@ -1,12 +1,12 @@
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { PATCH } from "@/app/api/v1/projects/[id]/route";
 import { GET, POST } from "@/app/api/v1/projects/route";
 import { db } from "@/db/client";
 import { projects } from "@/db/schema";
-import { createProject, updateProject } from "@/server/projects/service";
-import { createTeam } from "@/server/teams/service";
+import { updateProject } from "@/server/projects/service";
 import { updateUser } from "@/server/users/service";
+import { insertTeam, waitForBlocked } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, loginAs } from "./helpers/users";
 
@@ -21,13 +21,19 @@ const update = (headers: Headers, id: string, body: unknown) =>
 const storedProjects = () => db.select().from(projects);
 const readProject = async (id: string) => (await db.select().from(projects).where(eq(projects.id, id)))[0];
 
-/** A project written through the service, so that it needs no request. */
-const insertProject = (teamId: string, defaultAssigneeId: string | null = null) =>
-  createProject({ name: "Original", clientName: "Original client", teamId, defaultAssigneeId });
+/** A project written straight to the database, so that it needs no admin. */
+async function insertProject(
+  teamId: string,
+  defaultAssigneeId: string | null = null,
+  names = { name: "Original", clientName: "Original client" },
+) {
+  const [project] = await db.insert(projects).values({ ...names, teamId, defaultAssigneeId }).returning();
+  return project;
+}
 
 async function setup() {
   const admin = await loginAs("admin");
-  const team = await createTeam("Development");
+  const team = await insertTeam("Development");
   const dev = await createUser({ role: "member", teamId: team.id, name: "Dev" });
   return { admin, team, dev };
 }
@@ -156,15 +162,16 @@ describe("updating a project", () => {
 
   it("leaves the other fields unchanged", async () => {
     const { admin, team, dev } = await setup();
-    const project = await insertProject(team.id, dev.id);
-    const res = await update(admin.headers, project.id, { name: "Renamed" });
+    const { id } = await insertProject(team.id, dev.id);
+    const before = await readProject(id);
+    const res = await update(admin.headers, id, { name: "Renamed" });
     expect(res.status).toBe(200);
-    expect(res.body.project).toEqual({ ...project, name: "Renamed" });
+    expect(await readProject(id)).toEqual({ ...before, name: "Renamed", updatedAt: expect.any(Date) });
   });
 
   it("moves a project to another team", async () => {
     const { admin, team } = await setup();
-    const other = await createTeam("Media");
+    const other = await insertTeam("Media");
     const project = await insertProject(team.id);
     const res = await update(admin.headers, project.id, { teamId: other.id });
     expect(res.status).toBe(200);
@@ -226,7 +233,7 @@ describe("default assignee rules", () => {
 
   it("accepts an active user from another team or none", async () => {
     const { admin, team } = await setup();
-    const other = await createTeam("Media");
+    const other = await insertTeam("Media");
     const outsider = await createUser({ role: "member", teamId: other.id });
     const teamless = await createUser({ role: "front_desk" });
 
@@ -333,15 +340,9 @@ describe("archive dates", () => {
   });
 
   it("gives simultaneous archive requests one date", async () => {
-    const { team } = await setup();
+    const { admin, team } = await setup();
     const project = await insertProject(team.id);
-    const archive = () => updateProject(project.id, { archived: true });
-    const waitingOnLocks = async () => {
-      const { rows } = await db.execute(
-        sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
-      );
-      return rows.length;
-    };
+    const archive = () => updateProject(admin.user, project.id, { archived: true });
 
     // Holding the row lock keeps both requests in flight together. The pause gives them different
     // clock readings, so two requests that each write their own date cannot agree by chance.
@@ -350,7 +351,7 @@ describe("archive dates", () => {
       const first = archive();
       await new Promise((resolve) => setTimeout(resolve, 20));
       const second = archive();
-      await expect.poll(waitingOnLocks).toBe(2);
+      await waitForBlocked(2);
       return [first, second];
     });
 
@@ -369,7 +370,7 @@ describe("GET /api/v1/projects", () => {
       ["Acme", "Web"],
       ["Acme", "App"],
     ]) {
-      await createProject({ name, clientName, teamId: team.id, defaultAssigneeId: null });
+      await insertProject(team.id, null, { name, clientName });
     }
 
     const res = await call(GET, { path: "/api/v1/projects?includeArchived=false", headers: admin.headers });
@@ -383,8 +384,7 @@ describe("GET /api/v1/projects", () => {
 
   it("sorts without regard to case, and equal names always the same way", async () => {
     const { admin, team } = await setup();
-    const add = (clientName: string, name: string) =>
-      createProject({ name, clientName, teamId: team.id, defaultAssigneeId: null });
+    const add = (clientName: string, name: string) => insertProject(team.id, null, { name, clientName });
     await add("beta", "site");
     await add("Émile", "site");
     await add("Acme", "web");
@@ -405,7 +405,7 @@ describe("GET /api/v1/projects", () => {
     const { admin, team } = await setup();
     const active = await insertProject(team.id);
     const archived = await insertProject(team.id);
-    await updateProject(archived.id, { archived: true });
+    await db.update(projects).set({ archivedAt: new Date() }).where(eq(projects.id, archived.id));
 
     const all = await call(GET, { path: "/api/v1/projects?includeArchived=true", headers: admin.headers });
     const ids = all.body.projects.map((p: { id: string }) => p.id);

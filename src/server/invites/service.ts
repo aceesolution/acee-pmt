@@ -1,13 +1,15 @@
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
-import { type DbExecutor, type Tx, db } from "@/db/client";
+import { type DbExecutor, db } from "@/db/client";
 import { isUniqueViolation } from "@/db/errors";
 import { invites, user } from "@/db/schema";
 import { env } from "@/lib/env";
 import type { Role } from "@/lib/roles";
+import { assertStillActiveAdmin } from "@/server/auth/active-admin";
 import type { SessionUser } from "@/server/auth/session";
 import { inviteEmail } from "@/server/email/templates";
 import { ApiError } from "@/server/http/errors";
 import { enqueueEmail } from "@/server/jobs/queue";
+import type { Actor } from "@/server/permissions/permissions";
 import { assertTeamExists } from "@/server/teams/service";
 import { createUserWithPassword } from "@/server/users/credentials";
 import { INVITE_TTL_MS, generateInviteToken, hashInviteToken } from "./token";
@@ -24,23 +26,6 @@ function toInviteDto(row: InviteRow, now = new Date()) {
     createdAt: row.createdAt,
     expired: row.expiresAt <= now,
   };
-}
-
-/**
- * The session was read before this transaction, so the sender may have lost admin since. The lock
- * makes updateUser wait for this invite and then delete it, or this wait for updateUser and refuse.
- * It must be the transaction's first lock: taken after an invite row, it can deadlock with updateUser.
- */
-async function assertStillActiveAdmin(tx: Tx, userId: string): Promise<void> {
-  // "share", not "update": one admin's invites need not wait for each other.
-  const [sender] = await tx
-    .select({ role: user.role, active: user.active })
-    .from(user)
-    .where(eq(user.id, userId))
-    .for("share");
-  if (!sender?.active || sender.role !== "admin") {
-    throw new ApiError("FORBIDDEN", "You don't have permission to do this");
-  }
 }
 
 const emailTaken = () => new ApiError("CONFLICT", "A user with this email already exists");
@@ -97,11 +82,14 @@ export async function listPendingInvites() {
   return rows.map((r) => toInviteDto(r, now));
 }
 
-export async function revokeInvite(id: string): Promise<void> {
-  const deleted = await db
-    .delete(invites)
-    .where(and(eq(invites.id, id), isNull(invites.acceptedAt)))
-    .returning({ id: invites.id });
+export async function revokeInvite(actor: Actor, id: string): Promise<void> {
+  const deleted = await db.transaction(async (tx) => {
+    await assertStillActiveAdmin(tx, actor.id);
+    return tx
+      .delete(invites)
+      .where(and(eq(invites.id, id), isNull(invites.acceptedAt)))
+      .returning({ id: invites.id });
+  });
   if (deleted.length === 0) throw new ApiError("NOT_FOUND", "Invite not found");
 }
 

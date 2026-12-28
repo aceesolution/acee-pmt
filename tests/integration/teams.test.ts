@@ -4,6 +4,7 @@ import { PATCH } from "@/app/api/v1/teams/[id]/route";
 import { GET, POST } from "@/app/api/v1/teams/route";
 import { db } from "@/db/client";
 import { teams } from "@/db/schema";
+import { insertTeam } from "./helpers/db";
 import { call } from "./helpers/http";
 import { loginAs } from "./helpers/users";
 
@@ -14,11 +15,6 @@ type Headers = Record<string, string>;
 const create = (headers: Headers, body: unknown) => call(POST, { method: "POST", headers, body });
 const rename = (headers: Headers, id: string, body: unknown) =>
   call(PATCH, { method: "PATCH", headers, params: { id }, body });
-
-async function insertTeam(name: string) {
-  const [team] = await db.insert(teams).values({ name }).returning();
-  return team;
-}
 
 const storedNames = async () => (await db.select().from(teams)).map((t) => t.name).sort();
 

@@ -5,6 +5,6 @@ import { assertCan } from "@/server/permissions/permissions";
 
 export const DELETE = handler({ params: inviteIdParams }, async ({ user, params }) => {
   assertCan(user, "invites.manage");
-  await revokeInvite(params.id);
+  await revokeInvite(user, params.id);
   return noContent();
 });

@@ -1,5 +1,7 @@
 import { sql } from "drizzle-orm";
+import { expect } from "vitest";
 import { db, pool } from "@/db/client";
+import { teams } from "@/db/schema";
 import { TEST_DATABASE_NAME } from "./test-database";
 
 /**
@@ -39,4 +41,22 @@ export async function whileWritesFail<T>(table: "sessions" | "accounts", operati
   } finally {
     await db.execute(sql`drop function test_reject_write() cascade`);
   }
+}
+
+/** Waits until `count` database connections are blocked on a lock. */
+export async function waitForBlocked(count: number) {
+  await expect
+    .poll(async () => {
+      const { rows } = await db.execute(
+        sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+      );
+      return rows.length;
+    })
+    .toBe(count);
+}
+
+/** A team written straight to the database, so that it needs no admin. */
+export async function insertTeam(name: string) {
+  const [team] = await db.insert(teams).values({ name }).returning();
+  return team;
 }

@@ -5,5 +5,5 @@ import { updateProject } from "@/server/projects/service";
 
 export const PATCH = handler({ params: projectIdParams, body: updateProjectBody }, async ({ user, params, body }) => {
   assertCan(user, "projects.manage");
-  return json({ project: await updateProject(params.id, body) });
+  return json({ project: await updateProject(user, params.id, body) });
 });

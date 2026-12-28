@@ -10,5 +10,5 @@ export const GET = handler({}, async ({ user }) => {
 
 export const POST = handler({ body: teamBody }, async ({ user, body }) => {
   assertCan(user, "teams.manage");
-  return json({ team: await createTeam(body.name) }, 201);
+  return json({ team: await createTeam(user, body.name) }, 201);
 });

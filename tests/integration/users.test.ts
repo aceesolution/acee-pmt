@@ -5,9 +5,9 @@ import { PATCH as patchUser } from "@/app/api/v1/users/[id]/route";
 import { GET as listUsers } from "@/app/api/v1/users/route";
 import { db } from "@/db/client";
 import { session, teams, user } from "@/db/schema";
-import { createTeam } from "@/server/teams/service";
 import { updateUser } from "@/server/users/service";
 import { readUser } from "./helpers/auth-http";
+import { insertTeam } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, loginAs } from "./helpers/users";
 
@@ -86,7 +86,7 @@ describe("PATCH /api/v1/me", () => {
 
   it("changes only the name when role, team, active and email are sent with it", async () => {
     const me = await loginAs("member");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const before = await readUser(me.user.id);
 
     const res = await updateOwn(me.headers, {
@@ -229,7 +229,7 @@ describe("GET /api/v1/users", () => {
 describe("PATCH /api/v1/users/[id]", () => {
   it("lets an admin change role and team", async () => {
     const admin = await loginAs("admin");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const target = await createUser({ role: "front_desk" });
 
     const res = await patch(admin.headers, target.id, { role: "team_lead", teamId: team.id });
@@ -239,7 +239,7 @@ describe("PATCH /api/v1/users/[id]", () => {
 
   it("lets an admin change the role of a user who already has a team", async () => {
     const admin = await loginAs("admin");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const target = await createUser({ teamId: team.id });
 
     const res = await patch(admin.headers, target.id, { role: "team_lead" });
@@ -249,7 +249,7 @@ describe("PATCH /api/v1/users/[id]", () => {
 
   it("lets an admin clear the team while moving a user to a role without one", async () => {
     const admin = await loginAs("admin");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const target = await createUser({ teamId: team.id });
 
     const res = await patch(admin.headers, target.id, { role: "front_desk", teamId: null });
@@ -268,7 +268,7 @@ describe("PATCH /api/v1/users/[id]", () => {
 
   it("refuses to clear a member's team", async () => {
     const admin = await loginAs("admin");
-    const team = await createTeam("Development");
+    const team = await insertTeam("Development");
     const target = await createUser({ teamId: team.id });
     const res = await patch(admin.headers, target.id, { teamId: null });
     expect(res.status).toBe(422);

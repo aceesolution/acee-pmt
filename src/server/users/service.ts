@@ -43,12 +43,14 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
     // Lock every active admin, in a fixed order and before the target row, so two admins
     // demoting each other at the same moment can neither both succeed nor deadlock. The actor must
     // be one of them: their session was read before the body, which they can hold back.
+    // "no key update", not "update": saving a project makes a foreign key lock on its default assignee
+    // while it holds its editor, and that must not wait for this.
     const activeAdmins = await tx
       .select({ id: user.id })
       .from(user)
       .where(and(eq(user.role, "admin"), eq(user.active, true)))
       .orderBy(asc(user.id))
-      .for("update");
+      .for("no key update");
     if (!activeAdmins.some((admin) => admin.id === actor.id)) {
       throw new ApiError("FORBIDDEN", "You don't have permission to do this");
     }
@@ -79,7 +81,7 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
 
     const [updated] = await tx.update(user).set(next).where(eq(user.id, userId)).returning(userColumns);
     // Their unused invites go too: a link they sent themselves could otherwise undo this.
-    // createInvite locks its sender's row, so none can be stored after this commits.
+    // createInvite locks its sender's row (assertStillActiveAdmin), so none can be stored after this commits.
     if (losesAdmin) await tx.delete(invites).where(and(eq(invites.invitedBy, userId), isNull(invites.acceptedAt)));
     // Both directions: a session must not outlive deactivation, nor come back with reactivation.
     if (next.active !== current.active) await tx.delete(session).where(eq(session.userId, userId));

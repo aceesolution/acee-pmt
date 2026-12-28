@@ -5,5 +5,5 @@ import { renameTeam } from "@/server/teams/service";
 
 export const PATCH = handler({ params: teamIdParams, body: teamBody }, async ({ user, params, body }) => {
   assertCan(user, "teams.manage");
-  return json({ team: await renameTeam(params.id, body.name) });
+  return json({ team: await renameTeam(user, params.id, body.name) });
 });

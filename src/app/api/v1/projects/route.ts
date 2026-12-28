@@ -10,5 +10,5 @@ export const GET = handler({ query: listProjectsQuery }, async ({ user, query })
 
 export const POST = handler({ body: createProjectBody }, async ({ user, body }) => {
   assertCan(user, "projects.manage");
-  return json({ project: await createProject(body) }, 201);
+  return json({ project: await createProject(user, body) }, 201);
 });
