@@ -45,7 +45,7 @@ function CreateTeam() {
         <div className="min-w-0 flex-1 basis-56">
           <Field label="New team name" name="name" required value={name} onChange={(e) => setName(e.target.value)} />
         </div>
-        <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+        <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
           Create team
         </button>
       </div>
@@ -96,7 +96,7 @@ function TeamRow({ team }: { team: Team }) {
             />
           </div>
           <div className="flex gap-2">
-            <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+            <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
               Save
             </button>
             <button

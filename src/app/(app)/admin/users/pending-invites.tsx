@@ -1,5 +1,6 @@
 "use client";
 
+import { useRef } from "react";
 import { ErrorText, panelClass, secondaryButtonClass } from "@/components/ui";
 import { api } from "@/lib/api-client";
 import { type Role, roleLabels } from "@/lib/roles";
@@ -15,16 +16,20 @@ type Invite = {
 };
 
 export function PendingInvites({ invites }: { invites: Invite[] }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+
   return (
     <section className="space-y-3">
-      <h2 className="text-lg font-bold">Pending invites</h2>
+      <h2 ref={heading} tabIndex={-1} className="text-lg font-bold">
+        Pending invites
+      </h2>
       {invites.length === 0 ? (
         <p className="text-sm text-muted">No pending invites.</p>
       ) : (
         <>
           <ul className={`${panelClass} divide-y divide-line`}>
             {invites.map((invite) => (
-              <InviteRow key={invite.id} invite={invite} />
+              <InviteRow key={invite.id} invite={invite} onRevoked={() => heading.current?.focus()} />
             ))}
           </ul>
           <p className="text-sm text-muted">To resend an invite, invite the same email again.</p>
@@ -34,7 +39,8 @@ export function PendingInvites({ invites }: { invites: Invite[] }) {
   );
 }
 
-function InviteRow({ invite }: { invite: Invite }) {
+/** `onRevoked` takes the focus, which would be lost with the row. */
+function InviteRow({ invite, onRevoked }: { invite: Invite; onRevoked: () => void }) {
   const { run, pending, error } = useAction();
 
   return (
@@ -51,10 +57,12 @@ function InviteRow({ invite }: { invite: Invite }) {
         </p>
         <button
           type="button"
-          disabled={pending}
+          aria-disabled={pending}
           className={secondaryButtonClass}
           aria-label={`Revoke invite for ${invite.email}`}
-          onClick={() => run(() => api(`/invites/${invite.id}`, { method: "DELETE" }), `Invite for ${invite.email} revoked`)}
+          onClick={() =>
+            run(() => api(`/invites/${invite.id}`, { method: "DELETE" }), `Invite for ${invite.email} revoked`, onRevoked)
+          }
         >
           Revoke
         </button>

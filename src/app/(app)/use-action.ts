@@ -7,7 +7,8 @@ import { useAnnounce } from "./announcer";
 
 /**
  * One change sent to the API from a signed-in page. `pending` lasts until the page shows the result,
- * so the same thing cannot be sent twice.
+ * and `run` does nothing until then, so the same thing cannot be sent twice. Mark the button that
+ * calls it `aria-disabled` while pending: a `disabled` button would lose the focus.
  */
 export function useAction() {
   const router = useRouter();
@@ -16,13 +17,14 @@ export function useAction() {
   const [refreshing, startRefresh] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const busy = useRef(false);
+  const pending = sending || refreshing;
 
   /**
    * `onSuccess` is applied together with the refreshed data, so use it to close what shows the old
    * values. Clear a form inside `action` instead, before more can be typed into it.
    */
   async function run(action: () => Promise<unknown>, success: string, onSuccess?: () => void) {
-    if (busy.current) return;
+    if (busy.current || pending) return;
     busy.current = true;
     setSending(true);
     setError(null);

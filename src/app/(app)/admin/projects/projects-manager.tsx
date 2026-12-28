@@ -179,7 +179,7 @@ function ProjectRow({ project, teams, people }: { project: Project } & Choices) 
             />
           </div>
           <div className="flex gap-2">
-            <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+            <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
               Save
             </button>
             <button
@@ -233,7 +233,7 @@ function ProjectRow({ project, teams, people }: { project: Project } & Choices) 
             </button>
             <button
               type="button"
-              disabled={pending}
+              aria-disabled={pending}
               className={`${secondaryButtonClass} min-w-20`}
               aria-label={`${project.archived ? "Restore" : "Archive"} ${project.name}`}
               onClick={() =>

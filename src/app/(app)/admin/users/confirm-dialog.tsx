@@ -52,7 +52,7 @@ export function ConfirmDialog({ confirmation, pending, error, onConfirm, onCance
           <button type="button" disabled={pending} className={`${secondaryButtonClass} min-h-11`} onClick={onCancel}>
             Cancel
           </button>
-          <button type="button" disabled={pending} aria-busy={pending} className={buttonClass} onClick={onConfirm}>
+          <button type="button" aria-disabled={pending} aria-busy={pending} className={buttonClass} onClick={onConfirm}>
             {confirmation.confirmLabel}
           </button>
         </div>

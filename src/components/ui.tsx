@@ -3,10 +3,10 @@
 import { useId } from "react";
 
 const focusRing = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink";
-const controlBase = `inline-flex items-center justify-center gap-2 rounded-lg font-semibold disabled:cursor-default disabled:opacity-60 ${focusRing}`;
+const controlBase = `inline-flex items-center justify-center gap-2 rounded-lg font-semibold disabled:cursor-default disabled:opacity-60 aria-disabled:cursor-default aria-disabled:opacity-60 ${focusRing}`;
 
-export const buttonClass = `${controlBase} min-h-11 bg-ink px-4 py-2 text-base text-card enabled:hover:bg-ink-hover enabled:active:translate-y-px`;
-export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm pointer-coarse:min-h-11 enabled:hover:bg-board enabled:active:translate-y-px`;
+export const buttonClass = `${controlBase} min-h-11 bg-ink px-4 py-2 text-base text-card not-aria-disabled:enabled:hover:bg-ink-hover not-aria-disabled:enabled:active:translate-y-px`;
+export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm pointer-coarse:min-h-11 not-aria-disabled:enabled:hover:bg-board not-aria-disabled:enabled:active:translate-y-px`;
 export const linkClass = `rounded-sm font-semibold underline decoration-line-strong underline-offset-4 hover:decoration-ink active:text-muted ${focusRing}`;
 export const panelClass = "rounded-xl border border-line bg-card";
 // 16px text, so that iOS does not zoom in on focus.

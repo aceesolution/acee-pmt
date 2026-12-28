@@ -64,7 +64,7 @@ export function InviteForm({ teams }: { teams: { id: string; name: string }[] })
             </option>
           ))}
         </SelectField>
-        <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+        <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
           Send invite
         </button>
       </div>

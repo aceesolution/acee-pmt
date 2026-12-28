@@ -237,7 +237,7 @@ function EditUser({ original, teams, isSelf, pending, error, onSave, onCancel }:
           ))}
         </SelectField>
         <div className="flex gap-2">
-          <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+          <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
             Save
           </button>
           <button type="button" disabled={pending} className={`${secondaryButtonClass} min-h-11`} onClick={onCancel}>
