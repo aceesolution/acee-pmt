@@ -24,9 +24,6 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
       headers: hasBody ? { "content-type": "application/json" } : undefined,
       body: hasBody ? JSON.stringify(init.body) : undefined,
       credentials: "same-origin",
-      // Keeps an invite token out of the Referer. The page's `no-referrer` would also blank Origin,
-      // which the server's cross-site check refuses.
-      referrerPolicy: "strict-origin",
     });
     if (res.status === 204) return undefined as T;
     data = await res.json();

@@ -22,13 +22,6 @@ describe("api", () => {
     await expect(api("/things/1", { method: "DELETE" })).resolves.toBeUndefined();
   });
 
-  // The invite page's address holds a secret, and `no-referrer` would turn Origin into "null".
-  it("sends only the origin as the referrer", async () => {
-    reply(Response.json({}));
-    await api("/things", { method: "POST", body: {} });
-    expect(fetch).toHaveBeenCalledWith("/api/v1/things", expect.objectContaining({ referrerPolicy: "strict-origin" }));
-  });
-
   it("throws the server's code, message and details", async () => {
     reply(Response.json({ error: { code: "CONFLICT", message: "Taken", details: { a: 1 } } }, { status: 409 }));
     expect(await failure()).toMatchObject({ code: "CONFLICT", message: "Taken", details: { a: 1 } });
