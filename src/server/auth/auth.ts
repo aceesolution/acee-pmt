@@ -65,6 +65,8 @@ function createAuth() {
     trustedOrigins: [e.APP_URL],
     database: drizzleAdapter(db, {
       provider: "pg",
+      // Off by default. A password reset that fails halfway must not end the sessions or use up the link.
+      transaction: true,
       schema: {
         user: schema.user,
         session: schema.session,

@@ -1,4 +1,5 @@
-import { pool } from "@/db/client";
+import { sql } from "drizzle-orm";
+import { db, pool } from "@/db/client";
 import { TEST_DATABASE_NAME } from "./test-database";
 
 /**
@@ -22,5 +23,20 @@ export async function resetDb(target = pool): Promise<void> {
     await client.query(`truncate ${tables} restart identity cascade`);
   } finally {
     client.release();
+  }
+}
+
+/** Makes `operation` on `table` fail inside the database while `run` is running. */
+export async function whileWritesFail<T>(table: "sessions" | "accounts", operation: "insert" | "update", run: () => Promise<T>) {
+  await db.execute(sql`create function test_reject_write() returns trigger language plpgsql
+    as $$ begin raise exception 'rejected by test'; end $$`);
+  try {
+    await db.execute(
+      sql.raw(`create trigger test_reject_write before ${operation} on ${table}
+        for each row execute function test_reject_write()`),
+    );
+    return await run();
+  } finally {
+    await db.execute(sql`drop function test_reject_write() cascade`);
   }
 }

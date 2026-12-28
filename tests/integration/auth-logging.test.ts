@@ -7,6 +7,7 @@ import { db } from "@/db/client";
 import { account, session, verification } from "@/db/schema";
 import { getAuth } from "@/server/auth/auth";
 import { authPost, requestResetToken } from "./helpers/auth-http";
+import { whileWritesFail } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, signIn } from "./helpers/users";
 
@@ -44,21 +45,6 @@ async function signedInUser() {
   const [{ password: hash }] = await db.select().from(account);
   const secrets = [token, hash!, user.password, NEW_PASSWORD, EMAIL, decodeURIComponent(cookie.split("=")[1])];
   return { user, cookie, secrets };
-}
-
-/** Makes `operation` on `table` fail inside the database while `run` is running. */
-async function whileWritesFail<T>(table: "sessions" | "accounts", operation: "insert" | "update", run: () => Promise<T>) {
-  await db.execute(sql`create function test_reject_write() returns trigger language plpgsql
-    as $$ begin raise exception 'rejected by test'; end $$`);
-  try {
-    await db.execute(
-      sql.raw(`create trigger test_reject_write before ${operation} on ${table}
-        for each row execute function test_reject_write()`),
-    );
-    return await run();
-  } finally {
-    await db.execute(sql`drop function test_reject_write() cascade`);
-  }
 }
 
 /** Makes every query on `table` fail while `run` is running. */

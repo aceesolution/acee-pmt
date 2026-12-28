@@ -7,6 +7,7 @@ import { getAuth } from "@/server/auth/auth";
 import { getSessionUser } from "@/server/auth/session";
 import type { EmailMessage } from "@/server/email/templates";
 import { authPost, lastResetToken, readUser, requestResetToken } from "./helpers/auth-http";
+import { whileWritesFail } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, loginAs, signIn } from "./helpers/users";
 
@@ -282,6 +283,25 @@ describe("password reset", () => {
     const token = lastResetToken();
     expect((await authPost("/reset-password", { newPassword: "a-brand-new-password", token })).status).toBe(200);
     expect((await authPost("/sign-in/email", { email, password: "a-brand-new-password" })).status).toBe(200);
+  });
+
+  it("changes nothing when the new password cannot be saved, so that the same link works on a retry", async () => {
+    const u = await createUser();
+    const { cookie } = await signIn(u.email, u.password);
+    const token = await requestResetToken(u.email);
+    const newPassword = "a-brand-new-password";
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const failed = await whileWritesFail("accounts", "update", () => authPost("/reset-password", { newPassword, token }));
+    log.mockRestore();
+
+    expect(failed.status).toBe(500);
+    expect((await getSessionUser(new Headers({ cookie })))?.id).toBe(u.id);
+    await expect(signIn(u.email, u.password)).resolves.toBeTruthy();
+
+    expect((await authPost("/reset-password", { newPassword, token })).status).toBe(200);
+    expect(await getSessionUser(new Headers({ cookie }))).toBeNull();
+    await expect(signIn(u.email, newPassword)).resolves.toBeTruthy();
   });
 
   it("answers without waiting for the email to be queued", async () => {
