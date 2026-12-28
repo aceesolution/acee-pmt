@@ -56,7 +56,7 @@ After you change an API schema, run `pnpm openapi:generate` and commit [openapi/
 
 ## Branches and CI
 
-The default branch is `master`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `master`. It fails if `openapi/openapi.json` is out of date. On a pull request it also fails for breaking API changes.
+The default branch is `master`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `master`. It fails if `openapi/openapi.json` is out of date or a schema change has no migration. On a pull request it also fails for breaking API changes.
 
 ## Production
 

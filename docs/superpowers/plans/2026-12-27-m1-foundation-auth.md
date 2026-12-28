@@ -38,7 +38,7 @@ openapi/openapi.json                 generated, committed API contract
 docs/api-guide.md                    guide for the Flutter developer
 scripts/
   create-admin.ts                    bootstrap the first admin
-  migrate.ts                         applies migrations in production
+  migrate.ts                         applies migrations in production, also those of pg-boss
   generate-openapi.ts                writes openapi/openapi.json
   e2e-seed.ts                        resets the e2e database
 src/
@@ -109,9 +109,9 @@ src/
     api/v1/invites/route.ts
     api/v1/invites/[id]/route.ts
     api/v1/invites/accept/route.ts
-    login/{layout,page}.tsx
+    login/{layout,page,login-form}.tsx
     forgot-password/{layout,page}.tsx
-    reset-password/{layout,page}.tsx
+    reset-password/{layout,page,reset-form}.tsx
     invite/[token]/{layout,page}.tsx
     (app)/{layout,page}.tsx
     (app)/{announcer,app-nav,session-refresh,sign-out-button}.tsx, use-action.ts
@@ -127,7 +127,7 @@ tests/
     helpers/{db,test-database,users,http}.ts
     *.test.ts
   e2e/
-    env.ts, global-setup.ts, mailpit.ts, users.ts, pages.ts, auth.spec.ts
+    env.ts, global-setup.ts, mailpit.ts, users.ts, pages.ts, {auth,admin}.spec.ts
 playwright.config.ts
 vitest.config.mts
 .github/workflows/ci.yml
@@ -170,7 +170,6 @@ pnpm add -D drizzle-kit@0.31 @types/pg @types/nodemailer vitest@5 \
 "scripts": {
   "dev": "next dev",
   "build": "next build",
-  "start": "next start",
   "lint": "eslint",
   "typecheck": "tsc --noEmit",
   "test": "vitest run",
@@ -1214,7 +1213,7 @@ describe("email case", () => {
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { db } from "@/db/client";
-import { invites, teams, user } from "@/db/schema";
+import { invites, projects, teams, user } from "@/db/schema";
 
 async function createTeam(): Promise<string> {
   const [team] = await db.insert(teams).values({ name: "Development" }).returning();
@@ -1247,6 +1246,15 @@ describe("team deletion", () => {
 
     await expect(deleteTeam(teamId)).rejects.toMatchObject({
       cause: { code: "23503", constraint: "invites_team_id_teams_id_fk" },
+    });
+  });
+
+  it("is refused while a project belongs to the team", async () => {
+    const teamId = await createTeam();
+    await db.insert(projects).values({ name: "Website", clientName: "Acme", teamId });
+
+    await expect(deleteTeam(teamId)).rejects.toMatchObject({
+      cause: { code: "23503", constraint: "projects_team_id_teams_id_fk" },
     });
   });
 });
@@ -1674,6 +1682,12 @@ describe("resetPasswordEmail", () => {
     expect(msg.text).toContain("http://app/reset?token=t");
     expect(msg.text).toContain("1 hour");
   });
+
+  it("escapes HTML in the name", () => {
+    const msg = resetPasswordEmail({ to: "a@x.com", name: "<b>Bob</b>", url: "http://app/reset?token=t" });
+    expect(msg.html).not.toContain("<b>Bob</b>");
+    expect(msg.html).toContain("&lt;b&gt;Bob&lt;/b&gt;");
+  });
 });
 ```
 
@@ -1740,33 +1754,138 @@ Expected: 3 passed.
 - [ ] **Step 5: Write the failing test `tests/unit/email/mailer.test.ts`**
 
 ```ts
+import { createServer, type AddressInfo, type Server } from "node:net";
 import nodemailer from "nodemailer";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSmtpMailer } from "@/server/email/mailer";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+let server: Server | undefined;
+
+beforeEach(() => {
+  vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost:5432/db");
+  vi.stubEnv("APP_URL", "http://localhost:3000");
+  vi.stubEnv("BETTER_AUTH_SECRET", "unit-test-secret-unit-test-secret-unit");
+  vi.stubEnv("SMTP_HOST", "localhost");
+  vi.stubEnv("SMTP_PORT", "1025");
+  vi.stubEnv("SMTP_SECURE", "false");
+  vi.stubEnv("SMTP_USER", "");
+  vi.stubEnv("SMTP_PASSWORD", "");
+  vi.stubEnv("MAIL_FROM", "Team Board <noreply@test.local>");
+});
 
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
+  server?.close();
+  server = undefined;
 });
 
+/** Loaded again each time, because env() keeps the first settings it reads. */
+async function createSmtpMailer() {
+  vi.resetModules();
+  return (await import("@/server/email/mailer")).createSmtpMailer();
+}
+
+function stubLogin() {
+  vi.stubEnv("SMTP_USER", "mail-user");
+  vi.stubEnv("SMTP_PASSWORD", "mail-password");
+}
+
+const message = { kind: "reset" as const, to: "a@x.com", subject: "Hi", text: "Hello", html: "<p>Hello</p>" };
+
+/** An SMTP server without encryption that offers a login. Resolves to everything it receives. */
+async function plainSmtpServer({ greeting = "220 ready\r\n" } = {}) {
+  const received: string[] = [];
+  server = createServer((socket) => {
+    let inData = false;
+    socket.on("error", () => {});
+    if (greeting) socket.write(greeting);
+    socket.on("data", (chunk) => {
+      const text = chunk.toString();
+      received.push(text);
+      if (inData) {
+        if (!received.join("").endsWith("\r\n.\r\n")) return;
+        inData = false;
+        socket.write("250 accepted\r\n");
+      } else if (text.startsWith("EHLO")) socket.write("250-test\r\n250 AUTH PLAIN LOGIN\r\n");
+      else if (text.startsWith("AUTH")) socket.write("235 welcome\r\n");
+      else if (text.startsWith("DATA")) {
+        inData = true;
+        socket.write("354 go on\r\n");
+      } else socket.write("250 ok\r\n");
+    });
+  });
+  const listening = server;
+  await new Promise<void>((resolve) => listening.listen(0, "127.0.0.1", resolve));
+  vi.stubEnv("SMTP_HOST", "127.0.0.1");
+  vi.stubEnv("SMTP_PORT", String((listening.address() as AddressInfo).port));
+  return received;
+}
+
 describe("createSmtpMailer", () => {
-  it("gives up on an SMTP server that does not answer", () => {
-    vi.stubEnv("DATABASE_URL", "postgres://u:p@localhost:5432/db");
-    vi.stubEnv("APP_URL", "http://localhost:3000");
-    vi.stubEnv("BETTER_AUTH_SECRET", "unit-test-secret-unit-test-secret-unit");
-    vi.stubEnv("SMTP_HOST", "localhost");
-    vi.stubEnv("SMTP_PORT", "1025");
-    vi.stubEnv("SMTP_SECURE", "false");
-    vi.stubEnv("SMTP_USER", "");
-    vi.stubEnv("SMTP_PASSWORD", "");
-    vi.stubEnv("MAIL_FROM", "noreply@test.local");
+  it("gives up on an SMTP server that does not answer", async () => {
     const createTransport = vi.spyOn(nodemailer, "createTransport");
 
-    createSmtpMailer();
+    await createSmtpMailer();
 
     expect(createTransport).toHaveBeenCalledWith(
       expect.objectContaining({ connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 30_000 }),
     );
+  });
+
+  it.each([true, false])("passes the login and SMTP_SECURE=%s from the settings", async (secure) => {
+    stubLogin();
+    vi.stubEnv("SMTP_SECURE", String(secure));
+    const createTransport = vi.spyOn(nodemailer, "createTransport");
+
+    await createSmtpMailer();
+
+    expect(createTransport).toHaveBeenCalledWith(
+      expect.objectContaining({ secure, auth: { user: "mail-user", pass: "mail-password" } }),
+    );
+  });
+
+  it("sends nothing private to a server that takes a login but offers no encryption", async () => {
+    stubLogin();
+    const received = await plainSmtpServer();
+
+    await expect((await createSmtpMailer()).send(message, "job-1")).rejects.toMatchObject({ code: expect.any(String) });
+
+    expect(received.join("")).not.toMatch(/AUTH|MAIL FROM|Hello/);
+  });
+
+  it("sends without encryption when there is no login, as to a local Mailpit", async () => {
+    const received = await plainSmtpServer();
+
+    await (await createSmtpMailer()).send(message, "job-1");
+
+    expect(received.join("")).toContain("Hello");
+  });
+
+  it.each(["Team Board <noreply@test.local>", "noreply@test.local"])(
+    "gives every attempt of a job the same Message-ID, from %s",
+    async (from) => {
+      vi.stubEnv("MAIL_FROM", from);
+      const received = await plainSmtpServer();
+      const mailer = await createSmtpMailer();
+
+      await mailer.send(message, "job-1");
+      await mailer.send(message, "job-1");
+
+      expect(received.join("").match(/^Message-ID: .*$/gim)).toEqual([
+        "Message-ID: <job-1@test.local>",
+        "Message-ID: <job-1@test.local>",
+      ]);
+    },
+  );
+
+  it("ends a send that takes too long as a whole", async () => {
+    await plainSmtpServer({ greeting: "" });
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => realTimeout(100));
+
+    await expect((await createSmtpMailer()).send(message, "job-1")).rejects.toMatchObject({ code: "EABORT" });
+
+    expect(timeout).toHaveBeenCalledWith(120_000);
   });
 });
 ```
@@ -1783,7 +1902,14 @@ import nodemailer from "nodemailer";
 import { env } from "@/lib/env";
 import type { EmailMessage } from "./templates";
 
-export type Mailer = { send(message: EmailMessage): Promise<void> };
+/** `id` stays the same when a message is sent again, so that a mail system can drop the second copy. */
+export type Mailer = { send(message: EmailMessage, id: string): Promise<void> };
+
+/**
+ * The limit for one send as a whole. The timeouts below cover single steps and silence only, so
+ * without it a slow server could hold a send for longer than the queue's expireInSeconds.
+ */
+export const SEND_TIMEOUT_MS = 120_000;
 
 export function createSmtpMailer(): Mailer {
   const e = env();
@@ -1791,15 +1917,26 @@ export function createSmtpMailer(): Mailer {
     host: e.SMTP_HOST,
     port: e.SMTP_PORT,
     secure: e.SMTP_SECURE,
+    // Without this, nodemailer goes on unencrypted when the server does not offer STARTTLS.
+    requireTLS: !e.SMTP_SECURE && Boolean(e.SMTP_USER),
     // nodemailer waits minutes by default, which would hold up the queue and a worker shutdown.
     connectionTimeout: 10_000,
     greetingTimeout: 10_000,
     socketTimeout: 30_000,
     auth: e.SMTP_USER ? { user: e.SMTP_USER, pass: e.SMTP_PASSWORD } : undefined,
   });
+  // The domain is in the From address anyway. nodemailer's own default is a new id for each attempt.
+  const domain = e.MAIL_FROM.match(/@([^\s<>@]+)>?\s*$/)?.[1] ?? "team-board.invalid";
   return {
-    async send(message) {
-      await transport.sendMail({ from: e.MAIL_FROM, ...message });
+    async send(message, id) {
+      // A variable, because @types/nodemailer does not know `signal` yet.
+      const options = {
+        from: e.MAIL_FROM,
+        ...message,
+        messageId: `<${id}@${domain}>`,
+        signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      };
+      await transport.sendMail(options);
     },
   };
 }
@@ -1811,6 +1948,7 @@ export function createSmtpMailer(): Mailer {
 import { PgBoss } from "pg-boss";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { pool } from "@/db/client";
+import { SEND_TIMEOUT_MS } from "@/server/email/mailer";
 import { QUEUES, getBoss, stopBoss } from "@/server/jobs/boss";
 import { enqueueEmail } from "@/server/jobs/queue";
 
@@ -1828,8 +1966,8 @@ afterAll(async () => {
 const message = (to: string) => ({ kind: "reset" as const, to, subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
 
 async function jobFor(to: string) {
-  const { rows } = await pool.query<{ id: string; state: string; deletion_seconds: number }>(
-    "select id, state, deletion_seconds from pgboss.job where name = $1 and data->>'to' = $2",
+  const { rows } = await pool.query<{ id: string; state: string; deletion_seconds: number; expire_seconds: number }>(
+    "select id, state, deletion_seconds, expire_seconds from pgboss.job where name = $1 and data->>'to' = $2",
     [QUEUES.email, to],
   );
   return rows[0];
@@ -1854,6 +1992,14 @@ describe("getBoss", () => {
     await expect(getBoss()).rejects.toThrow("no queue");
     expect(stop).toHaveBeenCalledTimes(1);
     await expect(getBoss()).resolves.toBeInstanceOf(PgBoss);
+  });
+
+  it("starts one instance for simultaneous calls", async () => {
+    const start = vi.spyOn(PgBoss.prototype, "start");
+
+    const [first, second] = await Promise.all([getBoss(), getBoss()]);
+    expect(second).toBe(first);
+    expect(start).toHaveBeenCalledTimes(1);
   });
 
   it("lets stopBoss run while a start is failing", async () => {
@@ -1896,6 +2042,19 @@ describe("pg-boss error logging", () => {
 
     expect(error.mock.calls).toEqual([["pg-boss stop failed", { message: "cannot stop", code: "57P01", stack: expect.any(String) }]]);
     await (stop.mock.contexts[0] as PgBoss).stop(); // the mocked call left it running
+  });
+});
+
+describe("email job expiry", () => {
+  it("gives an existing queue a limit just above the longest send", async () => {
+    await (await getBoss()).updateQueue(QUEUES.email, { expireInSeconds: 900 });
+    await stopBoss();
+
+    await enqueueEmail(message("expiry@x.com"));
+
+    const { expire_seconds } = await jobFor("expiry@x.com");
+    expect(expire_seconds * 1000).toBeGreaterThan(SEND_TIMEOUT_MS);
+    expect(expire_seconds).toBe(150);
   });
 });
 
@@ -1995,8 +2154,11 @@ export const QUEUES = { email: "email" } as const;
 
 // Email jobs hold live password-reset and invite links, which are otherwise stored only as hashes,
 // so finished jobs (completed or failed for good) must not stay for pg-boss's default 7 days.
+//
+// A job that is still active after expireInSeconds counts as failed and is retried. That is how the
+// job of a killed worker comes back, so the limit is just above the mailer's SEND_TIMEOUT_MS (120 s).
 const QUEUE_OPTIONS: Record<keyof typeof QUEUES, QueueOptions> = {
-  email: { deleteAfterSeconds: 60 * 60 },
+  email: { deleteAfterSeconds: 60 * 60, expireInSeconds: 150 },
 };
 
 // Kept on globalThis outside production so a dev reload does not leave the old instance running.
@@ -2100,10 +2262,24 @@ async function storedJob() {
   return rows[0];
 }
 
+/** The shortest time from the first attempt to the last: pg-boss doubles the wait and adds up to as much again. */
+function shortestRetrySeconds(job: { retry_limit: number; retry_delay: number; retry_delay_max: number }) {
+  let total = 0;
+  for (let n = 0; n < job.retry_limit; n++) total += Math.min(job.retry_delay_max, job.retry_delay * 2 ** n);
+  return total;
+}
+
 describe("enqueueEmail", () => {
+  it("retries an invite for at least as long as its link works", async () => {
+    await enqueueEmail(message("invite"));
+
+    const job = await storedJob();
+    expect(shortestRetrySeconds(job)).toBeGreaterThanOrEqual(job.lifetime);
+  });
+
   it.each([
     { kind: "reset", retryLimit: 12, retryDelayMax: 300, lifetime: 3600 },
-    { kind: "invite", retryLimit: 30, retryDelayMax: 3600, lifetime: 604_800 },
+    { kind: "invite", retryLimit: 174, retryDelayMax: 3600, lifetime: 604_800 },
   ] as const)("stores the delivery settings for a $kind email", async (expected) => {
     await enqueueEmail(message(expected.kind));
 
@@ -2122,13 +2298,13 @@ describe("enqueueEmail", () => {
 
 describe("email worker", () => {
   it("sends a queued email through the mailer", async () => {
-    const sent: EmailMessage[] = [];
-    await startEmailWorker(await getBoss(), { send: async (m) => void sent.push(m) });
+    const send = vi.fn(async () => {});
+    await startEmailWorker(await getBoss(), { send });
 
     await enqueueEmail(message());
 
-    await waitFor(() => sent.length === 1);
-    expect(sent[0]).toEqual(message());
+    await waitFor(() => send.mock.calls.length === 1);
+    expect(send).toHaveBeenCalledWith(message(), (await storedJob()).id);
   });
 
   it("completes an expired job without sending it", async () => {
@@ -2149,24 +2325,61 @@ describe("email worker", () => {
     expect(log).toHaveBeenCalledWith("email expired, not sent", { id, kind: "invite" });
   });
 
-  it("leaves a failed job to be retried and logs nothing private", async () => {
-    const logs = (["log", "info", "warn", "error"] as const).map((method) =>
-      vi.spyOn(console, method).mockImplementation(() => {}),
-    );
-    // SMTP errors can quote the recipient and the message back.
-    const failure = Object.assign(new Error("550 secret.person@x.com rejected ?token=secret-token"), {
-      code: "EENVELOPE",
-      responseCode: 421,
-    });
+  const silenceLogs = () =>
+    (["log", "info", "warn", "error"] as const).map((method) => vi.spyOn(console, method).mockImplementation(() => {}));
+
+  // SMTP errors can quote the recipient and the message back.
+  const smtpError = (fields: { code: string; command: string; responseCode?: number }) =>
+    Object.assign(new Error("550 secret.person@x.com rejected ?token=secret-token"), fields);
+
+  it.each([
+    { name: "a temporary refusal of the recipient", code: "EENVELOPE", command: "RCPT TO", responseCode: 451 },
+    { name: "a permanent refusal of the sender", code: "EENVELOPE", command: "MAIL FROM", responseCode: 550 },
+    { name: "a refused login", code: "EAUTH", command: "AUTH PLAIN", responseCode: 535 },
+    { name: "a lost connection", code: "ECONNECTION", command: "CONN", responseCode: undefined },
+  ])("leaves a job to be retried after $name and logs nothing private", async ({ code, command, responseCode }) => {
+    const logs = silenceLogs();
     await enqueueEmail(message());
     const { id } = await storedJob();
 
-    await startEmailWorker(await getBoss(), { send: () => Promise.reject(failure) });
+    const send = () => Promise.reject(smtpError({ code, command, responseCode }));
+    await startEmailWorker(await getBoss(), { send });
 
     await waitFor(async () => (await storedJob()).state === "retry");
-    const calls = logs.flatMap((spy) => spy.mock.calls);
-    expect(calls).toEqual([
-      ["email send failed", { id, kind: "reset", retryCount: 0, code: "EENVELOPE", responseCode: 421 }],
+    expect(logs.flatMap((spy) => spy.mock.calls)).toEqual([
+      ["email send failed", { id, kind: "reset", retryCount: 0, code, responseCode }],
+    ]);
+  });
+
+  it("does not retry when the server refuses the recipient for good", async () => {
+    const logs = silenceLogs();
+    await enqueueEmail(message("invite"));
+    const { id } = await storedJob();
+
+    const send = () => Promise.reject(smtpError({ code: "EENVELOPE", command: "RCPT TO", responseCode: 550 }));
+    await startEmailWorker(await getBoss(), { send });
+
+    await waitFor(async () => (await storedJob()).state === "failed");
+    expect(logs.flatMap((spy) => spy.mock.calls)).toEqual([
+      ["email given up, will not be sent", { id, kind: "invite", retryCount: 0, code: "EENVELOPE", responseCode: 550 }],
+    ]);
+  });
+
+  it("says that it gave up when the last retry fails", async () => {
+    const logs = silenceLogs();
+    await enqueueEmail(message());
+    const { id } = await storedJob();
+    await pool.query(
+      "update pgboss.job set state = 'retry', started_on = now(), retry_count = retry_limit - 1 where id = $1",
+      [id],
+    );
+
+    const send = () => Promise.reject(smtpError({ code: "ECONNECTION", command: "CONN" }));
+    await startEmailWorker(await getBoss(), { send });
+
+    await waitFor(async () => (await storedJob()).state === "failed");
+    expect(logs.flatMap((spy) => spy.mock.calls)).toEqual([
+      ["email given up, will not be sent", { id, kind: "reset", retryCount: 12, code: "ECONNECTION", responseCode: undefined }],
     ]);
   });
 });
@@ -2179,7 +2392,7 @@ Expected: FAIL, cannot resolve `@/server/jobs/email-worker`.
 
 - [ ] **Step 14: Implement `src/server/jobs/queue.ts`**
 
-An SMTP outage must not lose mail, so a reset email is retried for most of its hour and an invite for about a day (30 retries, at most an hour apart). pg-boss restarts `retentionSeconds` at each retry and does not check it when fetching, hence `expiresAt`.
+An SMTP outage must not lose mail, so a reset email is retried for most of its hour and an invite until its link expires after 7 days (at most an hour apart). pg-boss restarts `retentionSeconds` at each retry and does not check it when fetching, hence `expiresAt`.
 
 ```ts
 import { sql } from "drizzle-orm";
@@ -2196,9 +2409,12 @@ const LIFETIME_SECONDS: Record<EmailKind, number> = {
   invite: 7 * 24 * 60 * 60,
 };
 
+// The limits must cover the shortest waits: pg-boss doubles the delay (30 s, 60 s, ... up to the maximum)
+// and adds a random part of up to as much again. For an invite, 174 retries take 7 days or more, so
+// it is the worker's check of expiresAt that ends them.
 const SEND_OPTIONS: Record<EmailKind, SendOptions> = {
   reset: { retryLimit: 12, retryDelayMax: 5 * 60 },
-  invite: { retryLimit: 30, retryDelayMax: 60 * 60 },
+  invite: { retryLimit: 174, retryDelayMax: 60 * 60 },
 };
 
 /**
@@ -2223,33 +2439,46 @@ export async function enqueueEmail(message: EmailMessage, tx?: Tx): Promise<void
 
 - [ ] **Step 15: Implement `src/server/jobs/email-worker.ts`**
 
-A thrown error fails the job, and pg-boss retries it with the options from `enqueueEmail`. The log carries codes only, because an SMTP error message can quote the recipient or the message. An expired job is completed without being sent.
+A thrown error fails the job, and pg-boss retries it with the options from `enqueueEmail`. The log carries codes only, because an SMTP error message can quote the recipient or the message. An expired job is completed without being sent. A recipient that the server refuses with a 5xx answer is not tried again, and the log says when an email is given up.
 
 ```ts
-import type { PgBoss } from "pg-boss";
+import type { JobResult, PgBoss } from "pg-boss";
 import type { Mailer } from "@/server/email/mailer";
 import { QUEUES } from "./boss";
 import type { EmailJob } from "./queue";
 
+type SmtpError = { code?: string; command?: string; responseCode?: number };
+
+/** The mail server refused the recipient with a 5xx answer. An administrator can fix any other failure. */
+const isRecipientRefused = ({ command, responseCode = 0 }: SmtpError) => command === "RCPT TO" && responseCode >= 500;
+
+const WORK_OPTIONS = { includeMetadata: true, perJobResults: true } as const;
+
 export async function startEmailWorker(boss: PgBoss, mailer: Mailer): Promise<void> {
-  await boss.work<EmailJob>(QUEUES.email, async (jobs) => {
-    for (const job of jobs) {
-      const { expiresAt, ...message } = job.data;
+  await boss.work<EmailJob, void, typeof WORK_OPTIONS>(QUEUES.email, WORK_OPTIONS, async (jobs) => {
+    const results: JobResult[] = [];
+    for (const { id, data, retryCount, retryLimit } of jobs) {
+      const { expiresAt, ...message } = data;
       if (Date.parse(expiresAt) <= Date.now()) {
-        // Returning completes the job: the link in it no longer works.
-        console.log("email expired, not sent", { id: job.id, kind: message.kind });
+        console.log("email expired, not sent", { id, kind: message.kind });
+        results.push({ id, status: "completed" }); // the link in it no longer works
         continue;
       }
       try {
-        await mailer.send(message);
+        await mailer.send(message, id);
+        results.push({ id, status: "completed" });
       } catch (err) {
         // Codes only: an SMTP error message can quote the recipient or the message.
-        const { code, responseCode } = err as { code?: string; responseCode?: number };
-        const { id, retryCount } = job;
-        console.error("email send failed", { id, kind: message.kind, retryCount, code, responseCode });
-        throw err; // pg-boss retries it
+        const { code, responseCode } = err as SmtpError;
+        const details = { id, kind: message.kind, retryCount, code, responseCode };
+        const refused = isRecipientRefused(err as SmtpError);
+        if (refused || retryCount >= retryLimit) console.error("email given up, will not be sent", details);
+        else console.error("email send failed", details);
+        // pg-boss retries "failed" until the last retry is used, and never retries "deadletter".
+        results.push({ id, status: refused ? "deadletter" : "failed" });
       }
     }
+    return results;
   });
 }
 ```
@@ -2312,7 +2541,7 @@ It runs the real worker process against a slow SMTP server.
 
 ```ts
 import { spawn, type ChildProcess } from "node:child_process";
-import { createServer, type AddressInfo } from "node:net";
+import { connect, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { pool } from "@/db/client";
 import { QUEUES, getBoss, stopBoss } from "@/server/jobs/boss";
@@ -2348,12 +2577,62 @@ function slowSmtpServer() {
   return { server, receivingData };
 }
 
-let smtp: ReturnType<typeof slowSmtpServer>;
+/** Stands in front of the database and holds every connection until `release` says what to do with it. */
+function heldDatabase() {
+  let onConnection: () => void;
+  const connected = new Promise<void>((resolve) => (onConnection = resolve));
+  let release: (answer: "connect" | "refuse") => void = () => {};
+  const released = new Promise<"connect" | "refuse">((resolve) => (release = resolve));
+  const target = new URL(process.env.DATABASE_URL!);
+  const server = createServer({ pauseOnConnect: true }, async (socket: Socket) => {
+    socket.on("error", () => {});
+    onConnection();
+    if ((await released) === "refuse") return socket.destroy();
+    const upstream = connect(Number(target.port), target.hostname);
+    upstream.on("error", () => socket.destroy());
+    socket.pipe(upstream).pipe(socket);
+  });
+  return { server, connected, release };
+}
+
+const listen = (server: Server) => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const portOf = (server: Server) => String((server.address() as AddressInfo).port);
+
+/** Runs the real worker. These settings override .env, which it loads for anything not already set. */
+function startWorker(settings: Record<string, string>) {
+  const child = spawn(process.execPath, ["--import", "tsx", "src/worker/index.ts"], {
+    env: {
+      ...process.env,
+      SMTP_HOST: "127.0.0.1",
+      SMTP_SECURE: "false",
+      SMTP_USER: "",
+      SMTP_PASSWORD: "",
+      ...settings,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  worker = child;
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (output += chunk));
+  const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
+  return { child, exited, output: () => output };
+}
+
+async function jobStates(to: string) {
+  const { rows } = await pool.query<{ state: string }>(
+    "select state from pgboss.job where name = $1 and data->>'to' = $2",
+    [QUEUES.email, to],
+  );
+  return rows.map((row) => row.state);
+}
+
+let server: Server | undefined;
 let worker: ChildProcess | undefined;
 
 afterEach(async () => {
   worker?.kill("SIGKILL");
-  smtp.server.close();
+  server?.close();
   await (await getBoss()).deleteAllJobs(QUEUES.email);
 });
 
@@ -2366,36 +2645,43 @@ describe("worker process", () => {
     ["SIGTERM", "SIGTERM"],
     ["SIGINT", "SIGINT"],
   ] as const)("finishes the email it is sending when told to stop by %s and then %s", async (first, second) => {
-    smtp = slowSmtpServer();
-    await new Promise<void>((resolve) => smtp.server.listen(0, "127.0.0.1", resolve));
+    const smtp = slowSmtpServer();
+    server = smtp.server;
+    await listen(server);
     await enqueueEmail({ kind: "reset", to: "slow@x.com", subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
 
-    const child = spawn(process.execPath, ["--import", "tsx", "src/worker/index.ts"], {
-      // These override .env, which the worker loads for anything not already set.
-      env: {
-        ...process.env,
-        SMTP_HOST: "127.0.0.1",
-        SMTP_PORT: String((smtp.server.address() as AddressInfo).port),
-        SMTP_SECURE: "false",
-        SMTP_USER: "",
-        SMTP_PASSWORD: "",
-      },
-      stdio: "inherit",
-    });
-    worker = child;
-    const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
-
+    const { child, exited } = startWorker({ SMTP_PORT: portOf(server) });
     await smtp.receivingData;
     child.kill(first);
     await new Promise((r) => setTimeout(r, 500));
     child.kill(second);
 
     expect(await exited).toBe(0);
-    const { rows } = await pool.query("select state from pgboss.job where name = $1 and data->>'to' = $2", [
-      QUEUES.email,
-      "slow@x.com",
-    ]);
-    expect(rows).toEqual([{ state: "completed" }]);
+    expect(await jobStates("slow@x.com")).toEqual(["completed"]);
+  });
+
+  it.each([
+    ["SIGTERM", "connect"],
+    ["SIGINT", "connect"],
+    ["SIGTERM", "refuse"],
+  ] as const)("stops cleanly on %s while it is starting, when the database then answers with %s", async (signal, answer) => {
+    const database = heldDatabase();
+    server = database.server;
+    await listen(server);
+    await enqueueEmail({ kind: "reset", to: "early@x.com", subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
+    const url = new URL(process.env.DATABASE_URL!);
+    url.host = `127.0.0.1:${portOf(server)}`;
+
+    const { child, exited, output } = startWorker({ DATABASE_URL: url.href, SMTP_PORT: "1" });
+    await database.connected;
+    child.kill(signal);
+    await new Promise((r) => setTimeout(r, 500));
+    database.release(answer);
+
+    expect(await exited).toBe(0);
+    expect(output()).toContain("worker stopping");
+    expect(output()).not.toMatch(/worker ready|worker failed to start/);
+    expect(await jobStates("early@x.com")).toEqual(["created"]);
   });
 });
 ```
@@ -2438,17 +2724,26 @@ import { startEmailWorker } from "@/server/jobs/email-worker";
 import { errorSummary } from "@/server/jobs/error-summary";
 import { createShutdown } from "./shutdown";
 
-async function main() {
-  const boss = await getBoss();
-  await startEmailWorker(boss, createSmtpMailer());
-  console.log("worker ready");
+let stopping = false;
 
+async function main() {
   const shutdown = createShutdown(stopBoss, (code) => process.exit(code));
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+  const onSignal = () => {
+    stopping = true;
+    void shutdown();
+  };
+  // Before anything starts, because a stop can come while the database is still being reached.
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+
+  const boss = await getBoss();
+  if (stopping) return;
+  await startEmailWorker(boss, createSmtpMailer());
+  if (!stopping) console.log("worker ready");
 }
 
 main().catch((err) => {
+  if (stopping) return; // the stop made the start fail, or no longer needs it; shutdown() exits
   console.error("worker failed to start", errorSummary(err));
   process.exit(1);
 });
@@ -5895,7 +6190,7 @@ import { describe, expect, it } from "vitest";
 import { PATCH } from "@/app/api/v1/projects/[id]/route";
 import { GET, POST } from "@/app/api/v1/projects/route";
 import { db } from "@/db/client";
-import { projects } from "@/db/schema";
+import { projects, user } from "@/db/schema";
 import { updateProject } from "@/server/projects/service";
 import { updateUser } from "@/server/users/service";
 import { insertTeam, waitForBlocked } from "./helpers/db";
@@ -6381,6 +6676,15 @@ describe.each([
     expect(res.body.error.details.issues).toEqual([{ path: field, message }]);
     expect(await storedValues()).toEqual(unchanged());
   });
+});
+
+it("deleting a user leaves their projects without a default assignee", async () => {
+  const { team, dev } = await setup();
+  const project = await insertProject(team.id, dev.id);
+
+  await db.delete(user).where(eq(user.id, dev.id));
+
+  expect(await readProject(project.id)).toMatchObject({ teamId: team.id, defaultAssigneeId: null });
 });
 ```
 
@@ -9169,7 +9473,7 @@ git commit -m 'feat(api): openapi document, docs page and generated contract'
 ### Task 16: Web — shared UI, auth client and auth pages
 
 **Files:**
-- Create: `src/lib/auth-client.ts`, `src/lib/api-client.ts`, `src/lib/auth-messages.ts`, `src/components/ui.tsx`, `src/app/login/{layout,page}.tsx`, `src/app/forgot-password/{layout,page}.tsx`, `src/app/reset-password/{layout,page}.tsx`, `src/app/invite/[token]/{layout,page}.tsx`, `tests/unit/lib/{api-client,auth-messages,password-policy}.test.ts`, `public/.gitkeep`
+- Create: `src/lib/auth-client.ts`, `src/lib/api-client.ts`, `src/lib/auth-messages.ts`, `src/components/ui.tsx`, `src/app/login/{layout,page,login-form}.tsx`, `src/app/forgot-password/{layout,page}.tsx`, `src/app/reset-password/{layout,page,reset-form}.tsx`, `src/app/invite/[token]/{layout,page}.tsx`, `tests/unit/lib/{api-client,auth-messages,password-policy}.test.ts`, `public/.gitkeep`
 - Modify: `src/lib/password-policy.ts`, `src/app/layout.tsx`, `src/app/globals.css`
 - Delete: `src/app/page.tsx` (replaced by `(app)/page.tsx` in Task 17) and the starter SVGs in `public/`
 
@@ -9223,6 +9527,28 @@ async function failure(): Promise<ApiClientError> {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("api", () => {
+  it("sends a GET with the session cookie and no body", async () => {
+    reply(Response.json({}));
+    await api("/things");
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/things", {
+      method: "GET",
+      headers: undefined,
+      body: undefined,
+      credentials: "same-origin",
+    });
+  });
+
+  it("sends a change as JSON with the session cookie", async () => {
+    reply(Response.json({}));
+    await api("/things/1", { method: "PATCH", body: { name: null } });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/things/1", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: '{"name":null}',
+      credentials: "same-origin",
+    });
+  });
+
   it("returns the parsed body", async () => {
     reply(Response.json({ id: 1 }));
     await expect(api("/things")).resolves.toEqual({ id: 1 });
@@ -9366,8 +9692,17 @@ describe("inviteFailure", () => {
   const issue = (path: string, message: string) =>
     new ApiClientError("VALIDATION_FAILED", "Some fields are invalid", { issues: [{ path, message }] });
 
-  it.each(["NOT_FOUND", "CONFLICT"])("sends %s to log in with the server's words", (code) => {
-    expect(inviteFailure(new ApiClientError(code, "Said so", {}))).toEqual({ kind: "link", message: "Said so" });
+  const deadLink = {
+    kind: "link",
+    message: "This invite link is invalid or has expired. Ask an admin for a new invite.",
+  };
+
+  it("says what to do about a dead link", () => {
+    expect(inviteFailure(new ApiClientError("NOT_FOUND", "Said so", {}))).toEqual(deadLink);
+  });
+
+  it("sends someone who has an account to log in, with the server's words", () => {
+    expect(inviteFailure(new ApiClientError("CONFLICT", "Said so", {}))).toEqual({ kind: "link", message: "Said so" });
   });
 
   it("puts a field's message on that field", () => {
@@ -9380,10 +9715,7 @@ describe("inviteFailure", () => {
   });
 
   it("treats a refused token as a dead link", () => {
-    expect(inviteFailure(issue("token", "Too small: expected string"))).toEqual({
-      kind: "link",
-      message: "This invite link is invalid or has expired",
-    });
+    expect(inviteFailure(issue("token", "Too small: expected string"))).toEqual(deadLink);
   });
 
   it("keeps the form for anything else", () => {
@@ -9480,11 +9812,18 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
   return data as T;
 }
 
+const firstIssue = (err: ApiClientError) =>
+  (err.details.issues as { path: string; message: string }[] | undefined)?.[0];
+
+/** The field that `errorMessage` speaks about, as the API names it. */
+export function errorField(err: unknown): string | undefined {
+  return err instanceof ApiClientError ? firstIssue(err)?.path : undefined;
+}
+
 /** First field-level message from a VALIDATION_FAILED error, else the error message. */
 export function errorMessage(err: unknown): string {
   if (err instanceof ApiClientError && err.code !== "INTERNAL") {
-    const issues = err.details.issues as { message: string }[] | undefined;
-    return issues?.[0]?.message ?? err.message;
+    return firstIssue(err)?.message ?? err.message;
   }
   return GENERIC_ERROR;
 }
@@ -9542,16 +9881,20 @@ export type InviteFailure =
   | { kind: "link" | "form"; message: string }
   | { kind: "field"; field: "name" | "password"; message: string };
 
+const DEAD_INVITE = "This invite link is invalid or has expired. Ask an admin for a new invite.";
+
 /** `link` means this invite can no longer be used from here. */
 export function inviteFailure(err: unknown): InviteFailure {
   const message = errorMessage(err);
   if (!(err instanceof ApiClientError)) return { kind: "form", message };
-  if (err.code === "NOT_FOUND" || err.code === "CONFLICT") return { kind: "link", message };
+  if (err.code === "NOT_FOUND") return { kind: "link", message: DEAD_INVITE };
+  // The email has an account already, so a new invite would not help.
+  if (err.code === "CONFLICT") return { kind: "link", message };
   if (err.code === "VALIDATION_FAILED") {
     const field = (err.details.issues as { path: string }[] | undefined)?.[0]?.path;
     if (field === "name" || field === "password") return { kind: "field", field, message };
     // The token's own message is written for developers.
-    if (field === "token") return { kind: "link", message: "This invite link is invalid or has expired" };
+    if (field === "token") return { kind: "link", message: DEAD_INVITE };
   }
   return { kind: "form", message };
 }
@@ -9684,10 +10027,10 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
 import { useId } from "react";
 
 const focusRing = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink";
-const controlBase = `inline-flex items-center justify-center gap-2 rounded-lg font-semibold disabled:cursor-default disabled:opacity-60 ${focusRing}`;
+const controlBase = `inline-flex items-center justify-center gap-2 rounded-lg font-semibold disabled:cursor-default disabled:opacity-60 aria-disabled:cursor-default aria-disabled:opacity-60 ${focusRing}`;
 
-export const buttonClass = `${controlBase} min-h-11 bg-ink px-4 py-2 text-base text-card enabled:hover:bg-ink-hover enabled:active:translate-y-px`;
-export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm enabled:hover:bg-board enabled:active:translate-y-px`;
+export const buttonClass = `${controlBase} min-h-11 bg-ink px-4 py-2 text-base text-card not-aria-disabled:enabled:hover:bg-ink-hover not-aria-disabled:enabled:active:translate-y-px`;
+export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm not-aria-disabled:enabled:hover:bg-board not-aria-disabled:enabled:active:translate-y-px`;
 export const linkClass = `rounded-sm font-semibold underline decoration-line-strong underline-offset-4 hover:decoration-ink active:text-muted ${focusRing}`;
 // 16px text, so that iOS does not zoom in on focus.
 const inputClass = `min-h-11 w-full rounded-lg border border-line-strong bg-card px-3 py-2 text-base aria-invalid:border-danger ${focusRing}`;
@@ -9838,7 +10181,7 @@ git commit -m 'feat(web): board theme, fonts and shared form UI'
 
 - [ ] **Step 14: Create `src/app/login/layout.tsx`**
 
-The pages are client components, so each segment's metadata lives in a server layout.
+The forgot-password and invite pages are client components, so each segment's metadata lives in a server layout.
 
 ```tsx
 import type { Metadata } from "next";
@@ -9902,27 +10245,32 @@ export default function Layout({ children }: LayoutProps<"/invite/[token]">) {
 }
 ```
 
-- [ ] **Step 18: Create `src/app/login/page.tsx`**
+- [ ] **Step 18: Create `src/app/login/page.tsx` and `login-form.tsx`**
+
+```tsx
+import { connection } from "next/server";
+import { LoginForm } from "./login-form";
+
+export default async function LoginPage() {
+  // Rendered per request, as the form reads the address. A prerendered page would be empty until its scripts load.
+  await connection();
+  return <LoginForm />;
+}
+```
+
+`login-form.tsx`:
 
 ```tsx
 "use client";
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useState } from "react";
+import { useState } from "react";
 import { AuthCard, ErrorText, Field, SubmitButton, linkClass } from "@/components/ui";
 import { authClient } from "@/lib/auth-client";
 import { authError, loginError, loginNotice } from "@/lib/auth-messages";
 
-export default function LoginPage() {
-  return (
-    <Suspense>
-      <LoginForm />
-    </Suspense>
-  );
-}
-
-function LoginForm() {
+export function LoginForm() {
   const router = useRouter();
   const notice = loginNotice(useSearchParams());
   const [error, setError] = useState<string | null>(null);
@@ -10015,28 +10363,33 @@ export default function ForgotPasswordPage() {
 }
 ```
 
-- [ ] **Step 20: Create `src/app/reset-password/page.tsx`**
+- [ ] **Step 20: Create `src/app/reset-password/page.tsx` and `reset-form.tsx`**
+
+```tsx
+import { connection } from "next/server";
+import { ResetForm } from "./reset-form";
+
+export default async function ResetPasswordPage() {
+  // Rendered per request, as the form reads the address. A prerendered page would be empty until its scripts load.
+  await connection();
+  return <ResetForm />;
+}
+```
+
+`reset-form.tsx`:
 
 ```tsx
 "use client";
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useState } from "react";
+import { useState } from "react";
 import { AuthCard, ErrorText, Field, SubmitButton, linkClass } from "@/components/ui";
 import { authClient } from "@/lib/auth-client";
 import { authError, resetFailure } from "@/lib/auth-messages";
 import { MIN_PASSWORD_LENGTH, type PasswordProblem, passwordProblem } from "@/lib/password-policy";
 
-export default function ResetPasswordPage() {
-  return (
-    <Suspense>
-      <ResetForm />
-    </Suspense>
-  );
-}
-
-function ResetForm() {
+export function ResetForm() {
   const router = useRouter();
   const params = useSearchParams();
   const token = params.get("token");
@@ -10406,11 +10759,11 @@ describe("actionFailure", () => {
     });
   });
 
-  it("shows the first field message, and a generic one for anything unknown", () => {
+  it("shows the first field message with its field, and a generic one for anything unknown", () => {
     const invalid = new ApiClientError("VALIDATION_FAILED", "Some fields are invalid", {
       issues: [{ path: "name", message: "Use 60 characters or fewer" }],
     });
-    expect(actionFailure(invalid)).toEqual({ kind: "message", message: "Use 60 characters or fewer" });
+    expect(actionFailure(invalid)).toEqual({ kind: "message", message: "Use 60 characters or fewer", field: "name" });
     expect(actionFailure(new TypeError("x"))).toEqual({ kind: "message", message: GENERIC_ERROR });
   });
 });
@@ -10540,17 +10893,17 @@ export function formatDateTime(date: Date, timeZone: string | null): string {
 
 ```ts
 // How the signed-in pages react to a failed call.
-import { ApiClientError, errorMessage } from "./api-client";
+import { ApiClientError, errorField, errorMessage } from "./api-client";
 import { type AuthError, authError } from "./auth-messages";
 
 export const LOGOUT_FAILED = "Logging out failed. You are still logged in. Try again.";
 
-export type ActionFailure = { kind: "signed-out" } | { kind: "message"; message: string };
+export type ActionFailure = { kind: "signed-out" } | { kind: "message"; message: string; field?: string };
 
-/** `signed-out` means the session has ended, so the only way on is the login page. */
+/** `field` is the input the message is about. `signed-out` means the session has ended, so the only way on is the login page. */
 export function actionFailure(err: unknown): ActionFailure {
   if (err instanceof ApiClientError && err.code === "UNAUTHENTICATED") return { kind: "signed-out" };
-  return { kind: "message", message: errorMessage(err) };
+  return { kind: "message", message: errorMessage(err), field: errorField(err) };
 }
 
 /** Null once the session has ended, else what to say while staying on the page. */
@@ -10619,11 +10972,11 @@ export async function requireAdmin(): Promise<SessionUser> {
 
 ```diff
 @@ -6,22 +6,23 @@ const focusRing = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-
- const controlBase = `inline-flex items-center justify-center gap-2 rounded-lg font-semibold disabled:cursor-default disabled:opacity-60 ${focusRing}`;
+ const controlBase = `inline-flex items-center justify-center gap-2 rounded-lg font-semibold disabled:cursor-default disabled:opacity-60 aria-disabled:cursor-default aria-disabled:opacity-60 ${focusRing}`;
  
- export const buttonClass = `${controlBase} min-h-11 bg-ink px-4 py-2 text-base text-card enabled:hover:bg-ink-hover enabled:active:translate-y-px`;
--export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm enabled:hover:bg-board enabled:active:translate-y-px`;
-+export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm pointer-coarse:min-h-11 enabled:hover:bg-board enabled:active:translate-y-px`;
+ export const buttonClass = `${controlBase} min-h-11 bg-ink px-4 py-2 text-base text-card not-aria-disabled:enabled:hover:bg-ink-hover not-aria-disabled:enabled:active:translate-y-px`;
+-export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm not-aria-disabled:enabled:hover:bg-board not-aria-disabled:enabled:active:translate-y-px`;
++export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm pointer-coarse:min-h-11 not-aria-disabled:enabled:hover:bg-board not-aria-disabled:enabled:active:translate-y-px`;
  export const linkClass = `rounded-sm font-semibold underline decoration-line-strong underline-offset-4 hover:decoration-ink active:text-muted ${focusRing}`;
 +export const panelClass = "rounded-xl border border-line bg-card";
  // 16px text, so that iOS does not zoom in on focus.
@@ -10773,13 +11126,29 @@ export function Announcer({ children }: { children: React.ReactNode }) {
     <AnnounceContext value={setMessage}>
       {children}
       <div role="status" className="pointer-events-none fixed inset-x-4 inset-be-4 z-10 flex justify-center">
-        {message && (
-          <p className="max-w-md rounded-lg border border-success/30 bg-success-soft px-4 py-2 text-sm font-semibold text-success shadow-lg shadow-ink/10 wrap-anywhere">
-            {message}
-          </p>
-        )}
+        {message && <Message>{message}</Message>}
       </div>
     </AnnounceContext>
+  );
+}
+
+/**
+ * Added a moment after the update that asked for it. A dialog that closes in that update hides the
+ * status region from screen readers until then, and what is added to a hidden region is not read out.
+ */
+function Message({ children }: { children: string }) {
+  const [shown, setShown] = useState(false);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setShown(true));
+    return () => clearTimeout(timer);
+  }, []);
+
+  if (!shown) return null;
+  return (
+    <p className="max-w-md rounded-lg border border-success/30 bg-success-soft px-4 py-2 text-sm font-semibold text-success shadow-lg shadow-ink/10 wrap-anywhere">
+      {children}
+    </p>
   );
 }
 ```
@@ -10791,27 +11160,29 @@ export function Announcer({ children }: { children: React.ReactNode }) {
 
 import { useRouter } from "next/navigation";
 import { useRef, useState, useTransition } from "react";
-import { actionFailure } from "@/lib/app-errors";
+import { type ActionFailure, actionFailure } from "@/lib/app-errors";
 import { useAnnounce } from "./announcer";
 
 /**
  * One change sent to the API from a signed-in page. `pending` lasts until the page shows the result,
- * so the same thing cannot be sent twice.
+ * and `run` does nothing until then, so the same thing cannot be sent twice. Mark the button that
+ * calls it `aria-disabled` while pending: a `disabled` button would lose the focus.
  */
 export function useAction() {
   const router = useRouter();
   const announce = useAnnounce();
   const [sending, setSending] = useState(false);
   const [refreshing, startRefresh] = useTransition();
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Extract<ActionFailure, { kind: "message" }> | null>(null);
   const busy = useRef(false);
+  const pending = sending || refreshing;
 
   /**
    * `onSuccess` is applied together with the refreshed data, so use it to close what shows the old
    * values. Clear a form inside `action` instead, before more can be typed into it.
    */
   async function run(action: () => Promise<unknown>, success: string, onSuccess?: () => void) {
-    if (busy.current) return;
+    if (busy.current || pending) return;
     busy.current = true;
     setSending(true);
     setError(null);
@@ -10826,21 +11197,27 @@ export function useAction() {
         router.refresh();
         return;
       }
-      setError(failure.message);
+      setError(failure);
       busy.current = false;
       setSending(false);
       return;
     }
-    announce(success);
     startRefresh(() => {
       router.refresh();
       onSuccess?.();
+      announce(success);
     });
     busy.current = false;
     setSending(false);
   }
 
-  return { run, pending: sending || refreshing, error, clearError: () => setError(null) };
+  return {
+    run,
+    pending,
+    error: error?.message ?? null,
+    errorField: error?.field,
+    clearError: () => setError(null),
+  };
 }
 ```
 
@@ -11102,7 +11479,7 @@ export function InviteForm({ teams }: { teams: { id: string; name: string }[] })
             </option>
           ))}
         </SelectField>
-        <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+        <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
           Send invite
         </button>
       </div>
@@ -11118,6 +11495,7 @@ export function InviteForm({ teams }: { teams: { id: string; name: string }[] })
 ```tsx
 "use client";
 
+import { useRef } from "react";
 import { ErrorText, panelClass, secondaryButtonClass } from "@/components/ui";
 import { api } from "@/lib/api-client";
 import { type Role, roleLabels } from "@/lib/roles";
@@ -11133,16 +11511,20 @@ type Invite = {
 };
 
 export function PendingInvites({ invites }: { invites: Invite[] }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+
   return (
     <section className="space-y-3">
-      <h2 className="text-lg font-bold">Pending invites</h2>
+      <h2 ref={heading} tabIndex={-1} className="text-lg font-bold">
+        Pending invites
+      </h2>
       {invites.length === 0 ? (
         <p className="text-sm text-muted">No pending invites.</p>
       ) : (
         <>
           <ul className={`${panelClass} divide-y divide-line`}>
             {invites.map((invite) => (
-              <InviteRow key={invite.id} invite={invite} />
+              <InviteRow key={invite.id} invite={invite} onRevoked={() => heading.current?.focus()} />
             ))}
           </ul>
           <p className="text-sm text-muted">To resend an invite, invite the same email again.</p>
@@ -11152,7 +11534,8 @@ export function PendingInvites({ invites }: { invites: Invite[] }) {
   );
 }
 
-function InviteRow({ invite }: { invite: Invite }) {
+/** `onRevoked` takes the focus, which would be lost with the row. */
+function InviteRow({ invite, onRevoked }: { invite: Invite; onRevoked: () => void }) {
   const { run, pending, error } = useAction();
 
   return (
@@ -11169,10 +11552,12 @@ function InviteRow({ invite }: { invite: Invite }) {
         </p>
         <button
           type="button"
-          disabled={pending}
+          aria-disabled={pending}
           className={secondaryButtonClass}
           aria-label={`Revoke invite for ${invite.email}`}
-          onClick={() => run(() => api(`/invites/${invite.id}`, { method: "DELETE" }), `Invite for ${invite.email} revoked`)}
+          onClick={() =>
+            run(() => api(`/invites/${invite.id}`, { method: "DELETE" }), `Invite for ${invite.email} revoked`, onRevoked)
+          }
         >
           Revoke
         </button>
@@ -11286,8 +11671,9 @@ function UserRow({ user, teams, isSelf }: { user: User; teams: Team[]; isSelf: b
             setEditing(null);
           }}
           onSave={(patch) => {
-            if (patch) submit(patch, `Saved changes to ${user.name}`);
-            else setEditing(null);
+            if (patch) return submit(patch, `Saved changes to ${user.name}`);
+            clearError();
+            setEditing(null);
           }}
         />
       ) : (
@@ -11424,7 +11810,7 @@ function EditUser({ original, teams, isSelf, pending, error, onSave, onCancel }:
           ))}
         </SelectField>
         <div className="flex gap-2">
-          <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+          <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
             Save
           </button>
           <button type="button" disabled={pending} className={`${secondaryButtonClass} min-h-11`} onClick={onCancel}>
@@ -11497,7 +11883,7 @@ export function ConfirmDialog({ confirmation, pending, error, onConfirm, onCance
           <button type="button" disabled={pending} className={`${secondaryButtonClass} min-h-11`} onClick={onCancel}>
             Cancel
           </button>
-          <button type="button" disabled={pending} aria-busy={pending} className={buttonClass} onClick={onConfirm}>
+          <button type="button" aria-disabled={pending} aria-busy={pending} className={buttonClass} onClick={onConfirm}>
             {confirmation.confirmLabel}
           </button>
         </div>
@@ -11580,7 +11966,7 @@ function CreateTeam() {
         <div className="min-w-0 flex-1 basis-56">
           <Field label="New team name" name="name" required value={name} onChange={(e) => setName(e.target.value)} />
         </div>
-        <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+        <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
           Create team
         </button>
       </div>
@@ -11605,7 +11991,10 @@ function TeamRow({ team }: { team: Team }) {
     event.preventDefault();
     if (!editing) return;
     const { from, name } = editing;
-    if (name.trim() === from) return setEditing(null);
+    if (name.trim() === from) {
+      clearError();
+      return setEditing(null);
+    }
     void run(
       () => api(`/teams/${team.id}`, { method: "PATCH", body: { name } }),
       `Team renamed to ${name.trim()}`,
@@ -11628,7 +12017,7 @@ function TeamRow({ team }: { team: Team }) {
             />
           </div>
           <div className="flex gap-2">
-            <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+            <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
               Save
             </button>
             <button
@@ -11654,6 +12043,7 @@ function TeamRow({ team }: { team: Team }) {
             className={secondaryButtonClass}
             aria-label={`Rename ${team.name}`}
             onClick={() => {
+              clearError();
               refocus.current = true;
               setEditing({ from: team.name, name: team.name });
             }}
@@ -11775,16 +12165,46 @@ type InputsProps = Choices & {
   /** The assignee already stored, offered even if deactivated. */
   currentAssigneeId: string | null;
   autoFocus?: boolean;
+  error: string | null;
+  errorField?: string;
 };
 
-function ProjectInputs({ draft, onChange, teams, people, currentAssigneeId, autoFocus }: InputsProps) {
+// The two inputs share their messages, such as "Enter a name", so each shows its own.
+const ownsError = (field?: string) => field === "name" || field === "clientName";
+
+function ProjectInputs({
+  draft,
+  onChange,
+  teams,
+  people,
+  currentAssigneeId,
+  autoFocus,
+  error,
+  errorField,
+}: InputsProps) {
+  const errorFor = (field: keyof ProjectDraft) => (error && errorField === field ? error : undefined);
   const set = (field: keyof ProjectDraft) => (e: { target: { value: string } }) =>
     onChange({ ...draft, [field]: e.target.value });
 
   return (
     <>
-      <Field label="Project name" name="name" required autoFocus={autoFocus} value={draft.name} onChange={set("name")} />
-      <Field label="Client" name="clientName" required value={draft.clientName} onChange={set("clientName")} />
+      <Field
+        label="Project name"
+        name="name"
+        required
+        autoFocus={autoFocus}
+        value={draft.name}
+        onChange={set("name")}
+        error={errorFor("name")}
+      />
+      <Field
+        label="Client"
+        name="clientName"
+        required
+        value={draft.clientName}
+        onChange={set("clientName")}
+        error={errorFor("clientName")}
+      />
       <SelectField label="Team" name="teamId" required value={draft.teamId} onChange={set("teamId")}>
         <option value="" disabled>
           Choose a team
@@ -11812,10 +12232,10 @@ function ProjectInputs({ draft, onChange, teams, people, currentAssigneeId, auto
   );
 }
 
-const inputsGrid = "grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] items-end gap-3";
+const inputsGrid = "grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] items-start gap-3";
 
 function CreateProject({ teams, people }: Choices) {
-  const { run, pending, error } = useAction();
+  const { run, pending, error, errorField } = useAction();
   const [draft, setDraft] = useState(EMPTY);
 
   return (
@@ -11836,19 +12256,33 @@ function CreateProject({ teams, people }: Choices) {
     >
       <h2 className="text-lg font-bold">New project</h2>
       <div className={inputsGrid}>
-        <ProjectInputs draft={draft} onChange={setDraft} teams={teams} people={people} currentAssigneeId={null} />
-        <button type="submit" disabled={pending || teams.length === 0} aria-busy={pending} className={buttonClass}>
+        <ProjectInputs
+          draft={draft}
+          onChange={setDraft}
+          teams={teams}
+          people={people}
+          currentAssigneeId={null}
+          error={error}
+          errorField={errorField}
+        />
+        <button
+          type="submit"
+          disabled={teams.length === 0}
+          aria-disabled={pending}
+          aria-busy={pending}
+          className={`${buttonClass} self-end`}
+        >
           Create project
         </button>
       </div>
       {teams.length === 0 && <CreateTeamFirst>before creating a project.</CreateTeamFirst>}
-      <ErrorText>{error}</ErrorText>
+      <ErrorText>{ownsError(errorField) ? null : error}</ErrorText>
     </form>
   );
 }
 
 function ProjectRow({ project, teams, people }: { project: Project } & Choices) {
-  const { run, pending, error, clearError } = useAction();
+  const { run, pending, error, errorField, clearError } = useAction();
   // `from` is what the edit started from, so only what the admin changed is sent.
   const [editing, setEditing] = useState<{ from: Project; draft: ProjectDraft } | null>(null);
   const editButton = useRef<HTMLButtonElement>(null);
@@ -11867,7 +12301,10 @@ function ProjectRow({ project, teams, people }: { project: Project } & Choices) 
     event.preventDefault();
     if (!editing) return;
     const changes = projectChanges(editing.from, editing.draft);
-    if (!changes) return setEditing(null);
+    if (!changes) {
+      clearError();
+      return setEditing(null);
+    }
     void patch(changes, `Saved changes to ${editing.draft.name.trim()}`, () => setEditing(null));
   }
 
@@ -11891,10 +12328,12 @@ function ProjectRow({ project, teams, people }: { project: Project } & Choices) 
               people={people}
               currentAssigneeId={editing.from.defaultAssigneeId}
               autoFocus
+              error={error}
+              errorField={errorField}
             />
           </div>
           <div className="flex gap-2">
-            <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+            <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
               Save
             </button>
             <button
@@ -11909,7 +12348,7 @@ function ProjectRow({ project, teams, people }: { project: Project } & Choices) 
               Cancel
             </button>
           </div>
-          <ErrorText>{error}</ErrorText>
+          <ErrorText>{ownsError(errorField) ? null : error}</ErrorText>
         </form>
       ) : (
         <>
@@ -11948,7 +12387,7 @@ function ProjectRow({ project, teams, people }: { project: Project } & Choices) 
             </button>
             <button
               type="button"
-              disabled={pending}
+              aria-disabled={pending}
               className={`${secondaryButtonClass} min-w-20`}
               aria-label={`${project.archived ? "Restore" : "Archive"} ${project.name}`}
               onClick={() =>
@@ -12125,7 +12564,7 @@ git commit -m 'feat(web): add admin pages for users, teams and projects'
 ### Task 18: End-to-end test
 
 **Files:**
-- Create: `playwright.config.ts`, `tsconfig.e2e.json`, `tests/e2e/{env,global-setup,mailpit,pages,users}.ts`, `tests/e2e/auth.spec.ts`, `scripts/e2e-seed.ts`
+- Create: `playwright.config.ts`, `tsconfig.e2e.json`, `tests/e2e/{env,global-setup,mailpit,pages,users}.ts`, `tests/e2e/{auth,admin}.spec.ts`, `scripts/e2e-seed.ts`
 - Modify: `next.config.ts`, `.gitignore`, `eslint.config.mjs`
 
 The e2e run uses the separate `teamboard_e2e` database (created by `docker/postgres/init.sql`) on port 3100, so it never touches your dev data. Its dev server builds into `.next-e2e`, so your own `pnpm dev` can keep running: Next allows one dev server per build folder.
@@ -12489,6 +12928,49 @@ test("logged-out visitors are sent to the login page", async ({ page }) => {
   await expect(page).toHaveURL(/\/login$/);
 });
 
+test.describe("before the scripts load", () => {
+  test.use({ javaScriptEnabled: false });
+
+  test("the login page works and keeps the password out of the address", async ({ page }) => {
+    await page.goto("/login?reset=1");
+    await expect(page.getByRole("heading", { name: "Log in to Team Board" })).toBeVisible();
+    await expect(page.getByText("Password changed. Log in with your new password.")).toBeVisible();
+    await page.getByLabel("Email").fill(ADMIN.email);
+    await page.getByLabel("Password").fill("typed-too-early");
+    await page.getByRole("button", { name: "Log in" }).click();
+    await expect(page.getByLabel("Password")).toHaveValue("");
+    expect(page.url()).not.toContain("typed-too-early");
+  });
+
+  test("the reset page works and keeps the password out of the address", async ({ page }) => {
+    await page.goto("/reset-password?token=unused");
+    await expect(page.getByRole("heading", { name: "Choose a new password" })).toBeVisible();
+    await page.getByLabel("New password").fill("typed-too-early");
+    await page.getByLabel("Confirm password").fill("typed-too-early");
+    await page.getByRole("button", { name: "Save password" }).click();
+    await expect(page.getByLabel("New password")).toHaveValue("");
+    expect(page.url()).not.toContain("typed-too-early");
+  });
+});
+
+test("a signed-in page renews the session", async ({ page }) => {
+  await logInAs(page, ADMIN);
+  await Promise.all([page.waitForRequest("**/api/auth/get-session", { timeout: 15_000 }), page.reload()]);
+});
+
+test("a used invite link says what to do next", async ({ page }) => {
+  await page.goto("/invite/not-a-real-token");
+  const create = page.getByRole("button", { name: "Create account" });
+  await hydrated(create);
+  await page.getByLabel("Your name").fill("Sita");
+  await page.getByLabel("Password", { exact: true }).fill("a-strong-password");
+  await page.getByLabel("Confirm password").fill("a-strong-password");
+  await create.click();
+  await expect(formError(page)).toHaveText(
+    "This invite link is invalid or has expired. Ask an admin for a new invite.",
+  );
+});
+
 test("admin invites a member, who accepts and lands on home", async ({ page, browser }) => {
   const person = newPerson();
 
@@ -12593,19 +13075,185 @@ test("after logging out, home leads to the login page", async ({ page }) => {
 });
 ```
 
-- [ ] **Step 11: Run it**
+- [ ] **Step 11: Create `tests/e2e/admin.spec.ts`**
+
+Errors, focus and announcements on the admin pages.
+
+```ts
+import { type Page, expect, test } from "@playwright/test";
+import { ADMIN, TEAM_NAME } from "./env";
+import { hydrated, logInAs, statusMessage } from "./pages";
+import { createMember, newPerson } from "./users";
+
+const uniqueName = (prefix: string) => newPerson().name.replace("Member", prefix);
+
+/** Opens an admin page as the admin and waits until its buttons work. */
+async function openAdmin(page: Page, path: "teams" | "projects" | "users", button: string) {
+  await logInAs(page, ADMIN);
+  await page.goto(`/admin/${path}`);
+  await hydrated(page.getByRole("button", { name: button }));
+}
+
+/** Makes every change to a user fail, as when the server cannot be reached. */
+const failUserChanges = (page: Page) => page.route("**/api/v1/users/*", (route) => route.abort());
+
+test("a team rename that failed leaves no error behind", async ({ page }) => {
+  const name = uniqueName("Team");
+  await openAdmin(page, "teams", "Create team");
+  await page.getByLabel("New team name").fill(name);
+  const create = page.getByRole("button", { name: "Create team" });
+  await create.click();
+  await expect(statusMessage(page, `Team ${name} created`)).toBeVisible();
+  await expect(create).toBeFocused();
+
+  const row = page.getByRole("listitem").filter({ hasText: name });
+  await row.getByRole("button", { name: `Rename ${name}` }).click();
+  const input = page.getByLabel(`New name for ${name}`);
+  const editing = page.getByRole("listitem").filter({ has: input });
+  await input.fill("   ");
+  await editing.getByRole("button", { name: "Save" }).click();
+  await expect(editing.getByRole("alert")).toHaveText("Enter a name");
+
+  await input.fill(name);
+  await editing.getByRole("button", { name: "Save" }).click();
+  await expect(input).toHaveCount(0);
+  await expect(row).toBeVisible();
+  await expect(row.getByRole("alert")).toHaveCount(0);
+});
+
+test("a project form says which field is wrong and keeps the focus", async ({ page }) => {
+  const name = uniqueName("Project");
+  await openAdmin(page, "projects", "Create project");
+  const form = page.getByRole("form", { name: "Create project" });
+  const create = form.getByRole("button", { name: "Create project" });
+  const client = form.getByLabel("Client");
+  await form.getByLabel("Project name").fill(name);
+  await client.fill("   ");
+  await form.getByLabel("Team").selectOption({ label: TEAM_NAME });
+  await create.click();
+  await expect(client).toHaveAccessibleDescription("Enter a name");
+  await expect(client).toHaveAttribute("aria-invalid", "true");
+  await expect(form.getByLabel("Project name")).not.toHaveAttribute("aria-invalid");
+  await expect(form.getByRole("alert")).toHaveCount(1);
+  await expect(create).toBeFocused();
+
+  await client.fill("Acme");
+  await create.click();
+  await expect(statusMessage(page, `Project ${name} created`)).toBeVisible();
+  await expect(create).toBeFocused();
+
+  await page.getByRole("button", { name: `Edit ${name}` }).click();
+  const edit = page.getByRole("form", { name: `Edit ${name}` });
+  await edit.getByLabel("Client").fill("   ");
+  await edit.getByRole("button", { name: "Save" }).click();
+  await expect(edit.getByLabel("Client")).toHaveAccessibleDescription("Enter a name");
+  await edit.getByLabel("Client").fill("Acme");
+  await edit.getByRole("button", { name: "Save" }).click();
+  await expect(edit).toHaveCount(0);
+  await expect(page.getByRole("main").getByRole("alert")).toHaveCount(0);
+
+  await page.getByRole("button", { name: `Archive ${name}` }).click();
+  await expect(statusMessage(page, `${name} archived`)).toBeVisible();
+  const restore = page.getByRole("button", { name: `Restore ${name}` });
+  await expect(restore).toBeFocused();
+  await restore.click();
+  await expect(statusMessage(page, `${name} restored`)).toBeVisible();
+  await expect(page.getByRole("button", { name: `Archive ${name}` })).toBeFocused();
+});
+
+test("an invite is revoked once, and the focus moves to the list's heading", async ({ page }) => {
+  const { email } = newPerson();
+  await openAdmin(page, "users", "Send invite");
+  const form = page.getByRole("form", { name: "Invite someone" });
+  await form.getByLabel("Email").fill(email);
+  await form.getByLabel("Team").selectOption({ label: TEAM_NAME });
+  const send = form.getByRole("button", { name: "Send invite" });
+  await send.click();
+  await expect(statusMessage(page, `Invite sent to ${email}`)).toBeVisible();
+  await expect(send).toBeFocused();
+
+  // The refreshed page is held back, so that the second click comes between the API's answer and the new list.
+  await page.route("**/admin/users*", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await route.continue();
+  });
+  let sent = 0;
+  page.on("request", (request) => (sent += request.method() === "DELETE" ? 1 : 0));
+  const revoke = page.getByRole("button", { name: `Revoke invite for ${email}` });
+  const answered = page.waitForResponse((response) => response.request().method() === "DELETE");
+  await revoke.click();
+  await answered;
+  await revoke.dispatchEvent("click");
+  await expect(statusMessage(page, `Invite for ${email} revoked`)).toBeVisible();
+  await expect(revoke).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Pending invites" })).toBeFocused();
+  expect(sent).toBe(1);
+});
+
+test("a save with nothing changed clears the error of the failed one", async ({ page }) => {
+  const person = await createMember();
+  await openAdmin(page, "users", "Send invite");
+  await failUserChanges(page);
+  await page.getByRole("button", { name: `Edit ${person.name}` }).click();
+  const edit = page.getByRole("form", { name: `Edit ${person.name}` });
+  await edit.getByLabel("Role").selectOption("team_lead");
+  await edit.getByRole("button", { name: "Save" }).click();
+  await expect(edit.getByRole("alert")).toBeVisible();
+
+  await edit.getByLabel("Role").selectOption("member");
+  await edit.getByRole("button", { name: "Save" }).click();
+  await expect(edit).toHaveCount(0);
+  await expect(page.getByRole("main").getByRole("alert")).toHaveCount(0);
+});
+
+test("a confirmation keeps the focus on failure and announces success once it is closed", async ({ page }) => {
+  const person = await createMember();
+  await openAdmin(page, "users", "Send invite");
+  await failUserChanges(page);
+  await page.getByRole("button", { name: `Deactivate ${person.name}` }).click();
+  const dialog = page.getByRole("dialog", { name: `Deactivate ${person.name}?` });
+  const confirm = dialog.getByRole("button", { name: "Deactivate", exact: true });
+  await confirm.click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await expect(confirm).toBeFocused();
+  await page.unrouteAll();
+
+  // A modal hides the rest of the page from screen readers, so a message added before it has closed is lost.
+  const closedFirst = page.evaluate(
+    (message) =>
+      new Promise<boolean>((resolve) => {
+        let closed = false;
+        const observer = new MutationObserver(() => {
+          if (document.body.textContent.includes(message)) {
+            observer.disconnect();
+            resolve(closed);
+          }
+          closed = !document.querySelector("dialog[open]");
+        });
+        observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+      }),
+    `${person.name} deactivated`,
+  );
+  await confirm.click();
+  await expect(statusMessage(page, `${person.name} deactivated`)).toBeVisible();
+  expect(await closedFirst).toBe(true);
+  await expect(page.getByRole("button", { name: `Reactivate ${person.name}` })).toBeFocused();
+});
+```
+
+- [ ] **Step 12: Run it**
 
 ```bash
 docker compose -f compose.dev.yaml up -d
 pnpm test:e2e
 ```
 
-Expected: 7 passed.
+Expected: 16 passed.
 
 If the `teamboard_e2e` database does not exist (your dev Postgres volume was created before Task 1's `init.sql`), create it once:
 `docker compose -f compose.dev.yaml exec postgres createdb -U teamboard teamboard_e2e`
 
-- [ ] **Step 12: Commit**
+- [ ] **Step 13: Commit**
 
 ```bash
 git add playwright.config.ts tests/e2e/ scripts/e2e-seed.ts
@@ -12617,25 +13265,37 @@ git commit -m 'test(e2e): cover invite, reset, admin guard, deactivation and log
 ### Task 19: Production Docker setup and Nginx example
 
 **Files:**
-- Create: `scripts/migrate.ts`, `Dockerfile`, `.dockerignore`, `compose.yaml`, `.env.production.example`, `deploy/nginx/teamboard.conf`
+- Create: `scripts/migrate.ts`, `tests/integration/migrate.test.ts`, `Dockerfile`, `.dockerignore`, `compose.yaml`, `.env.production.example`, `deploy/nginx/teamboard.conf`
 - Modify: `.gitignore` (add `!.env.production.example`)
 
-- [ ] **Step 1: Create `scripts/migrate.ts`**
+- [ ] **Step 1: Create `scripts/migrate.ts` and its test**
 
-Production uses this and not `drizzle-kit migrate`, which exits with code 1 without printing the error.
+Production uses this and not `drizzle-kit migrate`, which exits with code 1 without printing the error. It also updates the tables of pg-boss.
 
 ```ts
 import "dotenv/config";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { PgBoss } from "pg-boss";
 import { closeDb, db } from "@/db/client";
 import { errorSummary } from "@/server/jobs/error-summary";
 
 /**
  * Applies the migrations in production. `drizzle-kit migrate` does the same, but exits without
  * saying what failed.
+ *
+ * pg-boss brings its own tables up to date when it starts. Doing that here means that a failure
+ * shows before the old version is replaced.
  */
 async function main() {
   await migrate(db, { migrationsFolder: "drizzle" });
+  // Not getBoss(), which needs every setting: the migrate service has only DATABASE_URL.
+  const boss = new PgBoss({ connectionString: process.env.DATABASE_URL, supervise: false, schedule: false });
+  boss.on("error", (err) => console.error("pg-boss error", errorSummary(err)));
+  try {
+    await boss.start();
+  } finally {
+    await boss.stop();
+  }
   console.log("migrations applied");
 }
 
@@ -12647,8 +13307,55 @@ main()
   .finally(() => closeDb());
 ```
 
+`tests/integration/migrate.test.ts`:
+
+```ts
+import { execFile } from "node:child_process";
+import { Pool } from "pg";
+import { afterEach, describe, expect, it } from "vitest";
+import { pool } from "@/db/client";
+
+const DATABASE = "teamboard_migrate_script";
+
+afterEach(async () => {
+  await pool.query(`drop database if exists ${DATABASE} with (force)`);
+});
+
+/** Runs the real script with only DATABASE_URL set, as the migrate service in compose.yaml does. */
+function migrate(databaseUrl: string) {
+  const env = { PATH: process.env.PATH, DATABASE_URL: databaseUrl } as unknown as NodeJS.ProcessEnv;
+  return new Promise<{ code: unknown; output: string }>((resolve) => {
+    execFile(process.execPath, ["--import", "tsx", "scripts/migrate.ts"], { env, timeout: 30_000 }, (err, stdout, stderr) => {
+      resolve({ code: err ? (err.code ?? "killed") : 0, output: stdout + stderr });
+    });
+  });
+}
+
+describe("scripts/migrate.ts", () => {
+  it("creates the app's tables and pg-boss's own, and can run again", async () => {
+    await pool.query(`create database ${DATABASE}`);
+    const url = new URL(process.env.DATABASE_URL!);
+    url.pathname = `/${DATABASE}`;
+
+    for (let run = 0; run < 2; run++) {
+      const { code, output } = await migrate(url.href);
+      expect(output).toContain("migrations applied");
+      expect(code).toBe(0);
+    }
+
+    const migrated = new Pool({ connectionString: url.href });
+    try {
+      const { rows } = await migrated.query("select to_regclass('public.teams') as app, to_regclass('pgboss.job') as jobs");
+      expect(rows).toEqual([{ app: "teams", jobs: "pgboss.job" }]);
+    } finally {
+      await migrated.end();
+    }
+  });
+});
+```
+
 ```bash
-git add scripts/migrate.ts
+git add scripts/migrate.ts tests/integration/migrate.test.ts
 git commit -m 'chore(db): add a migration script that reports what failed'
 ```
 
@@ -12819,6 +13526,8 @@ BETTER_AUTH_SECRET=
 
 SMTP_HOST=smtp.example.com
 SMTP_PORT=465
+# true: encrypted from the start (port 465). false: STARTTLS (port 587); with an SMTP_USER, nothing is
+# sent unless the server offers it.
 SMTP_SECURE=true
 # Set both, or neither.
 SMTP_USER=
@@ -12833,13 +13542,33 @@ MAIL_FROM="Team Board <noreply@example.com>"
 # Replace board.example.com everywhere, copy to /etc/nginx/sites-available/, link it from
 # sites-enabled, then: nginx -t && systemctl reload nginx
 #
-# First certificate: the port 443 block names files that do not exist yet. Enable only the port 80
-# block, run this, then enable the rest:
+# First certificate: the port 443 block names files that do not exist yet. Leave that block out, reload,
+# run this, then put the block back:
+#   mkdir -p /var/www/certbot
 #   certbot certonly --webroot -w /var/www/certbot -d board.example.com --deploy-hook "systemctl reload nginx"
+
+# Invite and reset links let whoever has them into an account, so the access log leaves out their
+# secret part, in the address and in the Referer. The error log cannot do this: it can hold a link
+# that was opened while the app was down.
+map $request_uri $teamboard_uri {
+    default $request_uri;
+    "~*^(?<teamboard_uri_path>/+(?:invite|api/auth/reset-password)/)" "${teamboard_uri_path}[hidden]";
+    "~*^(?<teamboard_uri_page>[^?]*)\?.*token(?:=|%3D)" "${teamboard_uri_page}?[hidden]";
+}
+map $http_referer $teamboard_referer {
+    default $http_referer;
+    "~*^(?<teamboard_referer_path>[^?]*/(?:invite|reset-password)/)" "${teamboard_referer_path}[hidden]";
+    "~*^(?<teamboard_referer_page>[^?]*)\?.*token(?:=|%3D)" "${teamboard_referer_page}?[hidden]";
+}
+# Nginx's own "combined" format, with those two values.
+log_format teamboard '$remote_addr - $remote_user [$time_local] '
+                     '"$request_method $teamboard_uri $server_protocol" $status $body_bytes_sent '
+                     '"$teamboard_referer" "$http_user_agent"';
 
 server {
     listen 80;
     server_name board.example.com;
+    access_log /var/log/nginx/access.log teamboard;
 
     # Certificate issue and renewal.
     location /.well-known/acme-challenge/ {
@@ -12855,6 +13584,7 @@ server {
     # `http2 on;` needs Nginx 1.25.1. Newer versions accept this older form with a warning.
     listen 443 ssl http2;
     server_name board.example.com;
+    access_log /var/log/nginx/access.log teamboard;
 
     ssl_certificate     /etc/letsencrypt/live/board.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/board.example.com/privkey.pem;
@@ -12868,6 +13598,8 @@ server {
     add_header X-Content-Type-Options nosniff always;
     add_header X-Frame-Options DENY always;
     add_header Referrer-Policy strict-origin-when-cross-origin always;
+    # Not a script policy: that needs a nonce from the app for every page.
+    add_header Content-Security-Policy "object-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
 
     # Above the app's own 64 KB limit, so that the app gives its JSON answer just above that limit.
     # The upload route in M3 needs a location of its own with a larger value.
@@ -12966,6 +13698,17 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm typecheck
+      - name: The migrations match src/db/schema
+        run: |
+          output="$(pnpm db:generate 2>&1 || true)"
+          echo "$output"
+          changes="$(git status --porcelain drizzle)"
+          # For a renamed column drizzle-kit asks a question. Here it cannot: it writes nothing, yet exits 0.
+          if [ -n "$changes" ] || ! grep -q "No schema changes" <<< "$output"; then
+            echo "src/db/schema has changes without a migration. Run pnpm db:generate and commit drizzle/:"
+            echo "$changes"
+            exit 1
+          fi
       # Includes the check that openapi/openapi.json matches the code.
       - run: pnpm test:unit
       - run: pnpm test:integration
@@ -13435,7 +14178,7 @@ After you change an API schema, run `pnpm openapi:generate` and commit [openapi/
 
 ## Branches and CI
 
-The default branch is `master`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `master`. It fails if `openapi/openapi.json` is out of date. On a pull request it also fails for breaking API changes.
+The default branch is `master`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `master`. It fails if `openapi/openapi.json` is out of date or a schema change has no migration. On a pull request it also fails for breaking API changes.
 
 ## Production
 
@@ -13458,7 +14201,7 @@ docker compose --env-file .env.production run --rm worker \
 To update, build and migrate before you replace what is running. If a command fails, the old version keeps running:
 
 ```bash
-git pull
+git pull --ff-only &&
 docker compose --env-file .env.production build &&
 docker compose --env-file .env.production run --rm migrate &&
 docker compose --env-file .env.production up -d
@@ -13466,7 +14209,7 @@ docker compose --env-file .env.production up -d
 
 **Warning:** a plain `up -d --build` also migrates first, but it stops the old version before it migrates. If a migration fails, the old version is already stopped.
 
-The old version runs against the new schema until `up -d`, so a migration must not break it.
+The old version runs against the new schema until `up -d`, so a migration must not break it. `migrate` also updates pg-boss's own tables. The old version's pg-boss keeps working on the newer tables.
 
 The app listens on 127.0.0.1:3000 only. Put Nginx in front with [deploy/nginx/teamboard.conf](deploy/nginx/teamboard.conf). That file also explains the first certificate and what to change behind Cloudflare.
 
