@@ -1,0 +1,75 @@
+# Production. Every command needs the settings file (see .env.production.example):
+#   docker compose --env-file .env.production up -d --build
+
+# Its own project name, so it never shares containers or data with compose.dev.yaml.
+name: teamboard-prod
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+# Built from POSTGRES_PASSWORD, so that the password is written down once.
+x-database-env: &database-env
+  DATABASE_URL: postgres://${POSTGRES_USER:-teamboard}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-teamboard}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-teamboard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env.production and pass --env-file .env.production to docker compose}
+      POSTGRES_DB: ${POSTGRES_DB:-teamboard}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: the temporary server of a first start listens on the socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-teamboard}"]
+      interval: 5s
+      retries: 12
+    logging: *logging
+
+  # Runs once at every `up`. web and worker start only if it succeeds.
+  migrate:
+    build: { context: ., target: worker }
+    command: ["node", "--import", "tsx", "scripts/migrate.ts"]
+    restart: "no"
+    environment: *database-env
+    depends_on:
+      postgres: { condition: service_healthy }
+    logging: *logging
+
+  web:
+    build: { context: ., target: web }
+    restart: unless-stopped
+    env_file: .env.production
+    environment: *database-env
+    depends_on:
+      postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    ports:
+      - "127.0.0.1:3000:3000" # only Nginx on the same machine can reach it
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    mem_limit: 768m
+    logging: *logging
+
+  worker:
+    build: { context: ., target: worker }
+    restart: unless-stopped
+    env_file: .env.production
+    environment: *database-env
+    depends_on:
+      postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    mem_limit: 384m
+    # Longer than pg-boss's 30 s graceful stop, so an email being sent can finish.
+    stop_grace_period: 40s
+    logging: *logging
+
+volumes:
+  pgdata:
