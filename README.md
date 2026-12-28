@@ -58,6 +58,8 @@ After you change an API schema, run `pnpm openapi:generate` and commit [openapi/
 
 The default branch is `master`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `master`. It fails if `openapi/openapi.json` is out of date or a schema change has no migration. On a pull request it also fails for breaking API changes.
 
+- **Commit messages** are one line, `type(scope): summary`, of at most 72 characters. A git hook ([.githooks/commit-msg](.githooks/commit-msg)) refuses anything else. `pnpm install` turns it on.
+
 ## Production
 
 One server with Docker and Nginx. The settings go in `.env.production`, which is never committed:
