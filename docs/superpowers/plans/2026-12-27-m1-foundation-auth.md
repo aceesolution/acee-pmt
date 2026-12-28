@@ -30,6 +30,7 @@ compose.dev.yaml                     dev Postgres + Mailpit
 docker/postgres/init.sql             creates the e2e database
 tsconfig.e2e.json                    lets the e2e dev server leave tsconfig.json alone
 Dockerfile, compose.yaml             production images (web, worker) + Postgres
+.env.production.example              production settings, without values
 deploy/nginx/teamboard.conf          reverse proxy example
 drizzle.config.ts
 drizzle/                             generated SQL migrations
@@ -37,6 +38,7 @@ openapi/openapi.json                 generated, committed API contract
 docs/api-guide.md                    guide for the Flutter developer
 scripts/
   create-admin.ts                    bootstrap the first admin
+  migrate.ts                         applies migrations in production
   generate-openapi.ts                writes openapi/openapi.json
   e2e-seed.ts                        resets the e2e database
 src/
@@ -11641,26 +11643,74 @@ git commit -m 'test(e2e): cover invite, reset, admin guard, deactivation and log
 ### Task 19: Production Docker setup and Nginx example
 
 **Files:**
-- Create: `Dockerfile`, `.dockerignore`, `compose.yaml`, `deploy/nginx/teamboard.conf`
+- Create: `scripts/migrate.ts`, `Dockerfile`, `.dockerignore`, `compose.yaml`, `.env.production.example`, `deploy/nginx/teamboard.conf`
+- Modify: `.gitignore` (add `!.env.production.example`)
 
-- [ ] **Step 1: Create `.dockerignore`**
+- [ ] **Step 1: Create `scripts/migrate.ts`**
 
-```gitignore
-node_modules
-.next
-.next-e2e
-.git
-.env
-.env.*
-!.env.example
-test-results
-playwright-report
+Production uses this and not `drizzle-kit migrate`, which exits with code 1 without printing the error.
+
+```ts
+import "dotenv/config";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { closeDb, db } from "@/db/client";
+import { errorSummary } from "@/server/jobs/error-summary";
+
+/**
+ * Applies the migrations in production. `drizzle-kit migrate` does the same, but exits without
+ * saying what failed.
+ */
+async function main() {
+  await migrate(db, { migrationsFolder: "drizzle" });
+  console.log("migrations applied");
+}
+
+main()
+  .catch((err) => {
+    console.error("migrations failed", errorSummary(err));
+    process.exitCode = 1;
+  })
+  .finally(() => closeDb());
 ```
 
-- [ ] **Step 2: Create `Dockerfile`**
+```bash
+git add scripts/migrate.ts
+git commit -m 'chore(db): add a migration script that reports what failed'
+```
+
+- [ ] **Step 2: Create `.dockerignore`**
+
+```gitignore
+# Settings and secrets never go into the build.
+**/.env
+**/.env.*
+!.env.example
+**/*.pem
+**/*.key
+.claude
+
+# Not needed, or made again inside the image.
+.git
+**/node_modules
+.next
+.next-e2e
+.vercel
+coverage
+test-results
+playwright-report
+*.tsbuildinfo
+next-env.d.ts
+**/.DS_Store
+```
+
+- [ ] **Step 3: Create `Dockerfile`**
+
+The image starts Node directly, so no container needs pnpm or a download. `pnpm` also works offline in the worker image, at the version in `package.json`.
 
 ```dockerfile
 FROM node:24-alpine AS base
+# Corepack installs the pnpm version named in package.json, in a folder every user can read.
+ENV COREPACK_HOME=/usr/local/share/corepack COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
 WORKDIR /app
 
@@ -11668,6 +11718,7 @@ FROM base AS deps
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
+# Needs no settings or secrets. It downloads the fonts from Google Fonts.
 FROM deps AS build
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -11684,112 +11735,214 @@ USER node
 EXPOSE 3000
 CMD ["node", "server.js"]
 
-# Worker and one-off tasks (migrations, create-admin): full source and dependencies.
+# Worker and one-off tasks (migrations, create-admin): source and all dependencies.
 FROM deps AS worker
-COPY . .
-ENV NODE_ENV=production
+COPY tsconfig.json ./
+COPY drizzle ./drizzle
+COPY scripts ./scripts
+COPY src ./src
+ENV NODE_ENV=production COREPACK_ENABLE_NETWORK=0
 USER node
-CMD ["pnpm", "worker"]
+# Node itself, not `pnpm worker`: pnpm may not pass SIGTERM on.
+CMD ["node", "--import", "tsx", "src/worker/index.ts"]
 ```
 
-- [ ] **Step 3: Create `compose.yaml`**
+- [ ] **Step 4: Create `compose.yaml` and `.env.production.example`**
+
+The project is named `teamboard-prod`, apart from `compose.dev.yaml`'s. Compose reads `${POSTGRES_PASSWORD}` only from the shell, `.env` or `--env-file`, so every command passes `--env-file .env.production`. `DATABASE_URL` is built in `compose.yaml` and overrides one set in the file.
 
 ```yaml
+# Production. Every command needs the settings file (see .env.production.example):
+#   docker compose --env-file .env.production up -d --build
+
+# Its own project name, so it never shares containers or data with compose.dev.yaml.
+name: teamboard-prod
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+# Built from POSTGRES_PASSWORD, so that the password is written down once.
+x-database-env: &database-env
+  DATABASE_URL: postgres://${POSTGRES_USER:-teamboard}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-teamboard}
+
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-teamboard}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env.production and pass --env-file .env.production to docker compose}
       POSTGRES_DB: ${POSTGRES_DB:-teamboard}
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-teamboard}"]
-      interval: 10s
-      retries: 5
+      # Over TCP: the temporary server of a first start listens on the socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-teamboard}"]
+      interval: 5s
+      retries: 12
+    logging: *logging
+
+  # Runs once at every `up`. web and worker start only if it succeeds.
+  migrate:
+    build: { context: ., target: worker }
+    command: ["node", "--import", "tsx", "scripts/migrate.ts"]
+    restart: "no"
+    environment: *database-env
+    depends_on:
+      postgres: { condition: service_healthy }
+    logging: *logging
 
   web:
     build: { context: ., target: web }
     restart: unless-stopped
     env_file: .env.production
+    environment: *database-env
     depends_on:
       postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
     ports:
       - "127.0.0.1:3000:3000" # only Nginx on the same machine can reach it
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     mem_limit: 768m
+    logging: *logging
 
   worker:
     build: { context: ., target: worker }
     restart: unless-stopped
     env_file: .env.production
+    environment: *database-env
     depends_on:
       postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
     mem_limit: 384m
     # Longer than pg-boss's 30 s graceful stop, so an email being sent can finish.
     stop_grace_period: 40s
+    logging: *logging
 
 volumes:
   pgdata:
 ```
 
-`.env.production` (not committed) holds the same variables as `.env.example`, with `DATABASE_URL=postgres://teamboard:<POSTGRES_PASSWORD>@postgres:5432/teamboard` and the production `APP_URL`.
+```bash
+# Settings for compose.yaml. Copy to .env.production, which is never committed, fill it in, then:
+#   docker compose --env-file .env.production up -d --build
+# Put a value that contains $ in single quotes.
 
-- [ ] **Step 4: Create `deploy/nginx/teamboard.conf`**
+# Letters and digits only, because it goes into a database URL. Make one with: openssl rand -hex 32
+# It is set when the database is first created; changing it here later does not change the database.
+POSTGRES_PASSWORD=
+
+# The address staff open, with https.
+APP_URL=https://board.example.com
+# At least 32 characters. Make one with: openssl rand -base64 48
+BETTER_AUTH_SECRET=
+
+SMTP_HOST=smtp.example.com
+SMTP_PORT=465
+SMTP_SECURE=true
+# Set both, or neither.
+SMTP_USER=
+SMTP_PASSWORD=
+MAIL_FROM="Team Board <noreply@example.com>"
+```
+
+- [ ] **Step 5: Create `deploy/nginx/teamboard.conf`**
 
 ```nginx
+# Team Board behind Nginx 1.24 or later, on the same machine as `docker compose`.
+# Replace board.example.com everywhere, copy to /etc/nginx/sites-available/, link it from
+# sites-enabled, then: nginx -t && systemctl reload nginx
+#
+# First certificate: the port 443 block names files that do not exist yet. Enable only the port 80
+# block, run this, then enable the rest:
+#   certbot certonly --webroot -w /var/www/certbot -d board.example.com --deploy-hook "systemctl reload nginx"
+
 server {
-    listen 443 ssl;
-    http2 on;
+    listen 80;
+    server_name board.example.com;
+
+    # Certificate issue and renewal.
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    # `http2 on;` needs Nginx 1.25.1. Newer versions accept this older form with a warning.
+    listen 443 ssl http2;
     server_name board.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/board.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/board.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:teamboard:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    server_tokens off;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
 
     client_max_body_size 25m;
 
+    # If Cloudflare proxies this site, $remote_addr is Cloudflare's address, so all staff would share
+    # one set of sign-in limits. Then uncomment both directives, with one set_real_ip_from line for
+    # every range listed at https://www.cloudflare.com/ips/ (check it again now and then). Never trust
+    # CF-Connecting-IP from any other address: whoever can send it can fake their own address.
+    # set_real_ip_from <Cloudflare range>;
+    # real_ip_header   CF-Connecting-IP;
+
+    # For both locations. X-Forwarded-For is replaced, never appended to: sign-in limits depend on it.
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
     location / {
         proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
     }
 
     # Live event streams (added in M4) must not be buffered.
     location ~ ^/api/v1/.*/events$ {
         proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_buffering off;
         proxy_cache off;
         proxy_read_timeout 1h;
     }
 }
-
-server {
-    listen 80;
-    server_name board.example.com;
-    return 301 https://$host$request_uri;
-}
 ```
 
-`X-Forwarded-For` is set to `$remote_addr` (not appended), so clients cannot spoof the IP used for rate limiting.
+`X-Forwarded-For` is set to `$remote_addr` (not appended), so clients cannot spoof the IP used for rate limiting. No Content-Security-Policy is set: `/api/v1/docs` loads a script from jsDelivr, and a policy needs its own decision.
 
-- [ ] **Step 5: Build the images locally**
+- [ ] **Step 6: Run the stack locally**
 
-Run: `docker compose build`
-Expected: both `web` and `worker` images build without errors.
+Use a separate project name and throwaway settings, for example `docker compose -p teamboard-check --env-file <file> up -d --build`, with Nginx and Mailpit added by an override file. Check that:
+- from an empty volume the migrations run, `web` becomes healthy and the worker logs `worker ready`;
+- sign-in through the Nginx file works and the session cookie is `Secure` and `HttpOnly`;
+- a forged `X-Forwarded-For` does not get its own rate limit;
+- a failing migration stops the new `web` and `worker` from starting;
+- `docker compose stop` logs `worker stopping`.
 
-- [ ] **Step 6: Commit**
+Run `nginx -t` on the file with Nginx 1.24 (Ubuntu 24.04) and a current stable version. Newer versions warn that `listen ... http2` is deprecated; that is expected.
+
+- [ ] **Step 7: Commit**
 
 ```bash
-git add Dockerfile .dockerignore compose.yaml deploy/
-git commit -m 'chore(deploy): production docker images, compose and nginx example'
+git add .gitignore .dockerignore .env.production.example Dockerfile compose.yaml deploy/nginx/teamboard.conf
+git commit -m 'chore(deploy): add production docker images, compose and nginx example'
 ```
 
 ---
@@ -12018,14 +12171,31 @@ After changing any API schema, run `pnpm openapi:generate` and commit `openapi/o
 
 ## Production
 
+One server with Docker and Nginx. Put the settings in `.env.production` (never committed):
+
 ```bash
-cp .env.example .env.production   # set real values; DATABASE_URL host is `postgres`
-POSTGRES_PASSWORD=... docker compose up -d --build
-docker compose run --rm worker pnpm db:migrate
-docker compose run --rm -it worker pnpm create-admin --email you@company.com --name "Your Name"
+cp .env.production.example .env.production   # then fill it in; the file says how
+docker compose --env-file .env.production up -d --build
+docker compose --env-file .env.production run --rm worker \
+  node --import tsx scripts/create-admin.ts --email you@company.com --name "Your Name"
 ```
 
-Put Nginx in front using `deploy/nginx/teamboard.conf`. Back up the `pgdata` volume nightly to off-site storage.
+`create-admin` asks for the password without showing it. Every `docker compose` command (`ps`, `logs`, `stop`) needs `--env-file .env.production`.
+
+To update, build and migrate before replacing what is running. If a command fails, the old version keeps running:
+
+```bash
+git pull
+docker compose --env-file .env.production build &&
+docker compose --env-file .env.production run --rm migrate &&
+docker compose --env-file .env.production up -d
+```
+
+A plain `up -d --build` also migrates first, but if a migration fails it has already stopped the old version. The old version also runs against the new schema until `up -d`, so a migration must not break it.
+
+The app listens on 127.0.0.1:3000 only. Put Nginx in front with `deploy/nginx/teamboard.conf`, which also explains the first certificate and what to change behind Cloudflare.
+
+Backups are not set up yet. The design asks for a nightly `pg_dump`, stored off the server, and a restore that has been tested.
 ````
 
 - [ ] **Step 3: Commit**
