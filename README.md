@@ -56,10 +56,10 @@ After you change an API schema, run `pnpm openapi:generate` and commit [openapi/
 
 ## Branches and CI
 
-The default branch is `master`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `master`. It fails if `openapi/openapi.json` is out of date or a schema change has no migration. On a pull request it also fails for breaking API changes.
+The default branch is `main`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `main`. It fails if `openapi/openapi.json` is out of date or a schema change has no migration. On a pull request it also fails for breaking API changes.
 
 - **Commit messages** are one line, `type(scope): summary`, of at most 72 characters. A git hook ([.githooks/commit-msg](.githooks/commit-msg)) refuses anything else. `pnpm install` turns it on.
-- **Pull requests** get a warning above 400 changed lines and fail above 600 ([scripts/pr-size.sh](scripts/pr-size.sh)). Documents, generated files, deleted files and renames do not count. If a pull request cannot be split, add the label `large-pr`. To check a branch yourself: `scripts/pr-size.sh master`.
+- **Pull requests** get a warning above 400 changed lines and fail above 600 ([scripts/pr-size.sh](scripts/pr-size.sh)). Documents, generated files, deleted files and renames do not count. If a pull request cannot be split, add the label `large-pr`. To check a branch yourself: `scripts/pr-size.sh main`.
 
 ## Production
 

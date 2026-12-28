@@ -13660,7 +13660,7 @@ git commit -m 'chore(deploy): add production docker images, compose and nginx ex
 **Files:**
 - Create: `.github/workflows/ci.yml`
 
-`package.json` already has the `packageManager` field that `pnpm/action-setup` reads the pnpm version from. The default branch is `master`.
+`package.json` already has the `packageManager` field that `pnpm/action-setup` reads the pnpm version from. The default branch is `main`.
 
 - [x] **Step 1: Create `.github/workflows/ci.yml`**
 
@@ -13669,13 +13669,13 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels the run it replaces. Every run on master has a group of its
+# A new push to a pull request cancels the run it replaces. Every run on main has a group of its
 # own, so none of them is cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -14178,7 +14178,7 @@ After you change an API schema, run `pnpm openapi:generate` and commit [openapi/
 
 ## Branches and CI
 
-The default branch is `master`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `master`. It fails if `openapi/openapi.json` is out of date or a schema change has no migration. On a pull request it also fails for breaking API changes.
+The default branch is `main`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `main`. It fails if `openapi/openapi.json` is out of date or a schema change has no migration. On a pull request it also fails for breaking API changes.
 
 ## Production
 
@@ -14244,7 +14244,7 @@ Expected: no diff.
 
 - [ ] **Step 3: Check CI on GitHub**
 
-Once the repository has a GitHub remote, push and open a pull request. All three jobs (`test`, `e2e`, `production`) must pass; only there has the workflow really run. Then require them in the protection rules of `master`, if the GitHub plan allows it: without that, a failing check does not stop a merge.
+Once the repository has a GitHub remote, push and open a pull request. All three jobs (`test`, `e2e`, `production`) must pass; only there has the workflow really run. Then require them in the protection rules of `main`, if the GitHub plan allows it: without that, a failing check does not stop a merge.
 
 - [ ] **Step 4: Hand-off checklist for the Flutter developer (M1)**
 
