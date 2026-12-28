@@ -14,5 +14,3 @@ export function isUniqueViolation(err: unknown, constraint?: string): boolean {
   const e = pgError(err);
   return e?.code === "23505" && (constraint === undefined || e.constraint === constraint);
 }
-
-export const isForeignKeyViolation = (err: unknown) => pgError(err)?.code === "23503";
