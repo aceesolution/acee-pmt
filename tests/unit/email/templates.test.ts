@@ -25,4 +25,10 @@ describe("resetPasswordEmail", () => {
     expect(msg.text).toContain("http://app/reset?token=t");
     expect(msg.text).toContain("1 hour");
   });
+
+  it("escapes HTML in the name", () => {
+    const msg = resetPasswordEmail({ to: "a@x.com", name: "<b>Bob</b>", url: "http://app/reset?token=t" });
+    expect(msg.html).not.toContain("<b>Bob</b>");
+    expect(msg.html).toContain("&lt;b&gt;Bob&lt;/b&gt;");
+  });
 });
