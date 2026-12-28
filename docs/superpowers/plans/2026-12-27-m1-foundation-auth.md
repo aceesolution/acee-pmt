@@ -2260,6 +2260,7 @@ import "dotenv/config";
 import { createSmtpMailer } from "@/server/email/mailer";
 import { getBoss, stopBoss } from "@/server/jobs/boss";
 import { startEmailWorker } from "@/server/jobs/email-worker";
+import { errorSummary } from "@/server/jobs/error-summary";
 import { createShutdown } from "./shutdown";
 
 async function main() {
@@ -2273,7 +2274,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(err);
+  console.error("worker failed to start", errorSummary(err));
   process.exit(1);
 });
 ```
@@ -7249,21 +7250,224 @@ git commit -m 'feat(invites): cancel unused invites when an admin loses admin'
 
 **Files:**
 - Create: `scripts/create-admin.ts`
+- Test: `tests/integration/create-admin.test.ts`
 
-- [ ] **Step 1: Implement `scripts/create-admin.ts`**
+The script writes to the database without the API, so it applies the same rules itself (spec, "Validation rules", "First admin").
+
+- [ ] **Step 1: Write `tests/integration/create-admin.test.ts`**
+
+It runs the real script as a child process against the Testcontainers database. `DOTENV_PATH` stops the child from reading `.env`.
+
+```ts
+import { execFile } from "node:child_process";
+import { describe, expect, it, vi } from "vitest";
+import { db, pool } from "@/db/client";
+import { account, user } from "@/db/schema";
+import { TEST_DATABASE_NAME } from "./helpers/test-database";
+import { createUser, signIn } from "./helpers/users";
+
+const PASSWORD = "first-admin-password";
+
+type Options = { email?: string; name?: string; password?: string };
+
+/** Runs the real script. `undefined` leaves the option, or ADMIN_PASSWORD, out. */
+function createAdmin(options: Options = {}) {
+  const { email, name, password } = { email: "admin@example.com", name: "Dev Admin", password: PASSWORD, ...options };
+  const args = ["--import", "tsx", "scripts/create-admin.ts"];
+  if (email !== undefined) args.push("--email", email);
+  if (name !== undefined) args.push("--name", name);
+
+  // Never the dev database: the child gets the test database, and reads no .env.
+  if (!process.env.DATABASE_URL?.endsWith(`/${TEST_DATABASE_NAME}`)) throw new Error("not the test database");
+  const env = { ...process.env, DOTENV_PATH: "/dev/null", ADMIN_PASSWORD: password };
+
+  return new Promise<{ code: number | string; stdout: string; stderr: string }>((resolve) => {
+    execFile(process.execPath, args, { env, timeout: 20_000 }, (err, stdout, stderr) => {
+      resolve({ code: err ? (err.code ?? "killed") : 0, stdout, stderr });
+    });
+  });
+}
+
+const users = () => db.select().from(user);
+
+async function expectRejected(options: Options, message: string) {
+  const result = await createAdmin(options);
+  expect(result.stderr).toContain(message);
+  expect(result.code).toBe(1);
+  expect(result.stdout).toBe("");
+  const password = "password" in options ? options.password : PASSWORD;
+  if (password) expect(result.stderr).not.toContain(password);
+  expect(await users()).toEqual([]);
+}
+
+describe("create-admin", () => {
+  it("creates an active admin with no team who can sign in", async () => {
+    const result = await createAdmin({ email: " Admin@Example.com " });
+
+    const [created, ...others] = await users();
+    expect(others).toEqual([]);
+    expect(created).toMatchObject({
+      email: "admin@example.com",
+      name: "Dev Admin",
+      role: "admin",
+      teamId: null,
+      active: true,
+    });
+    expect(result).toEqual({
+      code: 0,
+      stdout: `Created admin admin@example.com (${created.id}).\n`,
+      stderr: "",
+    });
+    await expect(signIn("admin@example.com", PASSWORD)).resolves.toBeTruthy();
+  });
+
+  it("accepts a name of 80 characters", async () => {
+    const name = "a".repeat(80);
+    expect((await createAdmin({ name })).code).toBe(0);
+    expect(await users()).toMatchObject([{ name }]);
+  });
+
+  it.each([10, 128])("accepts a password of %i characters", async (length) => {
+    const password = "p".repeat(length);
+    const result = await createAdmin({ password });
+    expect(result.code).toBe(0);
+    expect(result.stdout + result.stderr).not.toContain(password);
+    await expect(signIn("admin@example.com", password)).resolves.toBeTruthy();
+  });
+
+  it.each(["email", "name"])("shows the usage when --%s is missing", async (option) => {
+    await expectRejected({ [option]: undefined }, "Usage: pnpm create-admin --email");
+  });
+
+  it("rejects an address that is not an email", async () => {
+    await expectRejected({ email: "not-an-email" }, "not-an-email is not a valid email address.");
+  });
+
+  it.each([
+    ["a blank name", "   ", "Enter a name"],
+    ["a name of 81 characters", "a".repeat(81), "Use 80 characters or fewer"],
+    ["a name with a line break", "Dev\nAdmin", "Remove line breaks"],
+  ])("rejects %s", async (_, name, message) => {
+    await expectRejected({ name }, message);
+  });
+
+  it.each([9, 129])("rejects a password of %i characters", async (length) => {
+    await expectRejected({ password: "p".repeat(length) }, "Password must be 10 to 128 characters.");
+  });
+
+  it("asks for ADMIN_PASSWORD instead of waiting when there is no terminal", async () => {
+    await expectRejected({ password: undefined }, "Set ADMIN_PASSWORD");
+  });
+
+  it.each([
+    ["an email that already has an account", "admin@example.com"],
+    ["an email that differs only in case from an account", "ADMIN@Example.com"],
+  ])("refuses %s", async (_, email) => {
+    await createUser({ email: "admin@example.com" });
+    const before = { users: await users(), accounts: await db.select().from(account) };
+
+    const result = await createAdmin({ email });
+
+    expect(result).toEqual({ code: 1, stdout: "", stderr: "A user with admin@example.com already exists.\n" });
+    expect({ users: await users(), accounts: await db.select().from(account) }).toEqual(before);
+  });
+
+  it("reports an account that appears while it is being created", async () => {
+    const other = await pool.connect();
+    try {
+      // Uncommitted, so the script's lookup does not see it and its insert has to wait for it.
+      await other.query("begin");
+      await other.query("insert into users (name, email) values ('Other', 'admin@example.com')");
+      const running = createAdmin();
+      await vi.waitFor(
+        async () => {
+          const { rowCount } = await pool.query(
+            "select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'",
+          );
+          expect(rowCount).toBe(1);
+        },
+        { timeout: 15_000, interval: 50 },
+      );
+      await other.query("commit");
+
+      expect(await running).toEqual({
+        code: 1,
+        stdout: "",
+        stderr: "A user with admin@example.com already exists.\n",
+      });
+    } finally {
+      // Does nothing after the commit.
+      await other.query("rollback");
+      other.release();
+    }
+    expect(await users()).toMatchObject([{ name: "Other" }]);
+  });
+
+  it("keeps the password and its hash out of the output when the insert fails", async () => {
+    // The account insert is the one that carries the hash.
+    await pool.query(`
+      create function refuse_account() returns trigger language plpgsql
+        as $$ begin raise exception 'accounts are refused'; end $$;
+      create trigger refuse_account before insert on accounts for each row execute function refuse_account();
+    `);
+    try {
+      const result = await createAdmin();
+
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("create-admin failed");
+      expect(result.stderr).toContain("accounts are refused");
+      const output = result.stdout + result.stderr;
+      expect(output).not.toContain(PASSWORD);
+      // A scrypt hash is "salt:key" in hex.
+      expect(output).not.toMatch(/[0-9a-f]{32}:[0-9a-f]{32}/);
+      expect(await users()).toEqual([]);
+    } finally {
+      await pool.query("drop function refuse_account() cascade");
+    }
+  });
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `pnpm test:integration tests/integration/create-admin.test.ts`
+Expected: fails, `scripts/create-admin.ts` does not exist.
+
+- [ ] **Step 3: Implement `scripts/create-admin.ts`**
 
 ```ts
 import "dotenv/config";
+import { Writable } from "node:stream";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { eq } from "drizzle-orm";
 import { closeDb, db } from "@/db/client";
+import { isUniqueViolation } from "@/db/errors";
 import { user } from "@/db/schema";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import { singleLineName } from "@/lib/single-line-name";
 import { z } from "@/server/http/zod";
 import { errorSummary } from "@/server/jobs/error-summary";
 import { createUserWithPassword } from "@/server/users/credentials";
+
+/** Asks on the terminal without showing what is typed. Ctrl+C ends the script. */
+async function askHidden(prompt: string): Promise<string> {
+  process.stdout.write(prompt);
+  // readline puts the terminal in raw mode, so it alone would echo, and its output goes nowhere.
+  const nowhere = new Writable({ write: (_chunk, _encoding, done) => done() });
+  const rl = createInterface({ input: process.stdin, output: nowhere, terminal: true });
+  rl.on("SIGINT", () => {
+    rl.close();
+    process.stdout.write("\n");
+    process.exit(130);
+  });
+  try {
+    return await rl.question("");
+  } finally {
+    rl.close();
+    process.stdout.write("\n");
+  }
+}
 
 async function main() {
   const { values } = parseArgs({ options: { email: { type: "string" }, name: { type: "string" } } });
@@ -7289,20 +7493,28 @@ async function main() {
 
   let password = process.env.ADMIN_PASSWORD;
   if (!password) {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    password = await rl.question(`Password (min ${MIN_PASSWORD_LENGTH} characters): `);
-    rl.close();
+    if (!process.stdin.isTTY) {
+      console.error("Set ADMIN_PASSWORD, or run this in a terminal to type the password.");
+      process.exit(1);
+    }
+    password = await askHidden(`Password (min ${MIN_PASSWORD_LENGTH} characters): `);
   }
   if (password.length < MIN_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
     console.error(`Password must be ${MIN_PASSWORD_LENGTH} to ${MAX_PASSWORD_LENGTH} characters.`);
     process.exit(1);
   }
 
-  const created = await db.transaction(async (tx) => {
-    const [existing] = await tx.select({ id: user.id }).from(user).where(eq(user.email, email));
-    if (existing) return null;
-    return createUserWithPassword(tx, { email, name, role: "admin", teamId: null, password });
-  });
+  const created = await db
+    .transaction(async (tx) => {
+      const [existing] = await tx.select({ id: user.id }).from(user).where(eq(user.email, email));
+      if (existing) return null;
+      return createUserWithPassword(tx, { email, name, role: "admin", teamId: null, password });
+    })
+    .catch((err) => {
+      // Someone else added the address after the lookup.
+      if (isUniqueViolation(err, "users_email_unique")) return null;
+      throw err;
+    });
   if (!created) {
     console.error(`A user with ${email} already exists.`);
     process.exitCode = 1;
@@ -7320,7 +7532,12 @@ main()
   .finally(() => closeDb());
 ```
 
-- [ ] **Step 2: Run it against the dev database**
+- [ ] **Step 4: Run it to verify it passes**
+
+Run: `pnpm test:integration tests/integration/create-admin.test.ts`
+Expected: 17 passed.
+
+- [ ] **Step 5: Run it against the dev database**
 
 ```bash
 pnpm db:migrate
@@ -7329,10 +7546,12 @@ ADMIN_PASSWORD='dev-admin-password' pnpm create-admin --email admin@example.com 
 
 Expected: `Created admin admin@example.com (<uuid>).` Running the same command again prints `A user with admin@example.com already exists.` and exits with code 1.
 
-- [ ] **Step 3: Commit**
+Without `ADMIN_PASSWORD`, run it in a terminal: the password does not show while it is typed, and Ctrl+C at the prompt creates nothing.
+
+- [ ] **Step 6: Commit**
 
 ```bash
-git add scripts/create-admin.ts
+git add scripts/create-admin.ts tests/integration/create-admin.test.ts
 git commit -m 'feat(users): create-admin bootstrap script'
 ```
 
