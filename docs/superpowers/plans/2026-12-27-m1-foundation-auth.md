@@ -7269,14 +7269,16 @@ import { createUser, signIn } from "./helpers/users";
 
 const PASSWORD = "first-admin-password";
 
-type Options = { email?: string; name?: string; password?: string };
+type Options = { email?: string; name?: string; password?: string; extra?: string[] };
 
 /** Runs the real script. `undefined` leaves the option, or ADMIN_PASSWORD, out. */
 function createAdmin(options: Options = {}) {
-  const { email, name, password } = { email: "admin@example.com", name: "Dev Admin", password: PASSWORD, ...options };
+  const defaults = { email: "admin@example.com", name: "Dev Admin", password: PASSWORD, extra: [] };
+  const { email, name, password, extra } = { ...defaults, ...options };
   const args = ["--import", "tsx", "scripts/create-admin.ts"];
   if (email !== undefined) args.push("--email", email);
   if (name !== undefined) args.push("--name", name);
+  args.push(...extra);
 
   // Never the dev database: the child gets the test database, and reads no .env.
   if (!process.env.DATABASE_URL?.endsWith(`/${TEST_DATABASE_NAME}`)) throw new Error("not the test database");
@@ -7342,6 +7344,21 @@ describe("create-admin", () => {
 
   it.each(["email", "name"])("shows the usage when --%s is missing", async (option) => {
     await expectRejected({ [option]: undefined }, "Usage: pnpm create-admin --email");
+  });
+
+  it.each([
+    ["a stray argument", "typed-secret-value"],
+    ["an unknown option", "--password=typed-secret-value"],
+  ])("shows the usage for %s without repeating it", async (_, argument) => {
+    const result = await createAdmin({ extra: [argument] });
+
+    expect(result.stdout + result.stderr).not.toContain("typed-secret-value");
+    expect(result).toEqual({
+      code: 1,
+      stdout: "",
+      stderr: 'Usage: pnpm create-admin --email you@company.com --name "Your Name"\n',
+    });
+    expect(await users()).toEqual([]);
   });
 
   it("rejects an address that is not an email", async () => {
@@ -7488,14 +7505,25 @@ async function askHidden(prompt: string): Promise<string> {
   }
 }
 
+/** The options given, or none if the arguments cannot be parsed. */
+function readOptions() {
+  try {
+    return parseArgs({ options: { email: { type: "string" }, name: { type: "string" } } }).values;
+  } catch {
+    // The error is dropped: its message repeats what was typed, which could be a password.
+    return {};
+  }
+}
+
 async function main() {
-  const { values } = parseArgs({ options: { email: { type: "string" }, name: { type: "string" } } });
+  const values: { email?: string; name?: string } = readOptions();
   if (!values.email || !values.name) {
     console.error('Usage: pnpm create-admin --email you@company.com --name "Your Name"');
     process.exit(1);
   }
 
-  // The invite API's rule, and the format Better Auth checks at sign-in: an address it refuses could never log in.
+  // The invite API's rule. Better Auth checks the same format at sign-in: an address it refuses could
+  // never log in.
   const email = values.email.trim().toLowerCase();
   if (!z.email().max(254).safeParse(email).success) {
     console.error(`${email} is not a valid email address.`);
@@ -7554,7 +7582,7 @@ main()
 - [ ] **Step 4: Run it to verify it passes**
 
 Run: `pnpm test:integration tests/integration/create-admin.test.ts`
-Expected: 19 passed.
+Expected: 21 passed.
 
 - [ ] **Step 5: Run it against the dev database**
 
