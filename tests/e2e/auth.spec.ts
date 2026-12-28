@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { ADMIN, TEAM_NAME, e2eEnv } from "./env";
 import { waitForLink } from "./mailpit";
-import { formError, hydrated, logIn, logInAs, welcome } from "./pages";
+import { formError, hydrated, logIn, logInAs, statusMessage, welcome } from "./pages";
 import { createMember, newPerson } from "./users";
 
 const WRONG_LOGIN = "Email or password is incorrect.";
@@ -27,7 +27,7 @@ test("admin invites a member, who accepts and lands on home", async ({ page, bro
   await form.getByLabel("Role").selectOption("member");
   await form.getByLabel("Team").selectOption({ label: TEAM_NAME });
   await form.getByRole("button", { name: "Send invite" }).click();
-  await expect(page.getByRole("status")).toHaveText(`Invite sent to ${person.email}`);
+  await expect(statusMessage(page, `Invite sent to ${person.email}`)).toBeVisible();
 
   const link = await waitForLink(person.email, new RegExp(`${e2eEnv.APP_URL}/invite/[A-Za-z0-9_-]+`));
 
@@ -56,7 +56,7 @@ test("a password reset by email replaces the old password", async ({ page }) => 
   await hydrated(send);
   await page.getByLabel("Email").fill(person.email);
   await send.click();
-  await expect(page.getByRole("status")).toContainText("we've sent a reset link");
+  await expect(statusMessage(page, "we've sent a reset link")).toBeVisible();
 
   await page.goto(await waitForLink(person.email, new RegExp(`${e2eEnv.APP_URL}/api/auth/reset-password/\\S+`)));
   const save = page.getByRole("button", { name: "Save password" });
@@ -97,7 +97,7 @@ test("deactivating a member ends their session and blocks logging in", async ({ 
   await deactivate.click();
   const dialog = page.getByRole("dialog", { name: `Deactivate ${person.name}?` });
   await dialog.getByRole("button", { name: "Deactivate", exact: true }).click();
-  await expect(page.getByRole("status")).toHaveText(`${person.name} deactivated`);
+  await expect(statusMessage(page, `${person.name} deactivated`)).toBeVisible();
 
   await member.reload();
   await expect(member).toHaveURL(/\/login$/);

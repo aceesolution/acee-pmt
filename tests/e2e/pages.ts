@@ -34,3 +34,8 @@ export async function logInAs(page: Page, user: { email: string; password: strin
 export function formError(page: Page): Locator {
   return page.getByRole("main").getByRole("alert");
 }
+
+/** A success message. Filtered by its text: Next's dev indicator is sometimes a status region too. */
+export function statusMessage(page: Page, text: string): Locator {
+  return page.getByRole("status").filter({ hasText: text });
+}
