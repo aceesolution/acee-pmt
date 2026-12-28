@@ -60,4 +60,26 @@ describe("clientIp", () => {
     expect(clientIp(new Request("http://x", { headers: { "x-real-ip": "3.3.3.3" } }))).toBe("3.3.3.3");
     expect(clientIp(new Request("http://x"))).toBe("unknown");
   });
+
+  const ipOf = (address: string) => clientIp(new Request("http://x", { headers: { "x-forwarded-for": address } }));
+
+  it("counts an IPv6 network (/64) as one address, however it is written", () => {
+    const network = ipOf("2001:db8:1:2::1");
+    for (const same of ["2001:0DB8:0001:0002:ffff:ffff:ffff:ffff", "2001:db8:1:2:3::", "2001:db8:1:2::192.0.2.1"]) {
+      expect(ipOf(same), same).toBe(network);
+    }
+    for (const other of ["2001:db8:1:3::1", "2001:db8::1", "::1"]) expect(ipOf(other), other).not.toBe(network);
+    expect(ipOf("fe80::1%eth0")).toBe(ipOf("fe80::2"));
+  });
+
+  it("treats an IPv4 address written as IPv6 as that IPv4 address", () => {
+    for (const mapped of ["::ffff:192.0.2.1", "::FFFF:c000:201", "0:0:0:0:0:ffff:192.0.2.1"]) {
+      expect(ipOf(mapped), mapped).toBe("192.0.2.1");
+    }
+    expect(ipOf("::ffff:192.0.2.2")).toBe("192.0.2.2");
+  });
+
+  it("leaves text that is not an address as it is", () => {
+    expect(ipOf("not-an-address:1")).toBe("not-an-address:1");
+  });
 });

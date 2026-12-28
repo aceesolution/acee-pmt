@@ -218,7 +218,7 @@ No response has a `Retry-After` header.
 | Password reset request, per IP address | 10 requests. The count clears after 5 minutes without one | `message`, and an `X-Retry-After` header |
 | `invites/accept`, per IP address | 60 in 15 minutes | `/api/v1` format with `details.retryAfterSeconds` |
 
-The other `/api/auth` calls have higher limits per IP address. People in one office can share one IP address.
+The other `/api/auth` calls have higher limits per IP address. People in one office can share one IP address. An IPv6 address counts as its /64 network.
 
 ## Field rules
 
