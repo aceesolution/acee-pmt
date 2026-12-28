@@ -300,6 +300,7 @@ Until Flutter desktop builds exist, staff can install the web app from Chrome or
   - Files are stored outside the public folder and served only to logged-in users.
   - Non-images are served with `Content-Disposition: attachment`; SVG is served as an attachment, never inline.
 - **Email and push failures:** retried by pg-boss with exponential backoff (5 attempts), then recorded as failed. In-app notifications never depend on them. Invalid push tokens are deleted.
+- **Wrong settings:** the web server checks its environment variables when it starts and exits with a message that names the variable, never its value.
 - **Deactivated users:** all sessions and tokens are revoked and login is refused. Their name remains on cards, comments and activity, marked as inactive.
 - **Security:**
   - Rate limits on login, password reset and invite acceptance. Per email and client address in 15 minutes: 10 failed sign-ins, 3 reset requests. Per email from all addresses together: 50 and 10. The low limits count one address only, so that nobody can lock the owner out from elsewhere.
