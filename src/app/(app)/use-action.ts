@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useRef, useState, useTransition } from "react";
-import { actionFailure } from "@/lib/app-errors";
+import { type ActionFailure, actionFailure } from "@/lib/app-errors";
 import { useAnnounce } from "./announcer";
 
 /**
@@ -15,7 +15,7 @@ export function useAction() {
   const announce = useAnnounce();
   const [sending, setSending] = useState(false);
   const [refreshing, startRefresh] = useTransition();
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Extract<ActionFailure, { kind: "message" }> | null>(null);
   const busy = useRef(false);
   const pending = sending || refreshing;
 
@@ -39,7 +39,7 @@ export function useAction() {
         router.refresh();
         return;
       }
-      setError(failure.message);
+      setError(failure);
       busy.current = false;
       setSending(false);
       return;
@@ -53,5 +53,11 @@ export function useAction() {
     setSending(false);
   }
 
-  return { run, pending: sending || refreshing, error, clearError: () => setError(null) };
+  return {
+    run,
+    pending,
+    error: error?.message ?? null,
+    errorField: error?.field,
+    clearError: () => setError(null),
+  };
 }

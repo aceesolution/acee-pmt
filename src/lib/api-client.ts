@@ -40,11 +40,18 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
   return data as T;
 }
 
+const firstIssue = (err: ApiClientError) =>
+  (err.details.issues as { path: string; message: string }[] | undefined)?.[0];
+
+/** The field that `errorMessage` speaks about, as the API names it. */
+export function errorField(err: unknown): string | undefined {
+  return err instanceof ApiClientError ? firstIssue(err)?.path : undefined;
+}
+
 /** First field-level message from a VALIDATION_FAILED error, else the error message. */
 export function errorMessage(err: unknown): string {
   if (err instanceof ApiClientError && err.code !== "INTERNAL") {
-    const issues = err.details.issues as { message: string }[] | undefined;
-    return issues?.[0]?.message ?? err.message;
+    return firstIssue(err)?.message ?? err.message;
   }
   return GENERIC_ERROR;
 }

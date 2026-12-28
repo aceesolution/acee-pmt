@@ -16,11 +16,11 @@ describe("actionFailure", () => {
     });
   });
 
-  it("shows the first field message, and a generic one for anything unknown", () => {
+  it("shows the first field message with its field, and a generic one for anything unknown", () => {
     const invalid = new ApiClientError("VALIDATION_FAILED", "Some fields are invalid", {
       issues: [{ path: "name", message: "Use 60 characters or fewer" }],
     });
-    expect(actionFailure(invalid)).toEqual({ kind: "message", message: "Use 60 characters or fewer" });
+    expect(actionFailure(invalid)).toEqual({ kind: "message", message: "Use 60 characters or fewer", field: "name" });
     expect(actionFailure(new TypeError("x"))).toEqual({ kind: "message", message: GENERIC_ERROR });
   });
 });

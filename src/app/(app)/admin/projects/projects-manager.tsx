@@ -57,16 +57,46 @@ type InputsProps = Choices & {
   /** The assignee already stored, offered even if deactivated. */
   currentAssigneeId: string | null;
   autoFocus?: boolean;
+  error: string | null;
+  errorField?: string;
 };
 
-function ProjectInputs({ draft, onChange, teams, people, currentAssigneeId, autoFocus }: InputsProps) {
+// The two inputs share their messages, such as "Enter a name", so each shows its own.
+const ownsError = (field?: string) => field === "name" || field === "clientName";
+
+function ProjectInputs({
+  draft,
+  onChange,
+  teams,
+  people,
+  currentAssigneeId,
+  autoFocus,
+  error,
+  errorField,
+}: InputsProps) {
+  const errorFor = (field: keyof ProjectDraft) => (error && errorField === field ? error : undefined);
   const set = (field: keyof ProjectDraft) => (e: { target: { value: string } }) =>
     onChange({ ...draft, [field]: e.target.value });
 
   return (
     <>
-      <Field label="Project name" name="name" required autoFocus={autoFocus} value={draft.name} onChange={set("name")} />
-      <Field label="Client" name="clientName" required value={draft.clientName} onChange={set("clientName")} />
+      <Field
+        label="Project name"
+        name="name"
+        required
+        autoFocus={autoFocus}
+        value={draft.name}
+        onChange={set("name")}
+        error={errorFor("name")}
+      />
+      <Field
+        label="Client"
+        name="clientName"
+        required
+        value={draft.clientName}
+        onChange={set("clientName")}
+        error={errorFor("clientName")}
+      />
       <SelectField label="Team" name="teamId" required value={draft.teamId} onChange={set("teamId")}>
         <option value="" disabled>
           Choose a team
@@ -94,10 +124,10 @@ function ProjectInputs({ draft, onChange, teams, people, currentAssigneeId, auto
   );
 }
 
-const inputsGrid = "grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] items-end gap-3";
+const inputsGrid = "grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] items-start gap-3";
 
 function CreateProject({ teams, people }: Choices) {
-  const { run, pending, error } = useAction();
+  const { run, pending, error, errorField } = useAction();
   const [draft, setDraft] = useState(EMPTY);
 
   return (
@@ -118,19 +148,33 @@ function CreateProject({ teams, people }: Choices) {
     >
       <h2 className="text-lg font-bold">New project</h2>
       <div className={inputsGrid}>
-        <ProjectInputs draft={draft} onChange={setDraft} teams={teams} people={people} currentAssigneeId={null} />
-        <button type="submit" disabled={pending || teams.length === 0} aria-busy={pending} className={buttonClass}>
+        <ProjectInputs
+          draft={draft}
+          onChange={setDraft}
+          teams={teams}
+          people={people}
+          currentAssigneeId={null}
+          error={error}
+          errorField={errorField}
+        />
+        <button
+          type="submit"
+          disabled={teams.length === 0}
+          aria-disabled={pending}
+          aria-busy={pending}
+          className={`${buttonClass} self-end`}
+        >
           Create project
         </button>
       </div>
       {teams.length === 0 && <CreateTeamFirst>before creating a project.</CreateTeamFirst>}
-      <ErrorText>{error}</ErrorText>
+      <ErrorText>{ownsError(errorField) ? null : error}</ErrorText>
     </form>
   );
 }
 
 function ProjectRow({ project, teams, people }: { project: Project } & Choices) {
-  const { run, pending, error, clearError } = useAction();
+  const { run, pending, error, errorField, clearError } = useAction();
   // `from` is what the edit started from, so only what the admin changed is sent.
   const [editing, setEditing] = useState<{ from: Project; draft: ProjectDraft } | null>(null);
   const editButton = useRef<HTMLButtonElement>(null);
@@ -176,6 +220,8 @@ function ProjectRow({ project, teams, people }: { project: Project } & Choices) 
               people={people}
               currentAssigneeId={editing.from.defaultAssigneeId}
               autoFocus
+              error={error}
+              errorField={errorField}
             />
           </div>
           <div className="flex gap-2">
@@ -194,7 +240,7 @@ function ProjectRow({ project, teams, people }: { project: Project } & Choices) 
               Cancel
             </button>
           </div>
-          <ErrorText>{error}</ErrorText>
+          <ErrorText>{ownsError(errorField) ? null : error}</ErrorText>
         </form>
       ) : (
         <>
