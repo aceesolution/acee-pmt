@@ -1,0 +1,55 @@
+"use client";
+
+import { useRouter } from "next/navigation";
+import { useRef, useState, useTransition } from "react";
+import { actionFailure } from "@/lib/app-errors";
+import { useAnnounce } from "./announcer";
+
+/**
+ * One change sent to the API from a signed-in page. `pending` lasts until the page shows the result,
+ * so the same thing cannot be sent twice.
+ */
+export function useAction() {
+  const router = useRouter();
+  const announce = useAnnounce();
+  const [sending, setSending] = useState(false);
+  const [refreshing, startRefresh] = useTransition();
+  const [error, setError] = useState<string | null>(null);
+  const busy = useRef(false);
+
+  /**
+   * `onSuccess` is applied together with the refreshed data, so use it to close what shows the old
+   * values. Clear a form inside `action` instead, before more can be typed into it.
+   */
+  async function run(action: () => Promise<unknown>, success: string, onSuccess?: () => void) {
+    if (busy.current) return;
+    busy.current = true;
+    setSending(true);
+    setError(null);
+    announce("");
+    try {
+      await action();
+    } catch (err) {
+      const failure = actionFailure(err);
+      if (failure.kind === "signed-out") {
+        // Still busy: this page is on its way out.
+        router.replace("/login");
+        router.refresh();
+        return;
+      }
+      setError(failure.message);
+      busy.current = false;
+      setSending(false);
+      return;
+    }
+    announce(success);
+    startRefresh(() => {
+      router.refresh();
+      onSuccess?.();
+    });
+    busy.current = false;
+    setSending(false);
+  }
+
+  return { run, pending: sending || refreshing, error, clearError: () => setError(null) };
+}
