@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/db/client";
 import { session, teams, user, verification } from "@/db/schema";
 import { GET, POST } from "@/app/api/auth/[...all]/route";
@@ -16,6 +16,10 @@ const { enqueueEmail } = await import("@/server/jobs/queue");
 
 beforeEach(() => {
   vi.mocked(enqueueEmail).mockClear();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("auth", () => {
@@ -283,6 +287,23 @@ describe("password reset", () => {
     const res = await authPost("/reset-password", { newPassword: "a-brand-new-password", token });
     expect(res.status).toBe(400);
     await expect(signIn(u.email, u.password)).resolves.toBeTruthy();
+  });
+
+  it("keeps a reset link working for an hour", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const u = await createUser();
+    const token = await requestResetToken(u.email);
+    const opened = async () =>
+      (await call(GET, { path: `/api/auth/reset-password/${token}?callbackURL=%2Freset-password` })).headers.get(
+        "location",
+      );
+
+    vi.advanceTimersByTime(59 * 60 * 1000);
+    expect(await opened()).toContain(`token=${token}`);
+    vi.advanceTimersByTime(2 * 60 * 1000);
+    expect(await opened()).toContain("error=INVALID_TOKEN");
+    const res = await authPost("/reset-password", { newPassword: "a-brand-new-password", token });
+    expect(res.status).toBe(400);
   });
 
   it("refuses passwords that are too short or too long, and keeps the token usable", async () => {
