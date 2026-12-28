@@ -31,6 +31,17 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm typecheck
+      - name: The migrations match src/db/schema
+        run: |
+          output="$(pnpm db:generate 2>&1)"
+          echo "$output"
+          changes="$(git status --porcelain drizzle)"
+          # For a renamed column drizzle-kit asks a question. Here it cannot: it writes nothing, yet exits 0.
+          if [ -n "$changes" ] || ! grep -q "No schema changes" <<< "$output"; then
+            echo "src/db/schema has changes without a migration. Run pnpm db:generate and commit drizzle/:"
+            echo "$changes"
+            exit 1
+          fi
       # Includes the check that openapi/openapi.json matches the code.
       - run: pnpm test:unit
       - run: pnpm test:integration
