@@ -12115,139 +12115,361 @@ git commit -m 'chore(ci): check code, API contract, browser tests and production
 
 - [ ] **Step 1: Create `docs/api-guide.md`**
 
+Every statement in it was checked against the running app: field rules, statuses, limits, session lifetime and the curl examples. When the code changes one of them, change the guide with it.
+
 ````markdown
 # Team Board API guide (for the Flutter apps)
 
-## Base URLs
+This guide is for the mobile and desktop apps. The full list of fields and responses is in the OpenAPI file. This guide covers the rules that the file does not show.
 
-- Test server: `https://<test-server>/` (ask the server developer for the address and test accounts)
-- API: `/api/v1/...`
-- OpenAPI contract: `/api/v1/openapi.json` (also committed as `openapi/openapi.json`)
-- Interactive docs: `/api/v1/docs`
+## Addresses
+
+Ask the server developer for the address of the test server and for test accounts.
+
+| Path | What |
+|---|---|
+| `/api/v1/...` | The API |
+| `/api/auth/...` | Sign in, sign out, password reset |
+| `/api/v1/openapi.json` | OpenAPI contract, no login needed. The same file is [openapi/openapi.json](../openapi/openapi.json) |
+| `/api/v1/docs` | The contract as a web page |
 
 ## Generate the Dart client
 
+You need Java for the generator.
+
 ```bash
-npx @openapitools/openapi-generator-cli generate \
-  -i https://<test-server>/api/v1/openapi.json \
-  -g dart-dio -o lib/api
+npx @openapitools/openapi-generator-cli@2.45.0 version-manager set 7.29.0
+
+npx @openapitools/openapi-generator-cli@2.45.0 generate \
+  -i https://test-server.example.com/api/v1/openapi.json \
+  -g dart-dio \
+  -o packages/openapi
+
+cd packages/openapi
+dart pub get
+dart run build_runner build
 ```
 
-Regenerate whenever `openapi/openapi.json` changes. `/api/v1` never has breaking changes; CI fails a pull request that makes one.
+- The first command writes `openapitools.json`, which pins the generator version. Commit it.
+- The last step is required. Without it the package does not compile.
+- The contract has no server address. Pass yours: `Openapi(basePathOverride: 'https://test-server.example.com')`.
+- After sign-in, call `setBearerAuth('bearerAuth', token)`.
+- The sign-in, sign-out and password reset calls are **not** in the OpenAPI file. Write them by hand.
 
-## Logging in (bearer tokens)
+Generate again when the contract changes. We do not plan breaking changes in `/api/v1`. CI checks every pull request on the server for them.
 
-Login is handled by Better Auth under `/api/auth` (not in the OpenAPI file).
+## Sign in
 
-1. `POST /api/auth/sign-in/email` with JSON `{ "email": "...", "password": "..." }`.
-2. On success (200), read the **`set-auth-token`** response header. Store it with `flutter_secure_storage`. Do **not** use the `token` field in the response body: it is unsigned and the server refuses it.
-3. Send `Authorization: Bearer <token>` on every request to `/api/v1/...` and `/api/auth/...`.
-4. `GET /api/v1/me` returns the current user (`id`, `name`, `email`, `role`, `teamId`, `active`, `timeZone`).
-5. Log out: `POST /api/auth/sign-out` with the bearer header. The token stops working.
+1. `POST /api/auth/sign-in/email` with `{ "email": "...", "password": "..." }`.
+2. On 200, read the **`set-auth-token`** response header. Save it with `flutter_secure_storage`.
+3. Send `Authorization: Bearer <token>` on every later request.
+4. Call `GET /api/v1/me` to get the current user.
 
-Wrong email or password returns 401. Sign-in returns 429 after 10 failed attempts for one email within 15 minutes (a successful sign-in clears the count), or after 30 requests a minute from one IP address.
+Do **not** use the `token` field in the response body. The server refuses it.
 
-Under `/api/auth` only these exist: `sign-in/email`, `sign-out`, `get-session`, `request-password-reset` and `reset-password`. Everything else returns 404; change the profile with `PATCH /api/v1/me`. Errors from `/api/auth` have the body `{ "message": "...", "code": "..." }` (`code` may be missing), not the error format below. The exception is an unexpected 500, which may use either format, so rely on the status.
+Do not keep cookies, and do not send an `Origin` header. The server can answer 403 if you do.
+
+Flutter web is not supported: the server sends no CORS headers.
+
+### Sign-in errors
+
+| Status | `code` | Cause |
+|---|---|---|
+| 400 | `INVALID_EMAIL`, `VALIDATION_ERROR`, `PASSWORD_TOO_LONG`, `BAD_REQUEST` | Bad email, missing field, password over 128 characters, or bad JSON |
+| 401 | `INVALID_EMAIL_OR_PASSWORD` | Wrong email or password |
+| 401 | `FAILED_TO_CREATE_SESSION` | Right password, but the account is deactivated |
+| 403 | `INVALID_ORIGIN`, `MISSING_OR_NULL_ORIGIN` | A cookie without an `Origin` header, or a foreign `Origin` header |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | The body was not sent as JSON |
+| 429 | none | Too many attempts |
+| 500 | do not rely on it | Server error |
+
+**For every 401 at sign-in, show the same message: "Wrong email or password".** Do not depend on `FAILED_TO_CREATE_SESSION`. It may change.
+
+Errors under `/api/auth` look like `{ "message": "...", "code": "..." }`. `code` can be missing. This is not the `/api/v1` format.
+
+### How long the token works
+
+- A session lasts **7 days**.
+- Using it extends it. When you use the token more than one day after the last extension, the session gets 7 new days.
+- So the user signs in again only after about a week without using the app.
+- **The token string never changes.** Save it once, at sign-in. You do not need to read `set-auth-token` again.
+- Each sign-in makes a new session. Other devices stay signed in.
+
+A session ends early when:
+
+| Event | Which sessions end |
+|---|---|
+| Sign-out | Only this one |
+| The user resets the password | All of the user's sessions |
+| An admin deactivates the user | All of the user's sessions. Reactivating does not bring them back |
+
+A change of role or team does not end a session. Call `GET /api/v1/me` to see the new values.
+
+When `/api/v1` answers 401, delete the token and show the sign-in screen.
+
+### Sign out
+
+`POST /api/auth/sign-out` with the bearer header and the body `{}`. Then delete the token.
+
+Do not send `Content-Type: application/json` with an empty body: the answer is 400 and the session stays.
+
+Sign-out answers 200 even if the token is already dead.
+
+### Other calls under `/api/auth`
+
+Only these exist: `sign-in/email`, `sign-out`, `get-session`, `request-password-reset` and `reset-password`. Others answer 404. The apps do not need `get-session`. To change the profile, use `PATCH /api/v1/me`.
+
+## Examples
+
+Replace the host, email and password with yours.
+
+### Sign in
+
+`-i` prints the response headers.
+
+```bash
+curl -i https://test-server.example.com/api/auth/sign-in/email \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"your-password"}'
+```
+
+Response (shortened):
+
+```http
+HTTP/1.1 200 OK
+set-auth-token: <your-token>
+
+{"redirect":false,"token":"<do-not-use>","user":{"name":"Example Member","email":"you@example.com", ...}}
+```
+
+### The current user
+
+Copy the value of `set-auth-token`:
+
+```bash
+TOKEN='<your-token>'
+
+curl https://test-server.example.com/api/v1/me \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```json
+{"user":{"id":"00000000-0000-4000-8000-000000000001","name":"Example Member","email":"you@example.com","role":"member","teamId":"00000000-0000-4000-8000-000000000002","active":true,"image":null,"timeZone":null}}
+```
+
+### A validation error
+
+```bash
+curl -X PATCH https://test-server.example.com/api/v1/me \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"timeZone":"+05:45"}'
+```
+
+Status 422:
+
+```json
+{"error":{"code":"VALIDATION_FAILED","message":"Some fields are invalid","details":{"issues":[{"path":"timeZone","message":"Unknown time zone"}]}}}
+```
+
+### Sign out
+
+```bash
+curl -X POST https://test-server.example.com/api/auth/sign-out \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{}'
+```
+
+```json
+{"success":true}
+```
 
 ## Password reset
 
-1. `POST /api/auth/request-password-reset` with `{ "email": "...", "redirectTo": "/reset-password" }`. Returns 200 whether or not the email has an account. More than 3 requests for one email in 15 minutes, or 10 from one IP address in 5 minutes, returns 429.
-2. The user gets an email with a link that opens the web page `/reset-password?token=...`. Resetting happens on the web for now.
+1. `POST /api/auth/request-password-reset` with `{ "email": "...", "redirectTo": "/reset-password" }`.
+2. The answer is 200 whether or not the email has an account.
+3. The user gets an email with a link. It works for 1 hour. The new password is entered on the web page.
 
-## Accepting an invite
+**Always send `redirectTo`, with exactly this value.** Without it the answer is still 200, but the link in the email does not work.
 
-Invite emails link to the web page `/invite/<token>`. If the app handles that link:
+## Accept an invite
 
-1. `POST /api/v1/invites/accept` with `{ "token": "<token>", "name": "...", "password": "..." }` (password at least 10 characters).
-2. On 201, sign in normally with the email from the response and the chosen password.
+An invite email links to the web page `/invite/<token>`. The link works for 7 days. A new invite for the same email replaces the old one. If the app opens this link:
 
-Errors: 404 (link invalid, used or expired), 409 (email already has an account), 422 (invalid fields), 429 (too many attempts).
+1. `POST /api/v1/invites/accept` with `{ "token": "<token>", "name": "...", "password": "..." }`.
+2. On 201, sign in with the email from the response and the new password.
 
-## Errors
+Errors: 404 (link wrong, used or expired), 409 (the email already has an account), 422 (bad fields), 429 (too many attempts).
 
-Every error response has this body:
+## Errors under `/api/v1`
 
 ```json
-{ "error": { "code": "FORBIDDEN", "message": "Human readable", "details": {} } }
+{ "error": { "code": "FORBIDDEN", "message": "You don't have permission to do this", "details": {} } }
 ```
 
-| HTTP | code | Meaning |
+| Status | `code` | Meaning |
 |---|---|---|
-| 401 | UNAUTHENTICATED | No valid session or token: send the user to login |
-| 403 | FORBIDDEN | Logged in but not allowed |
-| 404 | NOT_FOUND | Does not exist |
-| 409 | CONFLICT | Clashes with existing data, or an edit based on an old version |
-| 413 | PAYLOAD_TOO_LARGE | Upload too big |
-| 422 | VALIDATION_FAILED | `details.issues` is a list of `{ path, message }` per field |
-| 429 | RATE_LIMITED | Too many attempts; `details.retryAfterSeconds` when known |
-| 500 | INTERNAL | Server error |
+| 401 | `UNAUTHENTICATED` | No valid token |
+| 403 | `FORBIDDEN` | Signed in but not allowed. Also a request with a foreign `Origin` header and no bearer token |
+| 404 | `NOT_FOUND` | It does not exist |
+| 409 | `CONFLICT` | It clashes with existing data, for example a team name that is taken |
+| 422 | `VALIDATION_FAILED` | Bad input |
+| 429 | `RATE_LIMITED` | Too many attempts. Only `invites/accept` does this |
+| 500 | `INTERNAL` | Server error |
+
+For 422, `details.issues` is usually a list of `{ "path": "...", "message": "..." }`. `path` is the field name, or `""` for the whole body. `details` is empty when the body is not JSON, and when admins try to change their own role or deactivate themselves. Then show `message`.
+
+The code `PAYLOAD_TOO_LARGE` (413) is in the contract, but no endpoint returns it yet.
+
+**The body is not always JSON.** An unknown path gives an HTML 404 page, a wrong method gives an empty 405, and the proxy in front of the server can send HTML errors. Check the status first.
+
+`GET /api/v1/health` is different: it answers `{"status":"ok"}` (200) or `{"status":"unavailable"}` (503).
+
+## Too many requests (429)
+
+No response has a `Retry-After` header.
+
+| Call | Limit | 429 response |
+|---|---|---|
+| Sign-in, per email | 10 attempts in 15 minutes. A successful sign-in or password reset clears the count | `message` only |
+| Sign-in, per IP address | 30 requests. The count clears after 60 seconds without one | `message`, and an `X-Retry-After` header (seconds) |
+| Password reset request, per email | 3 in 15 minutes | `message` only |
+| Password reset request, per IP address | 10 requests. The count clears after 5 minutes without one | `message`, and an `X-Retry-After` header |
+| `invites/accept`, per IP address | 60 in 15 minutes | `/api/v1` format with `details.retryAfterSeconds` |
+
+The other `/api/auth` calls have higher limits per IP address. People in one office can share one IP address.
+
+## Field rules
+
+**Names** (user, team, project, client): spaces at both ends are removed. One line, no tabs or other control characters, at least one letter or number. Any language is fine.
+
+| Field | Maximum length |
+|---|---|
+| Team `name` | 60 |
+| User `name` | 80 |
+| Project `name`, `clientName` | 100 |
+
+Lengths count like Dart's `String.length`.
+
+- **Password:** 10 to 128 characters.
+- **Email:** at most 254 characters in an invite. Capital letters do not matter.
+- **Team:** `team_lead` and `member` need a `teamId`, in an invite and when an admin changes a user's role or team.
+- **`teamId`** must be an existing team.
+- **`defaultAssigneeId`** must be an active user. `null` means nobody. A project keeps its assignee when that user is deactivated, and sending the same id again gives 422. In a `PATCH`, send this field only when the user changes it.
+- **`PATCH` bodies** need at least one known field. Unknown fields are ignored.
+- **`timeZone`** is an IANA name, for example `Asia/Kathmandu`. Offsets such as `+05:45` are refused. The server stores the text as you send it, so use the exact name. `null` in a response means "not set". You cannot send `null`.
+- Admins cannot change their own role or deactivate themselves.
 
 ## Roles
 
-`admin`, `team_lead`, `member`, `front_desk`. Team leads and members always have a `teamId`. Hide actions the user's role cannot do, but the server is the authority.
+`admin`, `team_lead`, `member`, `front_desk`. Hide the actions that a role cannot do. The server still checks every request.
 
-## Endpoints available now (M1)
+## Endpoints now (M1)
 
 | Method and path | Who |
 |---|---|
-| `GET /api/v1/me`, `PATCH /api/v1/me` | anyone logged in |
-| `GET /api/v1/users` | anyone logged in |
+| `GET /api/v1/health` | public |
+| `GET /api/v1/me` | signed in |
+| `PATCH /api/v1/me` | signed in |
+| `GET /api/v1/users` | signed in. `?includeInactive=true`: admin |
 | `PATCH /api/v1/users/{id}` | admin |
-| `GET /api/v1/teams` | anyone logged in |
-| `POST /api/v1/teams`, `PATCH /api/v1/teams/{id}` | admin |
-| `GET /api/v1/projects` | anyone logged in |
-| `POST /api/v1/projects`, `PATCH /api/v1/projects/{id}` | admin |
-| `GET /api/v1/invites`, `POST /api/v1/invites`, `DELETE /api/v1/invites/{id}` | admin |
+| `GET /api/v1/teams` | signed in |
+| `POST /api/v1/teams` | admin |
+| `PATCH /api/v1/teams/{id}` | admin |
+| `GET /api/v1/projects` | signed in. `?includeArchived=true` adds archived ones |
+| `POST /api/v1/projects` | admin |
+| `PATCH /api/v1/projects/{id}` | admin |
+| `GET /api/v1/invites` | admin |
+| `POST /api/v1/invites` | admin |
+| `DELETE /api/v1/invites/{id}` | admin |
 | `POST /api/v1/invites/accept` | public |
 
-Boards and cards arrive in M2–M3; live events and push notifications in M4.
+Lists return everything. There are no pages yet.
+
+Boards and cards come in M2 and M3. Live events and push notifications come in M4.
 
 ## Asking for API changes
 
-Open a GitHub issue in the server repo with the screen, what data you need, and an example request and response.
+Send the server developer the screen, the data you need, and an example request and response.
 ````
 
 - [ ] **Step 2: Replace `README.md`**
 
+No comments inside the command blocks: an interactive zsh passes `# ...` to the command.
+
 ````markdown
 # Team Board
 
-Self-hosted, Trello-like board for the team. Server, API and web app. Spec: `docs/superpowers/specs/2026-12-27-team-board-design.md`. Flutter developers: see `docs/api-guide.md`.
+A self-hosted board for staff: server, API and web app.
+
+- Design: [docs/superpowers/specs/2026-12-27-team-board-design.md](docs/superpowers/specs/2026-12-27-team-board-design.md)
+- For the Flutter developer: [docs/api-guide.md](docs/api-guide.md)
 
 ## Local development
 
-Requirements: Node 24, pnpm, Docker.
+You need Node 24, pnpm and Docker.
 
 ```bash
-cp .env.example .env          # then set BETTER_AUTH_SECRET to a long random string
-docker compose -f compose.dev.yaml up -d   # Postgres :5432, Mailpit :1025 / UI :8025
+cp .env.example .env
+```
+
+In `.env`, replace `BETTER_AUTH_SECRET` with your own value, for example the output of `openssl rand -base64 48`. The app refuses the example value.
+
+```bash
+docker compose -f compose.dev.yaml up -d
 pnpm install
 pnpm db:migrate
-ADMIN_PASSWORD='choose-a-password' pnpm create-admin --email you@company.com --name "Your Name"
-pnpm worker                   # second terminal: sends emails
-pnpm dev                      # http://localhost:3000
+pnpm create-admin --email you@company.com --name "Your Name"
 ```
 
-Emails in development go to Mailpit: http://localhost:8025.
+Docker starts Postgres on port 5432 and Mailpit on ports 1025 and 8025. `create-admin` asks for the password (10 to 128 characters) without showing it.
 
-## Tests
+Then run these in two terminals:
 
 ```bash
-pnpm test:unit
-pnpm test:integration   # needs Docker (Testcontainers)
-pnpm test:e2e           # needs compose.dev.yaml running; uses port 3100 and its own database
+pnpm dev
 ```
+
+```bash
+pnpm worker
+```
+
+The app is at http://localhost:3000. The worker sends the emails. In development they arrive in Mailpit: http://localhost:8025.
+
+## Checks and tests
+
+```bash
+pnpm lint
+pnpm typecheck
+pnpm test:unit
+pnpm test:integration
+pnpm test:e2e
+```
+
+- `test:integration` needs Docker. It starts its own database.
+- `test:e2e` needs the services from `compose.dev.yaml`. It uses port 3100 and its own database, `teamboard_e2e`. Before the first run: `pnpm exec playwright install chromium`.
+- `pnpm test` runs the unit and integration tests.
 
 ## API contract
 
-After changing any API schema, run `pnpm openapi:generate` and commit `openapi/openapi.json`. CI fails if it is out of date, and fails a pull request that has breaking changes.
+After you change an API schema, run `pnpm openapi:generate` and commit [openapi/openapi.json](openapi/openapi.json).
+
+## Branches and CI
+
+The default branch is `master`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests and on pushes to `master`. It fails if `openapi/openapi.json` is out of date. On a pull request it also fails for breaking API changes.
 
 ## Production
 
-One server with Docker and Nginx. Put the settings in `.env.production` (never committed):
+One server with Docker and Nginx. The settings go in `.env.production`, which is never committed:
 
 ```bash
-cp .env.production.example .env.production   # then fill it in; the file says how
+cp .env.production.example .env.production
+```
+
+Fill it in (the file explains how), then start and create the first admin:
+
+```bash
 docker compose --env-file .env.production up -d --build
 docker compose --env-file .env.production run --rm worker \
   node --import tsx scripts/create-admin.ts --email you@company.com --name "Your Name"
@@ -12255,7 +12477,7 @@ docker compose --env-file .env.production run --rm worker \
 
 `create-admin` asks for the password without showing it. Every `docker compose` command (`ps`, `logs`, `stop`) needs `--env-file .env.production`.
 
-To update, build and migrate before replacing what is running. If a command fails, the old version keeps running:
+To update, build and migrate before you replace what is running. If a command fails, the old version keeps running:
 
 ```bash
 git pull
@@ -12264,18 +12486,22 @@ docker compose --env-file .env.production run --rm migrate &&
 docker compose --env-file .env.production up -d
 ```
 
-A plain `up -d --build` also migrates first, but if a migration fails it has already stopped the old version. The old version also runs against the new schema until `up -d`, so a migration must not break it.
+**Warning:** a plain `up -d --build` also migrates first, but it stops the old version before it migrates. If a migration fails, the old version is already stopped.
 
-The app listens on 127.0.0.1:3000 only. Put Nginx in front with `deploy/nginx/teamboard.conf`, which also explains the first certificate and what to change behind Cloudflare.
+The old version runs against the new schema until `up -d`, so a migration must not break it.
 
-Backups are not set up yet. The design asks for a nightly `pg_dump`, stored off the server, and a restore that has been tested.
+The app listens on 127.0.0.1:3000 only. Put Nginx in front with [deploy/nginx/teamboard.conf](deploy/nginx/teamboard.conf). That file also explains the first certificate and what to change behind Cloudflare.
+
+**Backups are not set up yet.** The design asks for a nightly `pg_dump`, stored off the server, and a tested restore.
 ````
 
 - [ ] **Step 3: Commit**
 
 ```bash
-git add docs/api-guide.md README.md
-git commit -m 'docs: api guide for flutter apps and project readme'
+git add docs/api-guide.md
+git commit -m 'docs: add the api guide for the flutter apps'
+git add README.md
+git commit -m 'docs: replace the starter readme with setup and production steps'
 ```
 
 ---
@@ -12303,5 +12529,5 @@ Once the repository has a GitHub remote, push and open a pull request. All three
 
 - Test server running with the production compose setup.
 - One test account per role: admin, team lead, member, front desk.
-- Send her: the spec, `docs/api-guide.md`, the test server URL, `/api/v1/docs`, and the test accounts.
+- Send her: the spec, `docs/api-guide.md`, `openapi/openapi.json`, the test server URL (the web page `/api/v1/docs` shows the contract), and the test accounts.
 ````
