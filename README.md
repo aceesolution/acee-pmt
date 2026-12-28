@@ -79,7 +79,7 @@ docker compose --env-file .env.production run --rm worker \
 To update, build and migrate before you replace what is running. If a command fails, the old version keeps running:
 
 ```bash
-git pull
+git pull --ff-only &&
 docker compose --env-file .env.production build &&
 docker compose --env-file .env.production run --rm migrate &&
 docker compose --env-file .env.production up -d
