@@ -7606,6 +7606,14 @@ git commit -m 'feat(users): create-admin bootstrap script'
 
 ### Task 15: OpenAPI document, docs page and generated contract
 
+What the document has to get right (the Flutter client is generated from it):
+
+- `documentRoute` adds what `handler()` adds: 422 for routes with params, query or body, the cross-site 403 for every method but GET, and 500. `errors` lists only the rest. Health is the exception: it cannot answer 500, and its 503 has its own body.
+- 429 comes only from invite acceptance. The wait is `details.retryAfterSeconds`; there is no `Retry-After` header.
+- `PATCH /users/{id}` has no 409: the last-admin check in `updateUser` cannot be reached, because the acting admin is always another active admin.
+- Request bodies are `required`, and every operation has an `operationId`, which names the generated client's methods.
+- The docs script runs on the app's origin with the user's session, so it is pinned and has an integrity hash. To upgrade, hash the new file and check in a browser that the page still sends nothing to third parties.
+
 **Files:**
 - Create: `src/server/http/openapi.ts`, `src/server/http/openapi-document.ts`, `src/server/{health,teams,users,projects,invites}/openapi.ts`, `src/app/api/v1/openapi.json/route.ts`, `src/app/api/v1/docs/route.ts`, `scripts/generate-openapi.ts`, `openapi/openapi.json` (generated)
 - Test: `tests/unit/http/openapi-document.test.ts`
@@ -7613,44 +7621,151 @@ git commit -m 'feat(users): create-admin bootstrap script'
 - [ ] **Step 1: Write the failing test `tests/unit/http/openapi-document.test.ts`**
 
 ```ts
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { GET as docsPage } from "@/app/api/v1/docs/route";
 import { buildOpenApiDocument } from "@/server/http/openapi-document";
 
-describe("OpenAPI document", () => {
-  const doc = buildOpenApiDocument();
+type Schema = {
+  $ref?: string;
+  type?: string;
+  enum?: string[];
+  required?: string[];
+  properties?: Record<string, Schema>;
+};
+type Content = { "application/json": { schema: Schema } };
+type Operation = {
+  operationId?: string;
+  parameters?: { name: string; required?: boolean; schema: Schema }[];
+  requestBody?: { required?: boolean; content: Content };
+  responses: Record<string, { content?: Content }>;
+};
 
+const doc = buildOpenApiDocument();
+const operations = Object.entries(doc.paths ?? {}).flatMap(([path, item]) =>
+  Object.entries(item as Record<string, Operation>).map(([method, op]) => ({
+    name: `${method.toUpperCase()} ${path}`,
+    method: method.toUpperCase(),
+    op,
+  })),
+);
+const operation = (name: string) => operations.find((o) => o.name === name)!.op;
+const bodyOf = (name: string, status: number) => operation(name).responses[status].content!["application/json"].schema;
+const component = (name: string) => doc.components!.schemas![name] as Schema;
+
+const apiDir = join(process.cwd(), "src/app/api/v1");
+const undocumented = ["openapi.json/route.ts", "docs/route.ts"]; // the document and its viewer
+const methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+
+describe("OpenAPI document", () => {
   it("is OpenAPI 3.1 with bearer auth", () => {
     expect(doc.openapi).toBe("3.1.0");
     expect(doc.components?.securitySchemes?.bearerAuth).toMatchObject({ type: "http", scheme: "bearer" });
   });
 
-  it("documents every M1 endpoint", () => {
-    const operations = Object.entries(doc.paths ?? {}).flatMap(([path, item]) =>
-      Object.keys(item as object).map((method) => `${method.toUpperCase()} ${path}`),
+  it("documents exactly the methods the route files export", async () => {
+    const files = readdirSync(apiDir, { recursive: true, encoding: "utf8" }).filter(
+      (file) => file.endsWith("route.ts") && !undocumented.includes(file),
     );
-    expect(operations.sort()).toEqual(
-      [
-        "GET /api/v1/health",
-        "GET /api/v1/me",
-        "PATCH /api/v1/me",
-        "GET /api/v1/users",
-        "PATCH /api/v1/users/{id}",
-        "GET /api/v1/teams",
-        "POST /api/v1/teams",
-        "PATCH /api/v1/teams/{id}",
-        "GET /api/v1/projects",
-        "POST /api/v1/projects",
-        "PATCH /api/v1/projects/{id}",
-        "GET /api/v1/invites",
-        "POST /api/v1/invites",
-        "DELETE /api/v1/invites/{id}",
-        "POST /api/v1/invites/accept",
-      ].sort(),
-    );
+    const exported: string[] = [];
+    for (const file of files) {
+      const route: object = await import(/* @vite-ignore */ join(apiDir, file));
+      const path = `/api/v1/${file.replace(/\/route\.ts$/, "").replace(/\[(\w+)\]/g, "{$1}")}`;
+      exported.push(...methods.filter((method) => method in route).map((method) => `${method} ${path}`));
+    }
+    expect(operations.map((o) => o.name).sort()).toEqual(exported.sort());
+  });
+
+  it("is what openapi/openapi.json holds (run `pnpm openapi:generate`)", () => {
+    expect(readFileSync("openapi/openapi.json", "utf8")).toBe(`${JSON.stringify(doc, null, 2)}\n`);
+  });
+
+  it("names every operation uniquely, for generated clients", () => {
+    const ids = operations.map((o) => o.op.operationId);
+    expect(ids.filter((id) => !/^[a-z][A-Za-z]+$/.test(id ?? ""))).toEqual([]);
+    expect(new Set(ids).size).toBe(ids.length);
   });
 
   it("documents the shared error body", () => {
     expect(doc.components?.schemas?.Error).toBeDefined();
+    expect(bodyOf("GET /api/v1/me", 401)).toEqual({ $ref: "#/components/schemas/Error" });
+  });
+
+  it("documents the health check's own 503 body, and no 500", () => {
+    expect(bodyOf("GET /api/v1/health", 503).properties?.status.enum).toEqual(["unavailable"]);
+    expect(operation("GET /api/v1/health").responses).not.toHaveProperty("500");
+  });
+
+  it("documents 500 on every other operation", () => {
+    const missing = operations.filter((o) => o.name !== "GET /api/v1/health" && !o.op.responses[500]);
+    expect(missing.map((o) => o.name)).toEqual([]);
+  });
+
+  it("documents 422 wherever input is validated", () => {
+    const validated = operations.filter((o) => o.op.parameters?.length || o.op.requestBody);
+    expect(validated.map((o) => o.name)).toEqual(
+      expect.arrayContaining(["GET /api/v1/users", "GET /api/v1/projects", "DELETE /api/v1/invites/{id}"]),
+    );
+    expect(validated.filter((o) => !o.op.responses[422]).map((o) => o.name)).toEqual([]);
+  });
+
+  it("documents the cross-site 403 on every state-changing operation", () => {
+    const changing = operations.filter((o) => o.method !== "GET");
+    expect(changing.filter((o) => !o.op.responses[403]).map((o) => o.name)).toEqual([]);
+  });
+
+  it("documents what a rate-limited accept sends", () => {
+    expect(bodyOf("POST /api/v1/invites/accept", 429)).toEqual({ $ref: "#/components/schemas/RateLimitError" });
+    const details = component("RateLimitError").properties?.error.properties?.details;
+    expect(details).toMatchObject({ required: ["retryAfterSeconds"] });
+  });
+
+  it.each([
+    ["GET /api/v1/users", "includeInactive"],
+    ["GET /api/v1/projects", "includeArchived"],
+  ])("documents %s ?%s as an optional string", (name, param) => {
+    const found = operation(name).parameters?.find((p) => p.name === param);
+    expect(found?.required).toBeFalsy();
+    expect(found?.schema).toMatchObject({ type: "string", enum: ["true", "false"] });
+  });
+
+  it.each([
+    ["CreateInvite", "teamId"],
+    ["CreateProject", "defaultAssigneeId"],
+  ])("leaves %s.%s optional, as it has a default", (name, field) => {
+    expect(component(name).properties).toHaveProperty(field);
+    expect(component(name).required).not.toContain(field);
+  });
+
+  it("requires every request body", () => {
+    const optional = operations.filter((o) => o.op.requestBody && !o.op.requestBody.required);
+    expect(optional.map((o) => o.name)).toEqual([]);
+  });
+});
+
+describe("docs page", () => {
+  it("loads one pinned script, checked against its hash", async () => {
+    const html = await (await docsPage()).text();
+    const scripts = html.match(/<script[^>]*\ssrc=[^>]*>/g);
+    expect(scripts).toHaveLength(1);
+    expect(scripts![0]).toMatch(/src="https:\/\/cdn\.jsdelivr\.net\/npm\/@scalar\/api-reference@\d+\.\d+\.\d+\/[^"]+\.js"/);
+    expect(scripts![0]).toMatch(/integrity="sha384-[A-Za-z0-9+/]{64}"/);
+    expect(scripts![0]).toContain('crossorigin="anonymous"');
+  });
+
+  it("turns off Scalar's third-party services", async () => {
+    const html = await (await docsPage()).text();
+    const configuration = JSON.parse(html.match(/data-configuration='([^']*)'/)![1]);
+    expect(configuration).toMatchObject({
+      proxyUrl: "",
+      telemetry: false,
+      agent: { disabled: true },
+      mcp: { disabled: true },
+      showDeveloperTools: "never",
+      hideOpenInAiLinks: true,
+      hideClientButton: true,
+    });
   });
 });
 ```
@@ -7658,7 +7773,9 @@ describe("OpenAPI document", () => {
 - [ ] **Step 2: Run it to verify it fails**
 
 Run: `pnpm test:unit tests/unit/http/openapi-document.test.ts`
-Expected: FAIL — cannot resolve `@/server/http/openapi-document`.
+Expected: FAIL — cannot resolve `@/server/http/openapi-document` (and the docs route).
+
+The test finds the operations in the route files, so a new route must be documented to pass. It also fails when `openapi/openapi.json` is stale: run `pnpm openapi:generate` after any change to the document.
 
 - [ ] **Step 3: Implement `src/server/http/openapi.ts`**
 
@@ -7687,6 +7804,18 @@ export const errorSchema = registry.register(
   }),
 );
 
+/** The limiter sends the wait in the body; there is no Retry-After header. */
+const rateLimitErrorSchema = registry.register(
+  "RateLimitError",
+  zod.object({
+    error: zod.object({
+      code: zod.literal("RATE_LIMITED"),
+      message: zod.string(),
+      details: zod.object({ retryAfterSeconds: zod.number().int() }),
+    }),
+  }),
+);
+
 const errorDescriptions: Record<number, string> = {
   401: "Not logged in (UNAUTHENTICATED)",
   403: "Not allowed (FORBIDDEN)",
@@ -7694,49 +7823,72 @@ const errorDescriptions: Record<number, string> = {
   409: "Conflicts with existing data (CONFLICT)",
   422: "Invalid input (VALIDATION_FAILED)",
   429: "Too many attempts (RATE_LIMITED)",
+  500: "Server error (INTERNAL)",
 };
 
-type Method = "get" | "post" | "patch" | "put" | "delete";
+const CROSS_SITE_403 = "Not allowed, or a cross-site request without a bearer token (FORBIDDEN)";
 
+type Method = "get" | "post" | "patch" | "put" | "delete";
+type ResponseDoc = { status: number; description: string; schema?: z.ZodType };
+
+const jsonContent = (schema: z.ZodType) => ({ "application/json": { schema } });
+
+function responseObject({ description, schema }: ResponseDoc) {
+  return schema ? { description, content: jsonContent(schema) } : { description };
+}
+
+/**
+ * Documents one method of a route. `errors` lists what the route itself answers; what `handler()`
+ * adds to it is filled in here: 422 for validated input, the cross-site 403 and 500.
+ */
 export function documentRoute(route: {
   method: Method;
   path: string;
+  operationId: string;
   summary: string;
   tag: string;
   auth?: boolean;
   params?: z.ZodObject;
   query?: z.ZodObject;
   body?: z.ZodType;
-  response: { status: number; description: string; schema?: z.ZodType };
+  response: ResponseDoc;
+  /** Answers with a body of their own instead of the shared error. */
+  otherResponses?: ResponseDoc[];
   errors: number[];
+  /** `false` for a route that cannot fail with the shared 500. */
+  internalError?: false;
 }): void {
-  const success = route.response.schema
-    ? {
-        description: route.response.description,
-        content: { "application/json": { schema: route.response.schema } },
-      }
-    : { description: route.response.description };
+  const changesState = route.method !== "get";
+  const statuses = new Set(route.errors);
+  if (route.params || route.query || route.body) statuses.add(422);
+  if (changesState) statuses.add(403);
+  if (route.internalError !== false) statuses.add(500);
+
+  const errors = [...statuses].map((status) => [
+    status,
+    responseObject({
+      status,
+      description: status === 403 && changesState ? CROSS_SITE_403 : errorDescriptions[status],
+      schema: status === 429 ? rateLimitErrorSchema : errorSchema,
+    }),
+  ]);
 
   registry.registerPath({
     method: route.method,
     path: route.path,
+    operationId: route.operationId,
     summary: route.summary,
     tags: [route.tag],
     security: route.auth === false ? [] : [{ bearerAuth: [] }],
     request: {
       params: route.params,
       query: route.query,
-      body: route.body ? { content: { "application/json": { schema: route.body } } } : undefined,
+      body: route.body ? { required: true, content: jsonContent(route.body) } : undefined,
     },
-    responses: {
-      [route.response.status]: success,
-      ...Object.fromEntries(
-        route.errors.map((status) => [
-          status,
-          { description: errorDescriptions[status], content: { "application/json": { schema: errorSchema } } },
-        ]),
-      ),
-    },
+    responses: Object.fromEntries([
+      ...[route.response, ...(route.otherResponses ?? [])].map((r) => [r.status, responseObject(r)]),
+      ...errors,
+    ]),
   });
 }
 ```
@@ -7750,11 +7902,16 @@ import { z } from "@/server/http/zod";
 documentRoute({
   method: "get",
   path: "/api/v1/health",
+  operationId: "getHealth",
   summary: "Health check (database reachable)",
   tag: "System",
   auth: false,
   response: { status: 200, description: "OK", schema: z.object({ status: z.literal("ok") }) },
+  otherResponses: [
+    { status: 503, description: "Database unreachable", schema: z.object({ status: z.literal("unavailable") }) },
+  ],
   errors: [],
+  internalError: false,
 });
 ```
 
@@ -7768,6 +7925,7 @@ import { teamBody, teamIdParams, teamSchema } from "./schemas";
 documentRoute({
   method: "get",
   path: "/api/v1/teams",
+  operationId: "listTeams",
   summary: "List teams",
   tag: "Teams",
   response: { status: 200, description: "Teams", schema: z.object({ teams: z.array(teamSchema) }) },
@@ -7777,22 +7935,24 @@ documentRoute({
 documentRoute({
   method: "post",
   path: "/api/v1/teams",
+  operationId: "createTeam",
   summary: "Create a team (admin)",
   tag: "Teams",
   body: teamBody,
   response: { status: 201, description: "Created", schema: z.object({ team: teamSchema }) },
-  errors: [401, 403, 409, 422],
+  errors: [401, 403, 409],
 });
 
 documentRoute({
   method: "patch",
   path: "/api/v1/teams/{id}",
+  operationId: "renameTeam",
   summary: "Rename a team (admin)",
   tag: "Teams",
   params: teamIdParams,
   body: teamBody,
   response: { status: 200, description: "Updated", schema: z.object({ team: teamSchema }) },
-  errors: [401, 403, 404, 409, 422],
+  errors: [401, 403, 404, 409],
 });
 ```
 
@@ -7806,6 +7966,7 @@ import { listUsersQuery, updateMeBody, updateUserBody, userIdParams, userSchema 
 documentRoute({
   method: "get",
   path: "/api/v1/me",
+  operationId: "getMe",
   summary: "The logged-in user",
   tag: "Users",
   response: { status: 200, description: "Current user", schema: z.object({ user: userSchema }) },
@@ -7815,16 +7976,18 @@ documentRoute({
 documentRoute({
   method: "patch",
   path: "/api/v1/me",
+  operationId: "updateMe",
   summary: "Update own name or time zone",
   tag: "Users",
   body: updateMeBody,
   response: { status: 200, description: "Updated", schema: z.object({ user: userSchema }) },
-  errors: [401, 422],
+  errors: [401],
 });
 
 documentRoute({
   method: "get",
   path: "/api/v1/users",
+  operationId: "listUsers",
   summary: "List users (includeInactive=true is admin only)",
   tag: "Users",
   query: listUsersQuery,
@@ -7835,12 +7998,13 @@ documentRoute({
 documentRoute({
   method: "patch",
   path: "/api/v1/users/{id}",
+  operationId: "updateUser",
   summary: "Change a user's name, role, team or active status (admin)",
   tag: "Users",
   params: userIdParams,
   body: updateUserBody,
   response: { status: 200, description: "Updated", schema: z.object({ user: userSchema }) },
-  errors: [401, 403, 404, 422],
+  errors: [401, 403, 404],
 });
 ```
 
@@ -7854,6 +8018,7 @@ import { createProjectBody, listProjectsQuery, projectIdParams, projectSchema, u
 documentRoute({
   method: "get",
   path: "/api/v1/projects",
+  operationId: "listProjects",
   summary: "List client projects",
   tag: "Projects",
   query: listProjectsQuery,
@@ -7864,22 +8029,24 @@ documentRoute({
 documentRoute({
   method: "post",
   path: "/api/v1/projects",
+  operationId: "createProject",
   summary: "Create a client project (admin)",
   tag: "Projects",
   body: createProjectBody,
   response: { status: 201, description: "Created", schema: z.object({ project: projectSchema }) },
-  errors: [401, 403, 422],
+  errors: [401, 403],
 });
 
 documentRoute({
   method: "patch",
   path: "/api/v1/projects/{id}",
+  operationId: "updateProject",
   summary: "Update or archive a client project (admin)",
   tag: "Projects",
   params: projectIdParams,
   body: updateProjectBody,
   response: { status: 200, description: "Updated", schema: z.object({ project: projectSchema }) },
-  errors: [401, 403, 404, 422],
+  errors: [401, 403, 404],
 });
 ```
 
@@ -7893,6 +8060,7 @@ import { acceptInviteBody, acceptedUserSchema, createInviteBody, inviteIdParams,
 documentRoute({
   method: "get",
   path: "/api/v1/invites",
+  operationId: "listInvites",
   summary: "List pending invites (admin)",
   tag: "Invites",
   response: { status: 200, description: "Pending invites", schema: z.object({ invites: z.array(inviteSchema) }) },
@@ -7902,16 +8070,18 @@ documentRoute({
 documentRoute({
   method: "post",
   path: "/api/v1/invites",
+  operationId: "createInvite",
   summary: "Invite someone by email (admin). Replaces any pending invite for that email.",
   tag: "Invites",
   body: createInviteBody,
   response: { status: 201, description: "Invite created and emailed", schema: z.object({ invite: inviteSchema }) },
-  errors: [401, 403, 409, 422],
+  errors: [401, 403, 409],
 });
 
 documentRoute({
   method: "delete",
   path: "/api/v1/invites/{id}",
+  operationId: "revokeInvite",
   summary: "Revoke a pending invite (admin)",
   tag: "Invites",
   params: inviteIdParams,
@@ -7922,12 +8092,13 @@ documentRoute({
 documentRoute({
   method: "post",
   path: "/api/v1/invites/accept",
+  operationId: "acceptInvite",
   summary: "Accept an invite and create the account (public). Then sign in normally.",
   tag: "Invites",
   auth: false,
   body: acceptInviteBody,
   response: { status: 201, description: "Account created", schema: z.object({ user: acceptedUserSchema }) },
-  errors: [404, 409, 422, 429],
+  errors: [404, 409, 429],
 });
 ```
 
@@ -7957,7 +8128,7 @@ export function buildOpenApiDocument() {
 - [ ] **Step 10: Run the unit test to verify it passes**
 
 Run: `pnpm test:unit tests/unit/http/openapi-document.test.ts`
-Expected: 3 passed.
+Expected: all pass except the committed-file test, which passes after Step 14.
 
 - [ ] **Step 11: Create `src/app/api/v1/openapi.json/route.ts`**
 
@@ -7970,6 +8141,22 @@ export const GET = () => Response.json(buildOpenApiDocument());
 - [ ] **Step 12: Create `src/app/api/v1/docs/route.ts`**
 
 ```ts
+// Pinned and hash-checked: this script runs on the app's origin, with a signed-in user's session.
+// To upgrade, take the new version's file and hash it: openssl dgst -sha384 -binary <file> | base64
+const script = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0/dist/browser/standalone.js";
+const integrity = "sha384-xe2T/vWpnA8/GyHv6E94/qAF/Ajwj9UzVI2Q5fRon0voFzu5RRIIc+3+XDsFp5zB";
+
+// Scalar's defaults involve its own services; none is needed to read the document and try requests.
+const configuration = JSON.stringify({
+  proxyUrl: "", // requests go straight to this server, never through proxy.scalar.com
+  telemetry: false,
+  agent: { disabled: true },
+  mcp: { disabled: true },
+  showDeveloperTools: "never", // its share and deploy buttons upload the document
+  hideOpenInAiLinks: true,
+  hideClientButton: true,
+});
+
 const html = `<!doctype html>
 <html>
   <head>
@@ -7978,8 +8165,8 @@ const html = `<!doctype html>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
   </head>
   <body>
-    <script id="api-reference" data-url="/api/v1/openapi.json"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+    <script id="api-reference" data-url="/api/v1/openapi.json" data-configuration='${configuration}'></script>
+    <script src="${script}" integrity="${integrity}" crossorigin="anonymous"></script>
   </body>
 </html>`;
 
@@ -8004,7 +8191,7 @@ pnpm openapi:generate
 pnpm dev
 ```
 
-Expected: `openapi/openapi.json` exists. `http://localhost:3000/api/v1/docs` shows the API reference with Teams, Users, Projects, Invites and System sections.
+Expected: `openapi/openapi.json` exists. `http://localhost:3000/api/v1/docs` shows the API reference with Teams, Users, Projects, Invites and System sections, without Ask AI or developer tools.
 
 - [ ] **Step 15: Commit**
 
