@@ -115,24 +115,61 @@ describe("email worker", () => {
     expect(log).toHaveBeenCalledWith("email expired, not sent", { id, kind: "invite" });
   });
 
-  it("leaves a failed job to be retried and logs nothing private", async () => {
-    const logs = (["log", "info", "warn", "error"] as const).map((method) =>
-      vi.spyOn(console, method).mockImplementation(() => {}),
-    );
-    // SMTP errors can quote the recipient and the message back.
-    const failure = Object.assign(new Error("550 secret.person@x.com rejected ?token=secret-token"), {
-      code: "EENVELOPE",
-      responseCode: 421,
-    });
+  const silenceLogs = () =>
+    (["log", "info", "warn", "error"] as const).map((method) => vi.spyOn(console, method).mockImplementation(() => {}));
+
+  // SMTP errors can quote the recipient and the message back.
+  const smtpError = (fields: { code: string; command: string; responseCode?: number }) =>
+    Object.assign(new Error("550 secret.person@x.com rejected ?token=secret-token"), fields);
+
+  it.each([
+    { name: "a temporary refusal of the recipient", code: "EENVELOPE", command: "RCPT TO", responseCode: 451 },
+    { name: "a permanent refusal of the sender", code: "EENVELOPE", command: "MAIL FROM", responseCode: 550 },
+    { name: "a refused login", code: "EAUTH", command: "AUTH PLAIN", responseCode: 535 },
+    { name: "a lost connection", code: "ECONNECTION", command: "CONN", responseCode: undefined },
+  ])("leaves a job to be retried after $name and logs nothing private", async ({ code, command, responseCode }) => {
+    const logs = silenceLogs();
     await enqueueEmail(message());
     const { id } = await storedJob();
 
-    await startEmailWorker(await getBoss(), { send: () => Promise.reject(failure) });
+    const send = () => Promise.reject(smtpError({ code, command, responseCode }));
+    await startEmailWorker(await getBoss(), { send });
 
     await waitFor(async () => (await storedJob()).state === "retry");
-    const calls = logs.flatMap((spy) => spy.mock.calls);
-    expect(calls).toEqual([
-      ["email send failed", { id, kind: "reset", retryCount: 0, code: "EENVELOPE", responseCode: 421 }],
+    expect(logs.flatMap((spy) => spy.mock.calls)).toEqual([
+      ["email send failed", { id, kind: "reset", retryCount: 0, code, responseCode }],
+    ]);
+  });
+
+  it("does not retry when the server refuses the recipient for good", async () => {
+    const logs = silenceLogs();
+    await enqueueEmail(message("invite"));
+    const { id } = await storedJob();
+
+    const send = () => Promise.reject(smtpError({ code: "EENVELOPE", command: "RCPT TO", responseCode: 550 }));
+    await startEmailWorker(await getBoss(), { send });
+
+    await waitFor(async () => (await storedJob()).state === "failed");
+    expect(logs.flatMap((spy) => spy.mock.calls)).toEqual([
+      ["email given up, will not be sent", { id, kind: "invite", retryCount: 0, code: "EENVELOPE", responseCode: 550 }],
+    ]);
+  });
+
+  it("says that it gave up when the last retry fails", async () => {
+    const logs = silenceLogs();
+    await enqueueEmail(message());
+    const { id } = await storedJob();
+    await pool.query(
+      "update pgboss.job set state = 'retry', started_on = now(), retry_count = retry_limit - 1 where id = $1",
+      [id],
+    );
+
+    const send = () => Promise.reject(smtpError({ code: "ECONNECTION", command: "CONN" }));
+    await startEmailWorker(await getBoss(), { send });
+
+    await waitFor(async () => (await storedJob()).state === "failed");
+    expect(logs.flatMap((spy) => spy.mock.calls)).toEqual([
+      ["email given up, will not be sent", { id, kind: "reset", retryCount: 12, code: "ECONNECTION", responseCode: undefined }],
     ]);
   });
 });
