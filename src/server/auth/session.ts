@@ -1,3 +1,4 @@
+import { isAPIError } from "better-auth/api";
 import type { Role } from "@/lib/roles";
 import { getAuth } from "./auth";
 import { isBearerRequest } from "./bearer";
@@ -18,7 +19,14 @@ export type SessionUser = {
  * the row alone would stop GET /api/auth/get-session from renewing the cookie.
  */
 export async function getSessionUser(headers: Headers): Promise<SessionUser | null> {
-  const result = await getAuth().api.getSession({ headers, query: { disableRefresh: !isBearerRequest(headers) } });
+  const result = await getAuth()
+    .api.getSession({ headers, query: { disableRefresh: !isBearerRequest(headers) } })
+    .catch((err: unknown) => {
+      // The session was deleted while Better Auth was extending it. Other failures have the same code.
+      const deleted = isAPIError(err) && err.status === "UNAUTHORIZED" && err.body?.code === "FAILED_TO_GET_SESSION";
+      if (deleted) return null;
+      throw err;
+    });
   if (!result) return null;
   const u = result.user;
   if (!u.active) return null;

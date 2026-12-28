@@ -199,6 +199,27 @@ describe("session renewal", () => {
     expect(await readExpiry()).toBeGreaterThan(Date.now() + 6 * day);
   });
 
+  it("treats a session that is deleted while it is being extended as signed out", async () => {
+    const { token } = await agedSession();
+    const { internalAdapter } = await getAuth().$context;
+    const update = internalAdapter.updateSession;
+    const spy = vi.spyOn(internalAdapter, "updateSession").mockImplementationOnce(async (...args) => {
+      await db.delete(session);
+      return update(...args);
+    });
+    expect(await getSessionUser(new Headers({ authorization: `Bearer ${token}` }))).toBeNull();
+    expect(spy).toHaveBeenCalledOnce();
+  });
+
+  it("still throws when extending the session fails for another reason", async () => {
+    const { token } = await agedSession();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const read = whileWritesFail("sessions", "update", () =>
+      getSessionUser(new Headers({ authorization: `Bearer ${token}` })),
+    );
+    await expect(read).rejects.toMatchObject({ status: "INTERNAL_SERVER_ERROR" });
+  });
+
   it("renews both the row and the cookie on GET /api/auth/get-session", async () => {
     const { cookie, readExpiry } = await agedSession();
     const res = await call(GET, { path: "/api/auth/get-session", headers: { cookie } });
