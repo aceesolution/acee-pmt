@@ -47,6 +47,14 @@ describe("getBoss", () => {
     await expect(getBoss()).resolves.toBeInstanceOf(PgBoss);
   });
 
+  it("starts one instance for simultaneous calls", async () => {
+    const start = vi.spyOn(PgBoss.prototype, "start");
+
+    const [first, second] = await Promise.all([getBoss(), getBoss()]);
+    expect(second).toBe(first);
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
   it("lets stopBoss run while a start is failing", async () => {
     vi.spyOn(PgBoss.prototype, "start").mockRejectedValueOnce(new Error("database is down"));
 
