@@ -6,22 +6,23 @@ const focusRing = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-
 const controlBase = `inline-flex items-center justify-center gap-2 rounded-lg font-semibold disabled:cursor-default disabled:opacity-60 ${focusRing}`;
 
 export const buttonClass = `${controlBase} min-h-11 bg-ink px-4 py-2 text-base text-card enabled:hover:bg-ink-hover enabled:active:translate-y-px`;
-export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm enabled:hover:bg-board enabled:active:translate-y-px`;
+export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm pointer-coarse:min-h-11 enabled:hover:bg-board enabled:active:translate-y-px`;
 export const linkClass = `rounded-sm font-semibold underline decoration-line-strong underline-offset-4 hover:decoration-ink active:text-muted ${focusRing}`;
+export const panelClass = "rounded-xl border border-line bg-card";
 // 16px text, so that iOS does not zoom in on focus.
 const inputClass = `min-h-11 w-full rounded-lg border border-line-strong bg-card px-3 py-2 text-base aria-invalid:border-danger ${focusRing}`;
 
 /** Three columns of cards, the middle one in the accent colour. */
-function Wordmark() {
+export function Wordmark() {
   return (
-    <p className="flex items-center gap-2 font-display text-base font-bold tracking-tight">
+    <span className="flex items-center gap-2 font-display text-base font-bold tracking-tight">
       <svg viewBox="0 0 20 20" className="size-5" aria-hidden="true">
         <rect x="1" y="2" width="5" height="12" rx="1.5" className="fill-ink" />
         <rect x="7.5" y="2" width="5" height="16" rx="1.5" className="fill-accent" />
         <rect x="14" y="2" width="5" height="9" rx="1.5" className="fill-ink" />
       </svg>
       Team Board
-    </p>
+    </span>
   );
 }
 
@@ -121,6 +122,10 @@ export function SelectField({
       </select>
     </div>
   );
+}
+
+export function PageHeading({ children }: { children: React.ReactNode }) {
+  return <h1 className="text-2xl/tight font-bold tracking-tight wrap-anywhere">{children}</h1>;
 }
 
 export function ErrorText({ children }: { children: React.ReactNode }) {
