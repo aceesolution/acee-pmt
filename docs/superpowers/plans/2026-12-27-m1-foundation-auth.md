@@ -1720,22 +1720,22 @@ describe("dev reloads", () => {
 describe("pg-boss error logging", () => {
   const failure = (message: string) => Object.assign(new Error(message), { code: "57P01", detail: "private" });
 
-  it("logs only the message and code of an error event", async () => {
+  it("logs only the message, code and stack of an error event", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
     (await getBoss()).emit("error", failure("connection lost"));
 
-    expect(error.mock.calls).toEqual([["pg-boss error", { message: "connection lost", code: "57P01" }]]);
+    expect(error.mock.calls).toEqual([["pg-boss error", { message: "connection lost", code: "57P01", stack: expect.any(String) }]]);
   });
 
-  it("logs only the message and code when the cleanup stop fails", async () => {
+  it("logs only the message, code and stack when the cleanup stop fails", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(PgBoss.prototype, "createQueue").mockRejectedValueOnce(new Error("no queue"));
     const stop = vi.spyOn(PgBoss.prototype, "stop").mockRejectedValueOnce(failure("cannot stop"));
 
     await expect(getBoss()).rejects.toThrow("no queue");
 
-    expect(error.mock.calls).toEqual([["pg-boss stop failed", { message: "cannot stop", code: "57P01" }]]);
+    expect(error.mock.calls).toEqual([["pg-boss stop failed", { message: "cannot stop", code: "57P01", stack: expect.any(String) }]]);
     await (stop.mock.contexts[0] as PgBoss).stop(); // the mocked call left it running
   });
 });
@@ -1781,11 +1781,31 @@ Expected: FAIL, cannot resolve `@/server/jobs/boss`.
 
 - [ ] **Step 10: Implement `src/server/jobs/error-summary.ts`**
 
+A Drizzle error lists the query parameters in its message and stack, so both come from the driver error under it. `withoutErrorValues` is for the Better Auth logger in Task 8. Task 8 and Task 13 hold the tests.
+
 ```ts
+import { DrizzleQueryError } from "drizzle-orm";
+
 /** What is safe to log from a database error: the whole object can carry query values. */
-export function errorSummary(err: unknown): { message?: string; code?: string } {
-  const { message, code } = (err ?? {}) as { message?: string; code?: string };
-  return { message, code };
+export function errorSummary(err: unknown): { message?: string; code?: string; stack?: string } {
+  // Drizzle's own message, and so its stack, lists the query parameters; the driver's error
+  // underneath does not. All three come from the same object, so that none can bring them back.
+  const source = err instanceof DrizzleQueryError ? err.cause : err;
+  const { message, code, stack } = (source ?? {}) as { message?: string; code?: string; stack?: string };
+  return { message, code, stack };
+}
+
+/**
+ * A log argument with every error in it, however deeply nested in objects and arrays, replaced by
+ * its summary. Anything nested too deeply to check is left out, which also ends cycles.
+ */
+export function withoutErrorValues(value: unknown, depth = 0): unknown {
+  if (value instanceof Error) return errorSummary(value);
+  if (typeof value !== "object" || value === null) return value;
+  if (depth === 4) return "[not logged]";
+  const clean = (item: unknown) => withoutErrorValues(item, depth + 1);
+  if (Array.isArray(value)) return value.map(clean);
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clean(item)]));
 }
 ```
 
@@ -1994,7 +2014,9 @@ Expected: FAIL, cannot resolve `@/server/jobs/email-worker`.
 An SMTP outage must not lose mail, so a reset email is retried for most of its hour and an invite for about a day (30 retries, at most an hour apart). pg-boss restarts `retentionSeconds` at each retry and does not check it when fetching, hence `expiresAt`.
 
 ```ts
-import type { SendOptions } from "pg-boss";
+import { sql } from "drizzle-orm";
+import { type SendOptions, fromDrizzle } from "pg-boss";
+import type { Tx } from "@/db/client";
 import type { EmailKind, EmailMessage } from "@/server/email/templates";
 import { QUEUES, getBoss } from "./boss";
 
@@ -2011,8 +2033,11 @@ const SEND_OPTIONS: Record<EmailKind, SendOptions> = {
   invite: { retryLimit: 30, retryDelayMax: 60 * 60 },
 };
 
-/** Queues an email; the worker sends it, retrying with exponential backoff from 30 s. */
-export async function enqueueEmail(message: EmailMessage): Promise<void> {
+/**
+ * Queues an email; the worker sends it, retrying with exponential backoff from 30 s.
+ * With `tx`, the job is stored only if that transaction commits.
+ */
+export async function enqueueEmail(message: EmailMessage, tx?: Tx): Promise<void> {
   const boss = await getBoss();
   const lifetime = LIFETIME_SECONDS[message.kind];
   // pg-boss restarts the retention period at each retry and does not check it when fetching,
@@ -2023,6 +2048,7 @@ export async function enqueueEmail(message: EmailMessage): Promise<void> {
     retryDelay: 30,
     retryBackoff: true,
     retentionSeconds: lifetime,
+    ...(tx && { db: fromDrizzle(tx, sql) }),
   });
 }
 ```
@@ -2101,7 +2127,7 @@ describe("createShutdown", () => {
 
     await createShutdown(() => Promise.reject(failure), exit)();
 
-    expect(error).toHaveBeenCalledWith("worker stop failed", { message: "connection lost", code: "57P01" });
+    expect(error).toHaveBeenCalledWith("worker stop failed", { message: "connection lost", code: "57P01", stack: failure.stack });
     expect(exit.mock.calls).toEqual([[1]]);
   });
 });
@@ -2277,7 +2303,7 @@ git commit -m 'feat(jobs): email templates, pg-boss queue and worker'
 - Create: `src/server/users/credentials.ts`, `src/server/auth/auth.ts`, `src/server/auth/bearer.ts`, `src/server/auth/session.ts`, `src/server/auth/email-limits.ts`, `src/app/api/auth/[...all]/route.ts`
 - Modify: `src/server/http/rate-limit.ts` (from Task 5: pruning, `clear` and `size`), `tests/integration/setup.ts`
 - Create: `tests/integration/helpers/{users,http,auth-http}.ts`
-- Test: `tests/integration/{auth,auth-limits,auth-ip-limits,auth-endpoints,credentials}.test.ts`, `tests/unit/http/rate-limit.test.ts`
+- Test: `tests/integration/{auth,auth-logging,auth-limits,auth-ip-limits,auth-endpoints,credentials}.test.ts`, `tests/unit/http/rate-limit.test.ts`
 
 Decisions that later tasks depend on:
 - Under `/api/auth` only sign-in, sign-out, get-session and the password reset endpoints exist.
@@ -2434,7 +2460,7 @@ import { env } from "@/lib/env";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import { resetPasswordEmail } from "@/server/email/templates";
 import { ApiError } from "@/server/http/errors";
-import { errorSummary } from "@/server/jobs/error-summary";
+import { errorSummary, withoutErrorValues } from "@/server/jobs/error-summary";
 import { enqueueEmail } from "@/server/jobs/queue";
 import { emailKey, emailLimiters } from "./email-limits";
 
@@ -2505,6 +2531,13 @@ function createAuth() {
       backgroundTasks: { handler: (promise) => void promise },
     },
     disabledPaths: DISABLED_PATHS,
+    // Better Auth and its router print errors whole, and a database error holds its query values:
+    // password hashes, session tokens, addresses. So errors it cannot answer are thrown out to the
+    // route, and everything it logs itself loses them here.
+    onAPIError: { throw: true },
+    logger: {
+      log: (level, ...args) => console[level]("[Better Auth]", ...args.map((arg) => withoutErrorValues(arg))),
+    },
     // Reset tokens are stored hashed, so a leaked database cannot be used to reset passwords.
     verification: { storeIdentifier: "hashed" },
     emailAndPassword: {
@@ -2643,9 +2676,11 @@ export async function getSessionUser(headers: Headers): Promise<SessionUser | nu
 ```ts
 import { toNextJsHandler } from "better-auth/next-js";
 import { getAuth } from "@/server/auth/auth";
+import { errorResponse } from "@/server/http/errors";
 
-export const GET = (req: Request) => toNextJsHandler(getAuth()).GET(req);
-export const POST = (req: Request) => toNextJsHandler(getAuth()).POST(req);
+// Better Auth answers its own API errors and throws the rest; see `onAPIError` in its settings.
+export const GET = (req: Request) => toNextJsHandler(getAuth()).GET(req).catch(errorResponse);
+export const POST = (req: Request) => toNextJsHandler(getAuth()).POST(req).catch(errorResponse);
 ```
 
 - [ ] **Step 7: Create `tests/integration/helpers/users.ts`**
@@ -3098,6 +3133,7 @@ describe("password reset", () => {
       expect(log).toHaveBeenCalledWith("password reset email could not be queued", {
         message: "connection refused",
         code: "ECONNREFUSED",
+        stack: expect.any(String),
       }),
     );
     const logged = JSON.stringify(log.mock.calls);
@@ -3494,6 +3530,193 @@ describe("clientIp", () => {
   it("falls back to x-real-ip, then 'unknown'", () => {
     expect(clientIp(new Request("http://x", { headers: { "x-real-ip": "3.3.3.3" } }))).toBe("3.3.3.3");
     expect(clientIp(new Request("http://x"))).toBe("unknown");
+  });
+});
+```
+
+- [ ] **Step 16b: Write the test `tests/integration/auth-logging.test.ts`**
+
+Makes real queries fail and checks that nothing written to the console, stdout or stderr holds a hash, a token, an address or a password.
+
+```ts
+import { sql } from "drizzle-orm";
+import { inspect } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { GET as AUTH_GET } from "@/app/api/auth/[...all]/route";
+import { GET as getMe } from "@/app/api/v1/me/route";
+import { db } from "@/db/client";
+import { account, session, verification } from "@/db/schema";
+import { getAuth } from "@/server/auth/auth";
+import { authPost, requestResetToken } from "./helpers/auth-http";
+import { call } from "./helpers/http";
+import { createUser, signIn } from "./helpers/users";
+
+vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
+
+const EMAIL = "leak.check@test.local";
+const NEW_PASSWORD = "brand-new-password";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+/** Captures everything written to the console or straight to stdout and stderr. */
+function captureOutput() {
+  const written: string[] = [];
+  for (const method of ["log", "info", "warn", "error", "debug", "trace"] as const) {
+    vi.spyOn(console, method).mockImplementation((...args) => {
+      written.push(args.map((a) => (typeof a === "string" ? a : inspect(a, { depth: 20 }))).join(" "));
+    });
+  }
+  for (const stream of [process.stdout, process.stderr]) {
+    vi.spyOn(stream, "write").mockImplementation((chunk) => {
+      written.push(String(chunk));
+      return true;
+    });
+  }
+  return () => written.join("\n");
+}
+
+/** A signed-in user, and every secret about them that a failing query could carry. */
+async function signedInUser() {
+  const user = await createUser({ email: EMAIL });
+  const { cookie } = await signIn(user.email, user.password);
+  const [{ token }] = await db.select().from(session);
+  const [{ password: hash }] = await db.select().from(account);
+  const secrets = [token, hash!, user.password, NEW_PASSWORD, EMAIL, decodeURIComponent(cookie.split("=")[1])];
+  return { user, cookie, secrets };
+}
+
+/** Makes `operation` on `table` fail inside the database while `run` is running. */
+async function whileWritesFail<T>(table: "sessions" | "accounts", operation: "insert" | "update", run: () => Promise<T>) {
+  await db.execute(sql`create function test_reject_write() returns trigger language plpgsql
+    as $$ begin raise exception 'rejected by test'; end $$`);
+  try {
+    await db.execute(
+      sql.raw(`create trigger test_reject_write before ${operation} on ${table}
+        for each row execute function test_reject_write()`),
+    );
+    return await run();
+  } finally {
+    await db.execute(sql`drop function test_reject_write() cascade`);
+  }
+}
+
+/** Makes every query on `table` fail while `run` is running. */
+async function whileTableIsMissing<T>(table: "sessions" | "users", run: () => Promise<T>) {
+  await db.execute(sql.raw(`alter table ${table} rename to ${table}_hidden`));
+  try {
+    return await run();
+  } finally {
+    await db.execute(sql.raw(`alter table ${table}_hidden rename to ${table}`));
+  }
+}
+
+function expectNoSecrets(output: string, secrets: string[]) {
+  for (const secret of secrets) expect(output).not.toContain(secret);
+  expect(output).not.toContain("params:");
+  // A password hash (salt:key) and a token hash.
+  expect(output).not.toMatch(/[0-9a-f]{32}:[0-9a-f]{64}|[0-9a-f]{64}/);
+}
+
+describe("logging when the database fails under Better Auth", () => {
+  it("keeps the password hash and reset token out of a failed password reset", async () => {
+    const { user, secrets } = await signedInUser();
+    const token = await requestResetToken(user.email);
+    const output = captureOutput();
+
+    const res = await whileWritesFail("accounts", "update", () =>
+      authPost("/reset-password", { token, newPassword: NEW_PASSWORD }),
+    );
+
+    expect(res.status).toBe(500);
+    expect(output()).toContain("rejected by test");
+    expectNoSecrets(output(), [...secrets, token]);
+  });
+
+  it("keeps the session token out of a failed sign-in", async () => {
+    const { user, secrets } = await signedInUser();
+    const output = captureOutput();
+
+    const res = await whileWritesFail("sessions", "insert", () =>
+      authPost("/sign-in/email", { email: user.email, password: user.password }),
+    );
+
+    expect(res.status).toBe(500);
+    expect(output()).toContain("rejected by test");
+    expectNoSecrets(output(), secrets);
+  });
+
+  it("keeps the email address out of a sign-in that cannot look the user up", async () => {
+    const { user, secrets } = await signedInUser();
+    const output = captureOutput();
+
+    const res = await whileTableIsMissing("users", () =>
+      authPost("/sign-in/email", { email: user.email, password: user.password }),
+    );
+
+    expect(res.status).toBe(500);
+    expect(output()).toContain('relation "users" does not exist');
+    expectNoSecrets(output(), secrets);
+  });
+
+  it.each([
+    ["GET /api/auth/get-session", (cookie: string) => call(AUTH_GET, { path: "/api/auth/get-session", headers: { cookie } })],
+    ["GET /api/v1/me", (cookie: string) => call(getMe, { headers: { cookie } })],
+  ])("keeps the session token out of a failed %s", async (_label, request) => {
+    const { cookie, secrets } = await signedInUser();
+    const output = captureOutput();
+
+    const res = await whileTableIsMissing("sessions", () => request(cookie));
+
+    expect(res.status).toBe(500);
+    expect(output()).toContain('relation "sessions" does not exist');
+    expectNoSecrets(output(), secrets);
+  });
+
+  it("summarises errors that are nested inside another log argument", async () => {
+    const { logger } = await getAuth().$context;
+    const output = captureOutput();
+    const failed = await db
+      .insert(verification)
+      .values({ id: "not-a-uuid", identifier: "secret-identifier", value: "secret-value", expiresAt: new Date() })
+      .then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+
+    logger.error("something failed", { attempts: [{ error: failed }] });
+
+    expect(output()).toContain("invalid input syntax");
+    expect(output()).not.toContain("secret-identifier");
+    expect(output()).not.toContain("secret-value");
+  });
+});
+
+// Errors are now thrown out of Better Auth rather than handled in it, which must not change these.
+describe("ordinary Better Auth errors", () => {
+  it("answers a wrong password with 401 and logs no error", async () => {
+    const user = await createUser({ email: EMAIL });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const res = await authPost("/sign-in/email", { email: user.email, password: "wrong-password" });
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ code: "INVALID_EMAIL_OR_PASSWORD", message: "Invalid email or password" });
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("answers too many sign-ins with 429", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const attempt = () => authPost("/sign-in/email", { email: EMAIL, password: "wrong-password" });
+    for (let i = 0; i < 10; i++) expect((await attempt()).status).toBe(401);
+    const res = await attempt();
+    expect(res.status).toBe(429);
+    expect(res.body.message).toBe("Too many requests. Please try again later.");
+  });
+
+  it("answers an unknown reset token with 400", async () => {
+    const res = await authPost("/reset-password", { token: "unknown", newPassword: NEW_PASSWORD });
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ code: "INVALID_TOKEN", message: "Invalid token" });
   });
 });
 ```
@@ -4617,18 +4840,22 @@ describe("sessions on activation changes", () => {
 });
 
 describe("updateUser last-admin guard", () => {
-  it("allows demoting an admin while another stays, but refuses to remove the last one", async () => {
+  it("allows demoting an admin while another stays", async () => {
     const remaining = await createUser({ role: "admin" });
     const other = await createUser({ role: "admin" });
     const actor = { id: remaining.id, role: "admin" as const, teamId: null };
 
     await expect(updateUser(actor, other.id, { role: "front_desk" })).resolves.toMatchObject({ role: "front_desk" });
+  });
 
-    // `remaining` is now the only active admin. Self-changes are refused earlier (422), so call
-    // the service as a different admin id to reach the count check directly.
-    const otherActor = { ...actor, id: "00000000-0000-4000-8000-000000000001" };
-    await expect(updateUser(otherActor, remaining.id, { active: false })).rejects.toMatchObject({ code: "CONFLICT" });
-    await expect(updateUser(otherActor, remaining.id, { role: "front_desk" })).rejects.toMatchObject({ code: "CONFLICT" });
+  // Through the API the actor is an active admin who cannot demote themselves, so one always remains.
+  // Only a caller that passes an out-of-date role for that admin can reach the guard.
+  it("refuses to demote the last active admin, whatever role the caller passes for them", async () => {
+    const only = await createUser({ role: "admin" });
+    const stale = { id: only.id, role: "front_desk" as const, teamId: null };
+
+    await expect(updateUser(stale, only.id, { role: "front_desk" })).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await readUser(only.id)).toMatchObject({ role: "admin", active: true });
   });
 
   it.each([
@@ -4649,10 +4876,57 @@ describe("updateUser last-admin guard", () => {
       ]);
 
       expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
-      expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "CONFLICT" } });
+      expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "FORBIDDEN" } });
       const rows = await db.select().from(user);
       expect(rows.filter((u) => u.role === "admin" && u.active)).toHaveLength(1);
     }
+  });
+});
+
+describe("an admin who is removed while their request is in flight", () => {
+  /** A PATCH whose headers have arrived, so the session is read, but whose body is held back. */
+  function heldBackPatch(headers: Headers, id: string, body: unknown) {
+    let send!: () => void;
+    const released = new Promise<void>((resolve) => (send = resolve));
+    let bodyWanted!: () => void;
+    const sessionRead = new Promise<void>((resolve) => (bodyWanted = resolve));
+    // With no buffer, nothing is pulled until the handler reads the body.
+    const stream = new ReadableStream(
+      {
+        async pull(controller) {
+          bodyWanted();
+          await released;
+          controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const init = { method: "PATCH", headers: { "content-type": "application/json", ...headers }, body: stream };
+    const req = new Request("http://localhost:3000/", { ...init, duplex: "half" } as RequestInit);
+    const response = patchUser(req, { params: Promise.resolve({ id }) });
+    return { sessionRead, send, response };
+  }
+
+  it.each([
+    ["restore their own role", "self", { role: "front_desk" as const }, { role: "admin" }],
+    ["reactivate themselves", "self", { active: false }, { active: true }],
+    ["promote someone else after being demoted", "other", { role: "front_desk" as const }, { role: "admin" }],
+    ["promote someone else after being deactivated", "other", { active: false }, { role: "admin" }],
+  ])("does not let them %s", async (_label, target, removal, attempt) => {
+    const attacker = await loginAs("admin");
+    const remover = await createUser({ role: "admin" });
+    const accomplice = await createUser({ role: "front_desk" });
+    const targetId = target === "self" ? attacker.user.id : accomplice.id;
+    const request = heldBackPatch(attacker.headers, targetId, attempt);
+    await request.sessionRead;
+
+    await updateUser(remover, attacker.user.id, removal);
+    const before = [await readUser(attacker.user.id), await readUser(accomplice.id)];
+    request.send();
+
+    expect((await request.response).status).toBe(403);
+    expect([await readUser(attacker.user.id), await readUser(accomplice.id)]).toEqual(before);
   });
 });
 ```
@@ -4725,7 +4999,7 @@ export const updateMeBody = z
 
 - [ ] **Step 4: Implement `src/server/users/service.ts`**
 
-The deletion of unused invites when an admin stops being an active admin belongs to Task 13, which tests it.
+The actor must be one of the locked active admins: their session was read before the request body, which they can hold back. The deletion of unused invites when an admin stops being an active admin belongs to Task 13, which tests it.
 
 ```ts
 import { and, asc, eq, isNull } from "drizzle-orm";
@@ -4770,16 +5044,17 @@ export async function updateUser(actor: Actor, id: string, patch: UserPatch) {
 
   return db.transaction(async (tx) => {
     // Lock every active admin, in a fixed order and before the target row, so two admins
-    // demoting each other at the same moment can neither both succeed nor deadlock.
-    const mayLoseAdmin = (patch.role !== undefined && patch.role !== "admin") || patch.active === false;
-    const activeAdmins = mayLoseAdmin
-      ? await tx
-          .select({ id: user.id })
-          .from(user)
-          .where(and(eq(user.role, "admin"), eq(user.active, true)))
-          .orderBy(asc(user.id))
-          .for("update")
-      : [];
+    // demoting each other at the same moment can neither both succeed nor deadlock. The actor must
+    // be one of them: their session was read before the body, which they can hold back.
+    const activeAdmins = await tx
+      .select({ id: user.id })
+      .from(user)
+      .where(and(eq(user.role, "admin"), eq(user.active, true)))
+      .orderBy(asc(user.id))
+      .for("update");
+    if (!activeAdmins.some((admin) => admin.id === actor.id)) {
+      throw new ApiError("FORBIDDEN", "You don't have permission to do this");
+    }
 
     const [current] = await tx.select().from(user).where(eq(user.id, userId)).for("update");
     if (!current) throw new ApiError("NOT_FOUND", "User not found");
@@ -5522,8 +5797,8 @@ git commit -m 'feat(projects): client projects with team and default assignee'
 
 **Files:**
 - Create: `src/server/invites/token.ts`, `src/server/invites/schemas.ts`, `src/server/invites/service.ts`, `src/server/invites/accept-limiter.ts`, `src/app/api/v1/invites/route.ts`, `src/app/api/v1/invites/[id]/route.ts`, `src/app/api/v1/invites/accept/route.ts`
-- Modify: `src/server/http/errors.ts`, `src/server/jobs/error-summary.ts`, `src/server/users/service.ts`
-- Test: `tests/unit/invites/token.test.ts`, `tests/integration/invites.test.ts`, `tests/unit/http/errors.test.ts`
+- Modify: `src/server/http/errors.ts`, `src/server/users/service.ts`
+- Test: `tests/unit/invites/token.test.ts`, `tests/integration/{invites,invite-queue,error-summary}.test.ts`, `tests/unit/http/errors.test.ts`
 
 The validation rules are in the "Invites" table of the spec.
 
@@ -5580,30 +5855,19 @@ Expected: 2 passed.
 
 - [ ] **Step 5: Stop unexpected errors logging query values**
 
-A `DrizzleQueryError` lists the query parameters (token and password hashes, addresses) in its message, so logging the error, or even its message, would print them. Add this case to `tests/unit/http/errors.test.ts` (and import `DrizzleQueryError` from `drizzle-orm`), see it fail, then change the two files.
+A `DrizzleQueryError` lists the query parameters (token and password hashes, addresses) in its message, so logging the error, or even its message, would print them. Add this case to `tests/unit/http/errors.test.ts` (and import `DrizzleQueryError` from `drizzle-orm`), see it fail, then change `errors.ts` to log `errorSummary(err)` (Task 7).
 
 ```ts
   it("logs a database error without its query parameters", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     const cause = Object.assign(new Error("connection lost"), { code: "08006" });
     errorResponse(new DrizzleQueryError("insert into t values ($1)", ["secret-hash"], cause));
-    expect(spy.mock.calls).toEqual([["request failed", { message: "connection lost", code: "08006" }]]);
+    expect(spy.mock.calls).toEqual([
+      ["request failed", { message: "connection lost", code: "08006", stack: cause.stack }],
+    ]);
+    expect(JSON.stringify(spy.mock.calls)).not.toContain("secret-hash");
     spy.mockRestore();
   });
-```
-
-`src/server/jobs/error-summary.ts`:
-
-```ts
-import { DrizzleQueryError } from "drizzle-orm";
-
-/** What is safe to log from a database error: the whole object can carry query values. */
-export function errorSummary(err: unknown): { message?: string; code?: string } {
-  // Drizzle's own message lists the query parameters; the driver's error underneath does not.
-  const source = err instanceof DrizzleQueryError ? err.cause : err;
-  const { message, code } = (source ?? {}) as { message?: string; code?: string };
-  return { message, code };
-}
 ```
 
 `src/server/http/errors.ts`:
@@ -6181,6 +6445,47 @@ describe("simultaneous requests", () => {
   });
 });
 
+describe("inviting an email again", () => {
+  it("gives 409 when the earlier invite is accepted while the new one is being sent", async () => {
+    const { admin, id, token } = await pendingInvite({ role: "admin" });
+    vi.mocked(enqueueEmail).mockClear();
+    const rollback = new Error("rollback");
+    let accepting!: ReturnType<typeof accept>;
+    let inviting!: ReturnType<typeof invite>;
+
+    // An uncommitted user with the same email stops the accept after it has claimed the invite.
+    // The new invite has found no account by then, and waits for that claim.
+    await expect(
+      db.transaction(async (tx) => {
+        await tx.insert(user).values({ name: "Holder", email: "a@x.com" });
+        accepting = acceptWith(token);
+        await waitForBlocked(1);
+        inviting = invite(admin.headers, { email: "a@x.com", role: "front_desk" });
+        await waitForBlocked(2);
+        throw rollback;
+      }),
+    ).rejects.toBe(rollback);
+
+    expect((await accepting).status).toBe(201);
+    expect((await inviting).status).toBe(409);
+    expect(await storedInvites()).toMatchObject([{ id, role: "admin", acceptedAt: expect.any(Date) }]);
+    expect(queuedEmails()).toEqual([]);
+  });
+
+  it("keeps the record of an accepted invite", async () => {
+    const { admin, body, id, token } = await pendingInvite();
+    await acceptWith(token);
+    // The app cannot delete users; this is the only way to make the email free again.
+    await db.delete(user).where(eq(user.email, "a@x.com"));
+
+    expect((await invite(admin.headers, body)).status).toBe(201);
+
+    const rows = await storedInvites();
+    expect(rows).toHaveLength(2);
+    expect(rows.find((r) => r.id === id)?.acceptedAt).toBeInstanceOf(Date);
+  });
+});
+
 describe("a failed accept", () => {
   it("leaves the invite usable after a 422", async () => {
     const { token } = await pendingInvite();
@@ -6279,7 +6584,11 @@ describe("invite secrets", () => {
       expect((await acceptWith(token)).status).toBe(500);
     });
     expect(logs()).toContain("rejected by test");
-    expect(logs()).not.toContain("credential");
+    // Drizzle's message would bring the parameters with it: the address, the name, the hash.
+    expect(logs()).not.toContain("Failed query");
+    expect(logs()).not.toContain("params:");
+    expect(logs()).not.toContain("a@x.com");
+    expect(logs()).not.toMatch(/[0-9a-f]{32}:/);
     expect(logs()).not.toContain(PASSWORD);
     expect(logs()).not.toMatch(/[0-9a-f]{64}/);
   });
@@ -6372,14 +6681,25 @@ describe("invites of an admin who stops being an active admin", () => {
     expect(await storedInvites()).toEqual(before);
   });
 
-  it.each(LOSSES)("deletes nothing when %s the last active admin is refused", async (_label, change) => {
+  it.each(LOSSES)("deletes nothing when %s an admin is refused", async (_label, change) => {
     const sender = await loginAs("admin");
     await sendInvite(sender.headers, "a@x.com");
     const before = await storedInvites();
 
-    // A different actor id, because changing yourself is refused earlier.
     const actor = { ...sender.user, id: UNKNOWN_ID };
-    await expect(updateUser(actor, sender.user.id, change)).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(updateUser(actor, sender.user.id, change)).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    expect(await storedInvites()).toEqual(before);
+  });
+
+  it("deletes nothing when demoting the last active admin is refused", async () => {
+    const sender = await loginAs("admin");
+    await sendInvite(sender.headers, "a@x.com");
+    const before = await storedInvites();
+
+    // Only a caller with an out-of-date role for the admin themselves gets as far as this guard.
+    const stale = { ...sender.user, role: "front_desk" as const };
+    await expect(updateUser(stale, sender.user.id, { role: "front_desk" })).rejects.toMatchObject({ code: "CONFLICT" });
 
     expect(await storedInvites()).toEqual(before);
   });
@@ -6527,11 +6847,11 @@ export const acceptedUserSchema = z
 
 - [ ] **Step 9: Implement `src/server/invites/service.ts`**
 
-A unique violation on the pending invite or on the user email becomes 409. `assertStillActiveAdmin` pairs with the deletion in Step 14.
+A unique violation on the pending invite or on the user email becomes 409. The account is looked up again after the old invite is deleted, because the delete waits for an accept of it. The email job is stored in the same transaction, so a failure to queue leaves the old link working. `assertStillActiveAdmin` pairs with the deletion in Step 14.
 
 ```ts
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
-import { type Tx, db } from "@/db/client";
+import { type DbExecutor, type Tx, db } from "@/db/client";
 import { isUniqueViolation } from "@/db/errors";
 import { invites, user } from "@/db/schema";
 import { env } from "@/lib/env";
@@ -6575,8 +6895,10 @@ async function assertStillActiveAdmin(tx: Tx, userId: string): Promise<void> {
   }
 }
 
-async function emailHasAccount(email: string): Promise<boolean> {
-  const [row] = await db.select({ id: user.id }).from(user).where(eq(user.email, email));
+const emailTaken = () => new ApiError("CONFLICT", "A user with this email already exists");
+
+async function emailHasAccount(email: string, executor: DbExecutor = db): Promise<boolean> {
+  const [row] = await executor.select({ id: user.id }).from(user).where(eq(user.email, email));
   return Boolean(row);
 }
 
@@ -6585,7 +6907,7 @@ export async function createInvite(
   input: { email: string; role: Role; teamId: string | null },
 ) {
   const email = input.email.toLowerCase();
-  if (await emailHasAccount(email)) throw new ApiError("CONFLICT", "A user with this email already exists");
+  if (await emailHasAccount(email)) throw emailTaken();
   if (input.teamId) await assertTeamExists(input.teamId);
 
   const token = generateInviteToken();
@@ -6593,6 +6915,8 @@ export async function createInvite(
     await assertStillActiveAdmin(tx, actor.id);
     // Only one pending invite per email: a new invite replaces the old one and its link.
     await tx.delete(invites).where(and(eq(invites.email, email), isNull(invites.acceptedAt)));
+    // Again, now: the delete waited for any accept of the old invite, which creates the account.
+    if (await emailHasAccount(email, tx)) throw emailTaken();
     const [inserted] = await tx
       .insert(invites)
       .values({
@@ -6604,6 +6928,9 @@ export async function createInvite(
         invitedBy: actor.id,
       })
       .returning();
+    // In the same transaction: a failure here leaves the old invite, and its link, in place.
+    const url = `${env().APP_URL}/invite/${token}`;
+    await enqueueEmail(inviteEmail({ to: email, inviterName: actor.name, url }), tx);
     return inserted;
   }).catch((err: unknown) => {
     // Two invites for the same email at the same moment: the database lets only one through.
@@ -6613,7 +6940,6 @@ export async function createInvite(
     throw err;
   });
 
-  await enqueueEmail(inviteEmail({ to: email, inviterName: actor.name, url: `${env().APP_URL}/invite/${token}` }));
   return toInviteDto(row);
 }
 
@@ -6643,7 +6969,7 @@ export async function acceptInvite(input: { token: string; name: string; passwor
     if (!invite) throw new ApiError("NOT_FOUND", "This invite link is invalid or has expired");
 
     const [existing] = await tx.select({ id: user.id }).from(user).where(eq(user.email, invite.email));
-    if (existing) throw new ApiError("CONFLICT", "A user with this email already exists");
+    if (existing) throw emailTaken();
 
     const created = await createUserWithPassword(tx, {
       email: invite.email,
@@ -6657,7 +6983,7 @@ export async function acceptInvite(input: { token: string; name: string; passwor
   return accepted.catch((err: unknown) => {
     // The account was created between the lookup above and the insert.
     if (isUniqueViolation(err, "users_email_unique")) {
-      throw new ApiError("CONFLICT", "A user with this email already exists");
+      throw emailTaken();
     }
     throw err;
   });
@@ -6730,10 +7056,168 @@ export const POST = handler({ auth: false, body: acceptInviteBody }, async ({ re
 
 Note: the limiter runs after body validation, so malformed requests (422) do not count.
 
+- [ ] **Step 12b: Write the tests `tests/integration/invite-queue.test.ts` and `tests/integration/error-summary.test.ts`**
+
+The first runs against the real queue and empties it afterwards, so that the worker test does not pick its jobs up.
+
+```ts
+import { sql } from "drizzle-orm";
+import { inspect } from "node:util";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { POST as ACCEPT } from "@/app/api/v1/invites/accept/route";
+import { POST } from "@/app/api/v1/invites/route";
+import { db } from "@/db/client";
+import { invites } from "@/db/schema";
+import type { EmailMessage } from "@/server/email/templates";
+import { acceptLimiter } from "@/server/invites/accept-limiter";
+import { QUEUES, getBoss, stopBoss } from "@/server/jobs/boss";
+import { call } from "./helpers/http";
+import { loginAs } from "./helpers/users";
+
+// The real queue. resetDb does not empty pg-boss's own tables, so each test uses its own address.
+
+afterAll(async () => {
+  // Left behind, these would be the first jobs a later test's worker picks up.
+  await (await getBoss()).deleteAllJobs(QUEUES.email);
+  await stopBoss();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  acceptLimiter.reset();
+});
+
+async function queuedFor(email: string) {
+  await getBoss();
+  const { rows } = await db.execute<{ data: EmailMessage }>(
+    sql`select data from pgboss.job where name = 'email' and data->>'to' = ${email}`,
+  );
+  return rows.map((r) => r.data);
+}
+
+const tokenIn = (message: EmailMessage) => message.text.match(/\/invite\/([A-Za-z0-9_-]+)/)![1];
+
+async function invite(email: string) {
+  const admin = await loginAs("admin");
+  const send = () => call(POST, { method: "POST", headers: admin.headers, body: { email, role: "front_desk" } });
+  return send;
+}
+
+/** Makes `trigger` raise inside the database while `run` is running. */
+async function whileRaising(trigger: string, run: () => Promise<void>) {
+  await db.execute(sql`create function test_reject_queue() returns trigger language plpgsql
+    as $$ begin raise exception 'rejected by test'; end $$`);
+  try {
+    await db.execute(sql.raw(`create ${trigger} for each row execute function test_reject_queue()`));
+    await run();
+  } finally {
+    await db.execute(sql`drop function test_reject_queue() cascade`);
+  }
+}
+
+describe("queueing the invite email", () => {
+  it("stores exactly one job for an invite", async () => {
+    const email = "one-job@test.local";
+    const send = await invite(email);
+
+    expect((await send()).status).toBe(201);
+
+    const jobs = await queuedFor(email);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({ kind: "invite", to: email });
+  });
+
+  it("keeps the old invite and stores no new one when the job cannot be stored", async () => {
+    const email = "no-job@test.local";
+    const send = await invite(email);
+    await send();
+    const before = await db.select().from(invites);
+    const [first] = await queuedFor(email);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await whileRaising("trigger test_reject_queue before insert on pgboss.job", async () => {
+      expect((await send()).status).toBe(500);
+    });
+
+    expect(await db.select().from(invites)).toEqual(before);
+    expect(await queuedFor(email)).toHaveLength(1);
+    // The failed insert carried the whole email, link included.
+    const logged = inspect(error.mock.calls, { depth: 10 });
+    expect(logged).toContain("rejected by test");
+    expect(logged).not.toContain("/invite/");
+    expect(logged).not.toContain(email);
+
+    const accepted = await call(ACCEPT, {
+      method: "POST",
+      body: { token: tokenIn(first), name: "A", password: "a-strong-password" },
+    });
+    expect(accepted.status).toBe(201);
+  });
+
+  it("stores no job when the invite cannot be committed", async () => {
+    const email = "no-commit@test.local";
+    const send = await invite(email);
+    await getBoss();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // Deferred, so it raises at COMMIT, after the email has been queued.
+    await whileRaising(
+      "constraint trigger test_reject_queue after insert on invites deferrable initially deferred",
+      async () => {
+        expect((await send()).status).toBe(500);
+      },
+    );
+
+    expect(await db.select().from(invites)).toEqual([]);
+    expect(await queuedFor(email)).toEqual([]);
+  });
+});
+```
+
+```ts
+import { sql } from "drizzle-orm";
+import { inspect } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { db } from "@/db/client";
+import { createInvite } from "@/server/invites/service";
+import { errorSummary } from "@/server/jobs/error-summary";
+import { createUser } from "./helpers/users";
+
+vi.mock("@/server/jobs/queue", () => ({ enqueueEmail: vi.fn() }));
+
+afterEach(async () => {
+  await db.execute(sql`drop function if exists test_reject_summary() cascade`);
+});
+
+describe("errorSummary of a failed query", () => {
+  it("keeps a stack that shows the calling line and no query values", async () => {
+    const admin = await createUser({ role: "admin" });
+    await db.execute(sql`create function test_reject_summary() returns trigger language plpgsql
+      as $$ begin raise exception 'rejected by test'; end $$`);
+    await db.execute(sql`create trigger test_reject_summary before insert on invites
+      for each row execute function test_reject_summary()`);
+
+    const input = { email: "stack.check@test.local", role: "front_desk" as const, teamId: null };
+    const failed = await createInvite(admin, input).then(
+      () => undefined,
+      (err: unknown) => err,
+    );
+    const summary = errorSummary(failed);
+
+    expect(summary.stack).toContain("rejected by test");
+    expect(summary.stack).toContain("src/server/invites/service.ts");
+    const text = inspect(summary);
+    expect(text).not.toContain(input.email);
+    expect(text).not.toContain("params:");
+    expect(text).not.toMatch(/[0-9a-f]{64}/);
+  });
+});
+```
+
 - [ ] **Step 13: Commit the API**
 
 ```bash
-git add src/server/invites/ src/app/api/v1/invites/ tests/unit/invites/ tests/integration/invites.test.ts
+git add src/server/invites/ src/app/api/v1/invites/ tests/unit/invites/ tests/integration/invites.test.ts tests/integration/invite-queue.test.ts tests/integration/error-summary.test.ts
 git commit -m 'feat(invites): create, list, revoke and accept email invites'
 ```
 
@@ -6778,6 +7262,7 @@ import { user } from "@/db/schema";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import { singleLineName } from "@/lib/single-line-name";
 import { z } from "@/server/http/zod";
+import { errorSummary } from "@/server/jobs/error-summary";
 import { createUserWithPassword } from "@/server/users/credentials";
 
 async function main() {
@@ -6828,7 +7313,8 @@ async function main() {
 
 main()
   .catch((err) => {
-    console.error(err);
+    // Never the whole error: a failed insert carries the password hash in its query values.
+    console.error("create-admin failed", errorSummary(err));
     process.exitCode = 1;
   })
   .finally(() => closeDb());
@@ -7088,7 +7574,7 @@ documentRoute({
   params: userIdParams,
   body: updateUserBody,
   response: { status: 200, description: "Updated", schema: z.object({ user: userSchema }) },
-  errors: [401, 403, 404, 409, 422],
+  errors: [401, 403, 404, 422],
 });
 ```
 
@@ -8859,7 +9345,7 @@ Login is handled by Better Auth under `/api/auth` (not in the OpenAPI file).
 
 Wrong email or password returns 401. Sign-in returns 429 after 10 failed attempts for one email within 15 minutes (a successful sign-in clears the count), or after 30 requests a minute from one IP address.
 
-Under `/api/auth` only these exist: `sign-in/email`, `sign-out`, `get-session`, `request-password-reset` and `reset-password`. Everything else returns 404; change the profile with `PATCH /api/v1/me`. Errors from `/api/auth` have the body `{ "message": "...", "code": "..." }` (`code` may be missing), not the error format below.
+Under `/api/auth` only these exist: `sign-in/email`, `sign-out`, `get-session`, `request-password-reset` and `reset-password`. Everything else returns 404; change the profile with `PATCH /api/v1/me`. Errors from `/api/auth` have the body `{ "message": "...", "code": "..." }` (`code` may be missing), not the error format below. The exception is an unexpected 500, which may use either format, so rely on the status.
 
 ## Password reset
 
