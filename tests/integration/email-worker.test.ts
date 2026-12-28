@@ -88,13 +88,13 @@ describe("enqueueEmail", () => {
 
 describe("email worker", () => {
   it("sends a queued email through the mailer", async () => {
-    const sent: EmailMessage[] = [];
-    await startEmailWorker(await getBoss(), { send: async (m) => void sent.push(m) });
+    const send = vi.fn(async () => {});
+    await startEmailWorker(await getBoss(), { send });
 
     await enqueueEmail(message());
 
-    await waitFor(() => sent.length === 1);
-    expect(sent[0]).toEqual(message());
+    await waitFor(() => send.mock.calls.length === 1);
+    expect(send).toHaveBeenCalledWith(message(), (await storedJob()).id);
   });
 
   it("completes an expired job without sending it", async () => {

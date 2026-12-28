@@ -92,7 +92,7 @@ describe("createSmtpMailer", () => {
     stubLogin();
     const received = await plainSmtpServer();
 
-    await expect((await createSmtpMailer()).send(message)).rejects.toMatchObject({ code: expect.any(String) });
+    await expect((await createSmtpMailer()).send(message, "job-1")).rejects.toMatchObject({ code: expect.any(String) });
 
     expect(received.join("")).not.toMatch(/AUTH|MAIL FROM|Hello/);
   });
@@ -100,8 +100,25 @@ describe("createSmtpMailer", () => {
   it("sends without encryption when there is no login, as to a local Mailpit", async () => {
     const received = await plainSmtpServer();
 
-    await (await createSmtpMailer()).send(message);
+    await (await createSmtpMailer()).send(message, "job-1");
 
     expect(received.join("")).toContain("Hello");
   });
+
+  it.each(["Team Board <noreply@test.local>", "noreply@test.local"])(
+    "gives every attempt of a job the same Message-ID, from %s",
+    async (from) => {
+      vi.stubEnv("MAIL_FROM", from);
+      const received = await plainSmtpServer();
+      const mailer = await createSmtpMailer();
+
+      await mailer.send(message, "job-1");
+      await mailer.send(message, "job-1");
+
+      expect(received.join("").match(/^Message-ID: .*$/gim)).toEqual([
+        "Message-ID: <job-1@test.local>",
+        "Message-ID: <job-1@test.local>",
+      ]);
+    },
+  );
 });

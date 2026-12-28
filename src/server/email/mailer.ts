@@ -2,7 +2,8 @@ import nodemailer from "nodemailer";
 import { env } from "@/lib/env";
 import type { EmailMessage } from "./templates";
 
-export type Mailer = { send(message: EmailMessage): Promise<void> };
+/** `id` stays the same when a message is sent again, so that a mail system can drop the second copy. */
+export type Mailer = { send(message: EmailMessage, id: string): Promise<void> };
 
 export function createSmtpMailer(): Mailer {
   const e = env();
@@ -18,9 +19,11 @@ export function createSmtpMailer(): Mailer {
     socketTimeout: 30_000,
     auth: e.SMTP_USER ? { user: e.SMTP_USER, pass: e.SMTP_PASSWORD } : undefined,
   });
+  // The domain is in the From address anyway. nodemailer's own default is a new id for each attempt.
+  const domain = e.MAIL_FROM.match(/@([^\s<>@]+)>?\s*$/)?.[1] ?? "team-board.invalid";
   return {
-    async send(message) {
-      await transport.sendMail({ from: e.MAIL_FROM, ...message });
+    async send(message, id) {
+      await transport.sendMail({ from: e.MAIL_FROM, ...message, messageId: `<${id}@${domain}>` });
     },
   };
 }

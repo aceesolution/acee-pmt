@@ -21,7 +21,7 @@ export async function startEmailWorker(boss: PgBoss, mailer: Mailer): Promise<vo
         continue;
       }
       try {
-        await mailer.send(message);
+        await mailer.send(message, id);
         results.push({ id, status: "completed" });
       } catch (err) {
         // Codes only: an SMTP error message can quote the recipient or the message.
