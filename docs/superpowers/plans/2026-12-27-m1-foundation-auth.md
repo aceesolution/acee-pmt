@@ -28,6 +28,7 @@
 ```
 compose.dev.yaml                     dev Postgres + Mailpit
 docker/postgres/init.sql             creates the e2e database
+tsconfig.e2e.json                    lets the e2e dev server leave tsconfig.json alone
 Dockerfile, compose.yaml             production images (web, worker) + Postgres
 deploy/nginx/teamboard.conf          reverse proxy example
 drizzle.config.ts
@@ -119,7 +120,7 @@ tests/
     helpers/{db,test-database,users,http}.ts
     *.test.ts
   e2e/
-    env.ts, global-setup.ts, mailpit.ts, auth.spec.ts
+    env.ts, global-setup.ts, mailpit.ts, users.ts, pages.ts, auth.spec.ts
 playwright.config.ts
 vitest.config.mts
 .github/workflows/ci.yml
@@ -11148,135 +11149,340 @@ git commit -m 'feat(web): add admin pages for users, teams and projects'
 ### Task 18: End-to-end test
 
 **Files:**
-- Create: `playwright.config.ts`, `tests/e2e/env.ts`, `tests/e2e/global-setup.ts`, `tests/e2e/mailpit.ts`, `tests/e2e/auth.spec.ts`, `scripts/e2e-seed.ts`
+- Create: `playwright.config.ts`, `tsconfig.e2e.json`, `tests/e2e/{env,global-setup,mailpit,pages,users}.ts`, `tests/e2e/auth.spec.ts`, `scripts/e2e-seed.ts`
+- Modify: `next.config.ts`, `.gitignore`, `eslint.config.mjs`
 
-The e2e run uses the separate `teamboard_e2e` database (created by `docker/postgres/init.sql`) on port 3100, so it never touches your dev data. Stop your own `pnpm dev` first.
+The e2e run uses the separate `teamboard_e2e` database (created by `docker/postgres/init.sql`) on port 3100, so it never touches your dev data. Its dev server builds into `.next-e2e`, so your own `pnpm dev` can keep running: Next allows one dev server per build folder.
 
 - [ ] **Step 1: Install the browser**
 
 Run: `pnpm exec playwright install chromium`
 
-- [ ] **Step 2: Create `tests/e2e/env.ts`**
+- [ ] **Step 2: Give the e2e dev server its own build folder**
+
+In `next.config.ts`, add to `nextConfig`:
 
 ```ts
-export const E2E_PORT = 3100;
+  // The e2e run's dev server has its own folder, so that it can run beside your own `pnpm dev`.
+  ...(process.env.E2E_RUN === "1" && { distDir: ".next-e2e", typescript: { tsconfigPath: "tsconfig.e2e.json" } }),
+```
 
-export const e2eEnv: Record<string, string> = {
-  DATABASE_URL: process.env.E2E_DATABASE_URL ?? "postgres://teamboard:teamboard@localhost:5432/teamboard_e2e",
-  APP_URL: `http://localhost:${E2E_PORT}`,
-  BETTER_AUTH_SECRET: "e2e-secret-e2e-secret-e2e-secret-e2e-secret",
-  SMTP_HOST: "localhost",
-  SMTP_PORT: "1025",
-  SMTP_SECURE: "false",
-  MAIL_FROM: "Team Board <noreply@e2e.local>",
-};
+Create `tsconfig.e2e.json`:
+
+```jsonc
+{
+  // For the dev server of the e2e run. Next rewrites the config it is given, but not one that extends
+  // another, so tsconfig.json stays as it is.
+  "extends": "./tsconfig.json"
+}
+```
+
+Add `/.next-e2e/` to `.gitignore` and `".next-e2e/**"` to the ignores in `eslint.config.mjs`.
+
+```bash
+git add next.config.ts tsconfig.e2e.json .gitignore eslint.config.mjs
+git commit -m 'chore(e2e): give the e2e dev server its own build folder'
+```
+
+- [ ] **Step 3: Create `tests/e2e/env.ts`**
+
+The whole environment of the run. Every variable the app reads is set, so that nothing leaks in from `.env`; the only overrides are `E2E_DATABASE_URL`, `MAILPIT_URL` (which also gives the SMTP host) and `E2E_SMTP_PORT`.
+
+```ts
+// Everything the e2e run is configured with. It is shared by the web server, the seed and the worker.
+export const E2E_PORT = 3100;
+const APP_URL = `http://localhost:${E2E_PORT}`;
 
 export const MAILPIT_URL = process.env.MAILPIT_URL ?? "http://localhost:8025";
+
+/**
+ * Every variable the app reads is set here, also the empty ones: neither Next nor dotenv replaces a
+ * variable that is already set, so nothing from the developer's .env gets into the run.
+ */
+export const e2eEnv: Record<string, string> = {
+  DATABASE_URL: process.env.E2E_DATABASE_URL ?? "postgres://teamboard:teamboard@localhost:5432/teamboard_e2e",
+  APP_URL,
+  BETTER_AUTH_SECRET: "e2e-secret-e2e-secret-e2e-secret-e2e-secret",
+  // Mail goes only to the machine whose Mailpit the tests read.
+  SMTP_HOST: new URL(MAILPIT_URL).hostname,
+  SMTP_PORT: process.env.E2E_SMTP_PORT ?? "1025",
+  SMTP_SECURE: "false",
+  SMTP_USER: "",
+  SMTP_PASSWORD: "",
+  MAIL_FROM: "Team Board <noreply@e2e.local>",
+  // The worker loads .env through dotenv; this gives it an empty file instead.
+  DOTENV_CONFIG_PATH: "/dev/null",
+  // next.config.ts: build into a folder of its own, so that your own `pnpm dev` can keep running.
+  E2E_RUN: "1",
+  NEXT_TELEMETRY_DISABLED: "1",
+};
+
+export const TEAM_NAME = "Development";
 export const ADMIN = { email: "admin@e2e.local", password: "e2e-admin-password", name: "E2E Admin" };
 ```
 
-- [ ] **Step 3: Create `scripts/e2e-seed.ts`**
+- [ ] **Step 4: Create `scripts/e2e-seed.ts`**
+
+Checks the database name on the live connection, then migrates, truncates, drops the pg-boss schema (old email jobs) and seeds. Migrations run here, not through `pnpm db:migrate`, so that the check covers them.
 
 ```ts
+import { sql } from "drizzle-orm";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { closeDb, db, pool } from "@/db/client";
 import { teams } from "@/db/schema";
+import { errorSummary } from "@/server/jobs/error-summary";
 import { createUserWithPassword } from "@/server/users/credentials";
+import { ADMIN, TEAM_NAME } from "../tests/e2e/env";
 
+/** Migrates, empties and seeds the e2e database. */
 async function main() {
-  // Ask the live connection, and never print DATABASE_URL: it contains the password.
+  // Before anything is changed, ask the live connection: DATABASE_URL can be overridden.
   const current = await pool.query<{ name: string }>("select current_database() as name");
   const { name } = current.rows[0];
   if (!name.endsWith("_e2e")) {
     throw new Error(`Refusing to reset database "${name}": its name must end with "_e2e"`);
   }
 
+  await migrate(db, { migrationsFolder: "drizzle" });
   const { rows } = await pool.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public'");
-  if (rows.length) {
-    await pool.query(`truncate ${rows.map((r) => `"${r.tablename}"`).join(", ")} restart identity cascade`);
-  }
-  await db.insert(teams).values({ name: "Development" });
-  await createUserWithPassword(db, {
-    email: "admin@e2e.local",
-    name: "E2E Admin",
-    role: "admin",
-    teamId: null,
-    password: "e2e-admin-password",
-  });
+  await db.execute(sql.raw(`truncate ${rows.map((r) => `"${r.tablename}"`).join(", ")} restart identity cascade`));
+  // Email jobs left by an interrupted run would be sent in this one. The worker recreates the schema.
+  await db.execute(sql`drop schema if exists pgboss cascade`);
+
+  await db.insert(teams).values({ name: TEAM_NAME });
+  await createUserWithPassword(db, { ...ADMIN, role: "admin", teamId: null });
   console.log("e2e database seeded");
 }
 
 main()
   .catch((err) => {
-    console.error(err);
+    // Never the whole error: it can carry the password hash or connection details.
+    console.error("e2e seed failed", errorSummary(err));
     process.exitCode = 1;
   })
   .finally(() => closeDb());
 ```
 
-- [ ] **Step 4: Create `tests/e2e/mailpit.ts`**
+- [ ] **Step 5: Create `tests/e2e/mailpit.ts`**
+
+Mailpit is shared with your own development mail, so nothing is deleted: every test uses new addresses.
 
 ```ts
+import { expect } from "@playwright/test";
 import { MAILPIT_URL } from "./env";
 
-export async function clearMailbox(): Promise<void> {
-  await fetch(`${MAILPIT_URL}/api/v1/messages`, { method: "DELETE" });
+// Mailpit is shared with the developer's own mail, so nothing is ever deleted: every test uses
+// addresses of its own.
+
+async function getJson<T>(path: string): Promise<T> {
+  const res = await fetch(`${MAILPIT_URL}${path}`);
+  if (!res.ok) throw new Error(`Mailpit answered ${res.status} for ${path}`);
+  return (await res.json()) as T;
 }
 
-/** Polls Mailpit until an email to `to` arrives, then returns the first link matching `pattern`. */
-export async function waitForLink(to: string, pattern: RegExp, timeoutMs = 30_000): Promise<string> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const search = await fetch(`${MAILPIT_URL}/api/v1/search?query=${encodeURIComponent(`to:${to}`)}`);
-    const { messages } = (await search.json()) as { messages: { ID: string }[] };
-    if (messages?.length) {
-      const message = await fetch(`${MAILPIT_URL}/api/v1/message/${messages[0].ID}`);
-      const { Text } = (await message.json()) as { Text: string };
-      const link = Text.match(pattern)?.[0];
-      if (link) return link;
-    }
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  throw new Error(`No email to ${to} with a link matching ${pattern}`);
+/** Waits for an email to `to`, then returns the link matching `pattern` in the newest one. */
+export async function waitForLink(to: string, pattern: RegExp): Promise<string> {
+  let link: string | undefined;
+  await expect
+    .poll(
+      async () => {
+        const query = encodeURIComponent(`to:"${to}"`);
+        const { messages } = await getJson<{ messages: { ID: string }[] }>(`/api/v1/search?query=${query}`);
+        if (!messages.length) return false;
+        const { Text } = await getJson<{ Text: string }>(`/api/v1/message/${messages[0].ID}`);
+        link = Text.match(pattern)?.[0];
+        return link !== undefined;
+      },
+      { message: `no email to ${to} with a link matching ${pattern}`, timeout: 30_000 },
+    )
+    .toBe(true);
+  return link!;
 }
 ```
 
-- [ ] **Step 5: Create `tests/e2e/global-setup.ts`**
+- [ ] **Step 6: Create `tests/e2e/users.ts`**
+
+Tests that are not about invites create their member directly.
+
+```ts
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
+import * as schema from "@/db/schema";
+import { createUserWithPassword } from "@/server/users/credentials";
+import { TEAM_NAME, e2eEnv } from "./env";
+
+/** An address and name no other test or earlier run has used. */
+export function newPerson() {
+  const id = randomUUID().slice(0, 8);
+  return { email: `member-${id}@e2e.local`, name: `Member ${id}`, password: "a-strong-password" };
+}
+
+/** A member of the seeded team, written straight to the database, for tests that are not about invites. */
+export async function createMember() {
+  const person = newPerson();
+  // Not the app's pool: that one reads DATABASE_URL from the shell, which may be the dev database.
+  const pool = new Pool({ connectionString: e2eEnv.DATABASE_URL });
+  try {
+    const db = drizzle(pool, { schema });
+    const [team] = await db.select().from(schema.teams).where(eq(schema.teams.name, TEAM_NAME));
+    await createUserWithPassword(db, { ...person, role: "member", teamId: team.id });
+  } finally {
+    await pool.end();
+  }
+  return person;
+}
+```
+
+- [ ] **Step 7: Create `tests/e2e/pages.ts`**
+
+Page helpers. `hydrated` stops a test from filling a server-rendered form before React has taken it over.
+
+```ts
+import { type Locator, type Page, expect } from "@playwright/test";
+
+/**
+ * Waits until React has taken over the element. The pages are rendered on the server, so they can be
+ * filled and clicked before that: a click then submits the form natively, or is lost.
+ */
+export async function hydrated(element: Locator): Promise<void> {
+  await expect
+    .poll(() => element.evaluate((node) => Object.keys(node).some((key) => key.startsWith("__reactProps"))))
+    .toBe(true);
+}
+
+/** Fills in the login page and sends it. */
+export async function logIn(page: Page, email: string, password: string): Promise<void> {
+  await page.goto("/login");
+  const button = page.getByRole("button", { name: "Log in" });
+  await hydrated(button);
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password").fill(password);
+  await button.click();
+}
+
+export function welcome(page: Page, name: string): Locator {
+  return page.getByRole("heading", { name: `Welcome, ${name}` });
+}
+
+/** Logs in and waits for the home page, so that the next step does not cut the sign-in short. */
+export async function logInAs(page: Page, user: { email: string; password: string; name: string }): Promise<void> {
+  await logIn(page, user.email, user.password);
+  await expect(welcome(page, user.name)).toBeVisible();
+}
+
+/** The error of a form. Scoped to <main>: Next's route announcer is an alert too. */
+export function formError(page: Page): Locator {
+  return page.getByRole("main").getByRole("alert");
+}
+
+/** A success message. Filtered by its text: Next's dev indicator is sometimes a status region too. */
+export function statusMessage(page: Page, text: string): Locator {
+  return page.getByRole("status").filter({ hasText: text });
+}
+```
+
+- [ ] **Step 8: Create `tests/e2e/global-setup.ts`**
+
+Runs after Playwright has started the web server. The worker is run with Node itself so that a signal reaches it, and the run fails at once if it stops while starting.
 
 ```ts
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { clearMailbox } from "./mailpit";
-import { e2eEnv } from "./env";
+import { MAILPIT_URL, e2eEnv } from "./env";
+
+const START_TIMEOUT_MS = 60_000;
+// Longer than pg-boss's 30 s graceful stop.
+const STOP_TIMEOUT_MS = 35_000;
 
 export default async function globalSetup() {
   const env = { ...process.env, ...e2eEnv };
-  execFileSync("pnpm", ["db:migrate"], { stdio: "inherit", env });
+  const mailpit = await fetch(`${MAILPIT_URL}/api/v1/info`).catch(() => undefined);
+  if (!mailpit?.ok) {
+    throw new Error(`Mailpit is not answering at ${MAILPIT_URL}. Run: docker compose -f compose.dev.yaml up -d`);
+  }
   execFileSync("pnpm", ["exec", "tsx", "scripts/e2e-seed.ts"], { stdio: "inherit", env });
-  await clearMailbox();
+  return startWorker(env);
+}
 
-  const worker: ChildProcess = spawn("pnpm", ["worker"], { stdio: "inherit", env });
+/** Starts the email worker, and returns the function that stops it. */
+async function startWorker(env: NodeJS.ProcessEnv): Promise<() => Promise<void>> {
+  // Node itself, not `pnpm worker`: a signal to pnpm can leave the worker running.
+  const worker = spawn(process.execPath, ["--import", "tsx", "src/worker/index.ts"], {
+    env,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  // In case the test runner ends without running the teardown.
+  const killWithRunner = () => worker.kill("SIGKILL");
+  process.on("exit", killWithRunner);
+
+  try {
+    await ready(worker);
+  } catch (err) {
+    worker.kill("SIGKILL");
+    throw err;
+  }
 
   return async () => {
+    process.off("exit", killWithRunner);
+    if (worker.exitCode !== null || worker.signalCode !== null) {
+      console.error("the e2e worker had already stopped before the end of the run");
+      return;
+    }
+    const exited = new Promise((resolve) => worker.once("exit", resolve));
     worker.kill("SIGTERM");
+    const timer = setTimeout(killWithRunner, STOP_TIMEOUT_MS);
+    await exited;
+    clearTimeout(timer);
   };
+}
+
+function ready(worker: ChildProcess): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const fail = (reason: string) => {
+      clearTimeout(timer);
+      reject(new Error(`The e2e worker ${reason}. See its output above.`));
+    };
+    const timer = setTimeout(() => fail(`was not ready after ${START_TIMEOUT_MS / 1000} s`), START_TIMEOUT_MS);
+    worker.once("error", (err) => fail(`could not be started (${err.message})`));
+    worker.once("exit", (code, signal) => fail(`stopped while starting (${signal ?? `exit code ${code}`})`));
+    worker.stdout!.on("data", (chunk: Buffer) => {
+      process.stdout.write(chunk);
+      if (chunk.includes("worker ready")) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  });
 }
 ```
 
-- [ ] **Step 6: Create `playwright.config.ts`**
+- [ ] **Step 9: Create `playwright.config.ts`**
+
+In CI it also writes the HTML report that Task 20 uploads.
 
 ```ts
 import { defineConfig, devices } from "@playwright/test";
 import { E2E_PORT, e2eEnv } from "./tests/e2e/env";
+
+const ci = Boolean(process.env.CI);
 
 export default defineConfig({
   testDir: "tests/e2e",
   globalSetup: "./tests/e2e/global-setup.ts",
   fullyParallel: false,
   workers: 1,
+  forbidOnly: ci,
+  // The dev server compiles each page on its first visit.
+  timeout: 60_000,
+  expect: { timeout: 15_000 },
+  reporter: ci ? [["list"], ["html", { open: "never" }]] : "list",
   use: { baseURL: e2eEnv.APP_URL, trace: "retain-on-failure" },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
   webServer: {
     command: `pnpm dev --port ${E2E_PORT}`,
-    url: `${e2eEnv.APP_URL}/api/v1/health`,
+    // Not the health check: it needs the database, and a missing one must reach the seed, which says so.
+    url: `${e2eEnv.APP_URL}/login`,
     env: e2eEnv,
     reuseExistingServer: false,
     timeout: 120_000,
@@ -11284,24 +11490,22 @@ export default defineConfig({
 });
 ```
 
-- [ ] **Step 7: Write the test `tests/e2e/auth.spec.ts`**
+- [ ] **Step 10: Create `tests/e2e/auth.spec.ts`**
+
+Each test creates the records it needs.
 
 ```ts
 import { expect, test } from "@playwright/test";
-import { ADMIN, E2E_PORT } from "./env";
+import { ADMIN, TEAM_NAME, e2eEnv } from "./env";
 import { waitForLink } from "./mailpit";
+import { formError, hydrated, logIn, logInAs, statusMessage, welcome } from "./pages";
+import { createMember, newPerson } from "./users";
 
-async function logIn(page: import("@playwright/test").Page, email: string, password: string) {
-  await page.goto("/login");
-  await page.getByLabel("Email").fill(email);
-  await page.getByLabel("Password").fill(password);
-  await page.getByRole("button", { name: "Log in" }).click();
-}
+const WRONG_LOGIN = "Email or password is incorrect.";
 
 test("wrong password shows an error", async ({ page }) => {
   await logIn(page, ADMIN.email, "not-the-password");
-  // Scoped to <main>: Next's route announcer is an alert too.
-  await expect(page.getByRole("main").getByRole("alert")).toHaveText("Email or password is incorrect.");
+  await expect(formError(page)).toHaveText(WRONG_LOGIN);
 });
 
 test("logged-out visitors are sent to the login page", async ({ page }) => {
@@ -11310,52 +11514,126 @@ test("logged-out visitors are sent to the login page", async ({ page }) => {
 });
 
 test("admin invites a member, who accepts and lands on home", async ({ page, browser }) => {
-  const email = `member-${Date.now()}@e2e.local`;
+  const person = newPerson();
 
-  await logIn(page, ADMIN.email, ADMIN.password);
-  await expect(page.getByRole("heading", { name: `Welcome, ${ADMIN.name}` })).toBeVisible();
-
+  await logInAs(page, ADMIN);
   await page.goto("/admin/users");
   const form = page.getByRole("form", { name: "Invite someone" });
-  await form.getByLabel("Email").fill(email);
+  await hydrated(form);
+  await form.getByLabel("Email").fill(person.email);
   await form.getByLabel("Role").selectOption("member");
-  await form.getByLabel("Team").selectOption({ label: "Development" });
+  await form.getByLabel("Team").selectOption({ label: TEAM_NAME });
   await form.getByRole("button", { name: "Send invite" }).click();
-  await expect(page.getByRole("status")).toHaveText(`Invite sent to ${email}`);
+  await expect(statusMessage(page, `Invite sent to ${person.email}`)).toBeVisible();
 
-  const link = await waitForLink(email, new RegExp(`http://localhost:${E2E_PORT}/invite/[A-Za-z0-9_-]+`));
+  const link = await waitForLink(person.email, new RegExp(`${e2eEnv.APP_URL}/invite/[A-Za-z0-9_-]+`));
 
   const inviteeContext = await browser.newContext();
   const invitee = await inviteeContext.newPage();
   await invitee.goto(link);
-  await invitee.getByLabel("Your name").fill("New Member");
-  await invitee.getByLabel("Password", { exact: true }).fill("a-strong-password");
-  await invitee.getByLabel("Confirm password").fill("a-strong-password");
-  await invitee.getByRole("button", { name: "Create account" }).click();
+  const create = invitee.getByRole("button", { name: "Create account" });
+  await hydrated(create);
+  await invitee.getByLabel("Your name").fill(person.name);
+  await invitee.getByLabel("Password", { exact: true }).fill(person.password);
+  await invitee.getByLabel("Confirm password").fill(person.password);
+  await create.click();
 
-  await expect(invitee.getByRole("heading", { name: "Welcome, New Member" })).toBeVisible();
-  await expect(invitee.getByText("Member · Development")).toBeVisible();
+  await expect(welcome(invitee, person.name)).toBeVisible();
+  await expect(invitee.getByText(`Member · ${TEAM_NAME}`)).toBeVisible();
   await inviteeContext.close();
+});
+
+test("a password reset by email replaces the old password", async ({ page }) => {
+  const person = await createMember();
+  const newPassword = "another-strong-password";
+
+  await page.goto("/login");
+  await page.getByRole("link", { name: "Forgot password?" }).click();
+  const send = page.getByRole("button", { name: "Send reset link" });
+  await hydrated(send);
+  await page.getByLabel("Email").fill(person.email);
+  await send.click();
+  await expect(statusMessage(page, "we've sent a reset link")).toBeVisible();
+
+  await page.goto(await waitForLink(person.email, new RegExp(`${e2eEnv.APP_URL}/api/auth/reset-password/\\S+`)));
+  const save = page.getByRole("button", { name: "Save password" });
+  await hydrated(save);
+  await page.getByLabel("New password").fill(newPassword);
+  await page.getByLabel("Confirm password").fill(newPassword);
+  await save.click();
+  await expect(page).toHaveURL(/\/login\?reset=1$/);
+
+  await logIn(page, person.email, person.password);
+  await expect(formError(page)).toHaveText(WRONG_LOGIN);
+  await logInAs(page, { ...person, password: newPassword });
+});
+
+test("a member sees no admin links and is sent home from an admin page", async ({ page }) => {
+  const person = await createMember();
+  await logInAs(page, person);
+  const adminNav = page.getByRole("navigation", { name: "Admin" });
+  await expect(adminNav).toHaveCount(0);
+
+  await page.goto("/admin/users");
+  await expect(page).toHaveURL(`${e2eEnv.APP_URL}/`);
+  await expect(welcome(page, person.name)).toBeVisible();
+  await expect(adminNav).toHaveCount(0);
+});
+
+test("deactivating a member ends their session and blocks logging in", async ({ page, browser }) => {
+  const person = await createMember();
+  const memberContext = await browser.newContext();
+  const member = await memberContext.newPage();
+  await logInAs(member, person);
+
+  await logInAs(page, ADMIN);
+  await expect(page.getByRole("navigation", { name: "Admin" })).toBeVisible();
+  await page.goto("/admin/users");
+  const deactivate = page.getByRole("button", { name: `Deactivate ${person.name}` });
+  await hydrated(deactivate);
+  await deactivate.click();
+  const dialog = page.getByRole("dialog", { name: `Deactivate ${person.name}?` });
+  await dialog.getByRole("button", { name: "Deactivate", exact: true }).click();
+  await expect(statusMessage(page, `${person.name} deactivated`)).toBeVisible();
+
+  await member.reload();
+  await expect(member).toHaveURL(/\/login$/);
+  await logIn(member, person.email, person.password);
+  await expect(formError(member)).toHaveText(WRONG_LOGIN);
+  await memberContext.close();
+});
+
+test("after logging out, home leads to the login page", async ({ page }) => {
+  const person = await createMember();
+  await logInAs(page, person);
+
+  const logOut = page.getByRole("button", { name: "Log out" });
+  await hydrated(logOut);
+  await logOut.click();
+  await expect(page).toHaveURL(/\/login$/);
+
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/login$/);
 });
 ```
 
-- [ ] **Step 8: Run it**
+- [ ] **Step 11: Run it**
 
 ```bash
 docker compose -f compose.dev.yaml up -d
 pnpm test:e2e
 ```
 
-Expected: 3 passed.
+Expected: 7 passed.
 
 If the `teamboard_e2e` database does not exist (your dev Postgres volume was created before Task 1's `init.sql`), create it once:
 `docker compose -f compose.dev.yaml exec postgres createdb -U teamboard teamboard_e2e`
 
-- [ ] **Step 9: Commit**
+- [ ] **Step 12: Commit**
 
 ```bash
 git add playwright.config.ts tests/e2e/ scripts/e2e-seed.ts
-git commit -m 'test(e2e): invite, accept and login flow'
+git commit -m 'test(e2e): cover invite, reset, admin guard, deactivation and logout'
 ```
 
 ---
@@ -11370,6 +11648,7 @@ git commit -m 'test(e2e): invite, accept and login flow'
 ```gitignore
 node_modules
 .next
+.next-e2e
 .git
 .env
 .env.*
@@ -11730,7 +12009,7 @@ Emails in development go to Mailpit: http://localhost:8025.
 ```bash
 pnpm test:unit
 pnpm test:integration   # needs Docker (Testcontainers)
-pnpm test:e2e           # needs compose.dev.yaml running; stop your own `pnpm dev` first
+pnpm test:e2e           # needs compose.dev.yaml running; uses port 3100 and its own database
 ```
 
 ## API contract
