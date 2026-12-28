@@ -6,8 +6,11 @@ export const QUEUES = { email: "email" } as const;
 
 // Email jobs hold live password-reset and invite links, which are otherwise stored only as hashes,
 // so finished jobs (completed or failed for good) must not stay for pg-boss's default 7 days.
+//
+// A job that is still active after expireInSeconds counts as failed and is retried. That is how the
+// job of a killed worker comes back, so the limit is just above the mailer's SEND_TIMEOUT_MS (120 s).
 const QUEUE_OPTIONS: Record<keyof typeof QUEUES, QueueOptions> = {
-  email: { deleteAfterSeconds: 60 * 60 },
+  email: { deleteAfterSeconds: 60 * 60, expireInSeconds: 150 },
 };
 
 // Kept on globalThis outside production so a dev reload does not leave the old instance running.

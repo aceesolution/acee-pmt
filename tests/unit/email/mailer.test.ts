@@ -121,4 +121,14 @@ describe("createSmtpMailer", () => {
       ]);
     },
   );
+
+  it("ends a send that takes too long as a whole", async () => {
+    await plainSmtpServer({ greeting: "" });
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => realTimeout(100));
+
+    await expect((await createSmtpMailer()).send(message, "job-1")).rejects.toMatchObject({ code: "EABORT" });
+
+    expect(timeout).toHaveBeenCalledWith(120_000);
+  });
 });

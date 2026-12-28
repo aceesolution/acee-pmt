@@ -1,6 +1,7 @@
 import { PgBoss } from "pg-boss";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { pool } from "@/db/client";
+import { SEND_TIMEOUT_MS } from "@/server/email/mailer";
 import { QUEUES, getBoss, stopBoss } from "@/server/jobs/boss";
 import { enqueueEmail } from "@/server/jobs/queue";
 
@@ -18,8 +19,8 @@ afterAll(async () => {
 const message = (to: string) => ({ kind: "reset" as const, to, subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
 
 async function jobFor(to: string) {
-  const { rows } = await pool.query<{ id: string; state: string; deletion_seconds: number }>(
-    "select id, state, deletion_seconds from pgboss.job where name = $1 and data->>'to' = $2",
+  const { rows } = await pool.query<{ id: string; state: string; deletion_seconds: number; expire_seconds: number }>(
+    "select id, state, deletion_seconds, expire_seconds from pgboss.job where name = $1 and data->>'to' = $2",
     [QUEUES.email, to],
   );
   return rows[0];
@@ -86,6 +87,19 @@ describe("pg-boss error logging", () => {
 
     expect(error.mock.calls).toEqual([["pg-boss stop failed", { message: "cannot stop", code: "57P01", stack: expect.any(String) }]]);
     await (stop.mock.contexts[0] as PgBoss).stop(); // the mocked call left it running
+  });
+});
+
+describe("email job expiry", () => {
+  it("gives an existing queue a limit just above the longest send", async () => {
+    await (await getBoss()).updateQueue(QUEUES.email, { expireInSeconds: 900 });
+    await stopBoss();
+
+    await enqueueEmail(message("expiry@x.com"));
+
+    const { expire_seconds } = await jobFor("expiry@x.com");
+    expect(expire_seconds * 1000).toBeGreaterThan(SEND_TIMEOUT_MS);
+    expect(expire_seconds).toBe(150);
   });
 });
 
