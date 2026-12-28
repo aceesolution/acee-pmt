@@ -66,6 +66,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -396,6 +397,18 @@ describe("accept field rules", () => {
     }
     expect((await accept(body, headers)).status).toBe(429);
     expect((await accept(body, { "x-forwarded-for": "8.8.8.8" })).status).toBe(404);
+  });
+
+  it("allows new accepts from the address 15 minutes after the first ones", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const attempt = () =>
+      accept({ token: "x".repeat(43), name: "A", password: PASSWORD }, { "x-forwarded-for": "9.9.9.9" });
+    for (let i = 0; i < 60; i++) await attempt();
+
+    vi.advanceTimersByTime(15 * 60 * 1000 - 1000);
+    expect((await attempt()).status).toBe(429);
+    vi.advanceTimersByTime(1000);
+    expect((await attempt()).status).toBe(404);
   });
 
   it("does not count invalid or oversized requests towards the accept limit", async () => {
