@@ -142,6 +142,11 @@ describe.each(["POST", "PATCH"] as const)("team name rules on %s", (method) => {
     ["a NUL inside the name", { name: "Med\u0000ia" }, control],
     ["a newline inside the name", { name: "Med\nia" }, control],
     ["a tab inside the name", { name: "Med\tia" }, control],
+    ["a line separator inside the name", { name: "Med\u2028ia" }, control],
+    ["a paragraph separator inside the name", { name: "Med\u2029ia" }, control],
+    ["a right-to-left override inside the name", { name: "Med\u202eia" }, control],
+    ["a bidi isolate inside the name", { name: "Med\u2066ia" }, control],
+    ["a right-to-left mark inside the name", { name: "Med\u200fia" }, control],
     ["punctuation only", { name: "---" }, noLetter],
     ["a zero-width space only", { name: "\u200b" }, noLetter],
   ])("rejects %s with 422", async (_label, body, message) => {

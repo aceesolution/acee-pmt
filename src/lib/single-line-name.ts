@@ -10,8 +10,9 @@ export function singleLineName(max: number) {
     .trim()
     .min(1, { error: "Enter a name", abort: true })
     .max(max, { error: `Use ${max} characters or fewer`, abort: true })
-    // PostgreSQL refuses NUL, which would otherwise surface as a 500.
-    .refine((name) => !/\p{Cc}/u.test(name), {
+    // PostgreSQL refuses NUL, which would otherwise surface as a 500. The line and paragraph separators
+    // also break a line, and bidi controls can make a name read as a different one.
+    .refine((name) => !/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(name), {
       error: "Remove line breaks, tabs and other control characters",
       abort: true,
     })

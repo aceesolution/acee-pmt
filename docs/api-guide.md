@@ -224,7 +224,7 @@ The other `/api/auth` calls have higher limits per IP address. People in one off
 
 ## Field rules
 
-**Names** (user, team, project, client): spaces at both ends are removed. One line, no tabs or other control characters, at least one letter or number. Any language is fine.
+**Names** (user, team, project, client): spaces at both ends are removed. One line, no tabs or other control characters (this includes U+2028, U+2029 and the characters that change the text direction, such as U+202E and U+200F), at least one letter or number. Any language is fine.
 
 | Field | Maximum length |
 |---|---|

@@ -378,6 +378,11 @@ describe("accept field rules", () => {
       ["a NUL inside the name", "Si\u0000ta"],
       ["a newline inside the name", "Si\nta"],
       ["a tab inside the name", "Si\tta"],
+      ["a line separator inside the name", "Si\u2028ta"],
+      ["a paragraph separator inside the name", "Si\u2029ta"],
+      ["a right-to-left override inside the name", "Si\u202eta"],
+      ["a bidi isolate inside the name", "Si\u2066ta"],
+      ["a right-to-left mark inside the name", "Si\u200fta"],
       ["punctuation only", "---"],
       ["a zero-width space only", "\u200b"],
     ])("rejects %s with 422", async (_label, name) => {

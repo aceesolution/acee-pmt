@@ -157,6 +157,11 @@ describe.each(["PATCH /users/[id]", "PATCH /me"] as const)("user name rules on %
     ["a NUL inside the name", "Si\u0000ta", control],
     ["a newline inside the name", "Si\nta", control],
     ["a tab inside the name", "Si\tta", control],
+    ["a line separator inside the name", "Si\u2028ta", control],
+    ["a paragraph separator inside the name", "Si\u2029ta", control],
+    ["a right-to-left override inside the name", "Si\u202eta", control],
+    ["a bidi isolate inside the name", "Si\u2066ta", control],
+    ["a right-to-left mark inside the name", "Si\u200fta", control],
     ["punctuation only", "---", noLetter],
     ["a zero-width space only", "\u200b", noLetter],
   ])("rejects %s with 422", async (_label, name, message) => {

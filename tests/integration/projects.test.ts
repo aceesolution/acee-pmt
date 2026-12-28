@@ -476,6 +476,11 @@ describe.each([
     ["a NUL inside the name", "Ac\u0000me", control],
     ["a newline inside the name", "Ac\nme", control],
     ["a tab inside the name", "Ac\tme", control],
+    ["a line separator inside the name", "Ac\u2028me", control],
+    ["a paragraph separator inside the name", "Ac\u2029me", control],
+    ["a right-to-left override inside the name", "Ac\u202eme", control],
+    ["a bidi isolate inside the name", "Ac\u2066me", control],
+    ["a right-to-left mark inside the name", "Ac\u200fme", control],
     ["punctuation only", "---", noLetter],
     ["a zero-width space only", "\u200b", noLetter],
   ] as const)("rejects %s with 422", async (_label, value, message) => {
