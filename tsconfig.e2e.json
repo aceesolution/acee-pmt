@@ -1,0 +1,5 @@
+{
+  // For the dev server of the e2e run. Next rewrites the config it is given, but not one that extends
+  // another, so tsconfig.json stays as it is.
+  "extends": "./tsconfig.json"
+}
