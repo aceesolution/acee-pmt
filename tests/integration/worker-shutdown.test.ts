@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type AddressInfo } from "node:net";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { pool } from "@/db/client";
 import { QUEUES, getBoss, stopBoss } from "@/server/jobs/boss";
 import { enqueueEmail } from "@/server/jobs/queue";
@@ -35,18 +35,25 @@ function slowSmtpServer() {
   return { server, receivingData };
 }
 
-const smtp = slowSmtpServer();
+let smtp: ReturnType<typeof slowSmtpServer>;
 let worker: ChildProcess | undefined;
 
-afterAll(async () => {
+afterEach(async () => {
   worker?.kill("SIGKILL");
   smtp.server.close();
   await (await getBoss()).deleteAllJobs(QUEUES.email);
-  await stopBoss();
 });
 
+afterAll(() => stopBoss());
+
 describe("worker process", () => {
-  it("finishes the email it is sending when told twice to stop", async () => {
+  // Ctrl+C pressed twice, or a second "docker stop", sends the same signal again.
+  it.each([
+    ["SIGTERM", "SIGINT"],
+    ["SIGTERM", "SIGTERM"],
+    ["SIGINT", "SIGINT"],
+  ] as const)("finishes the email it is sending when told to stop by %s and then %s", async (first, second) => {
+    smtp = slowSmtpServer();
     await new Promise<void>((resolve) => smtp.server.listen(0, "127.0.0.1", resolve));
     await enqueueEmail({ kind: "reset", to: "slow@x.com", subject: "Hi", text: "Hello", html: "<p>Hello</p>" });
 
@@ -66,9 +73,9 @@ describe("worker process", () => {
     const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
 
     await smtp.receivingData;
-    child.kill("SIGTERM");
+    child.kill(first);
     await new Promise((r) => setTimeout(r, 500));
-    child.kill("SIGINT");
+    child.kill(second);
 
     expect(await exited).toBe(0);
     const { rows } = await pool.query("select state from pgboss.job where name = $1 and data->>'to' = $2", [
