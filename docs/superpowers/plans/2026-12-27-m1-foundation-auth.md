@@ -42,10 +42,11 @@ src/
   lib/
     env.ts                           validated environment (lazy)
     roles.ts                         roles, labels, roleRequiresTeam
-    password-policy.ts               MIN_PASSWORD_LENGTH
+    password-policy.ts               length limits, the forms' password check
     single-line-name.ts              shared rule for one-line names
     auth-client.ts                   Better Auth browser client
     api-client.ts                    fetch wrapper for /api/v1 (browser)
+    auth-messages.ts                 what the auth pages say for each failure
   db/
     client.ts                        pg Pool + Drizzle instance, Tx types
     errors.ts                        unique / foreign-key violation helpers
@@ -97,10 +98,10 @@ src/
     api/v1/invites/route.ts
     api/v1/invites/[id]/route.ts
     api/v1/invites/accept/route.ts
-    login/page.tsx
-    forgot-password/page.tsx
-    reset-password/page.tsx
-    invite/[token]/page.tsx
+    login/{layout,page}.tsx
+    forgot-password/{layout,page}.tsx
+    reset-password/{layout,page}.tsx
+    invite/[token]/{layout,page}.tsx
     (app)/layout.tsx
     (app)/page.tsx
     (app)/sign-out-button.tsx
@@ -8207,22 +8208,277 @@ git commit -m 'feat(api): openapi document, docs page and generated contract'
 ### Task 16: Web — shared UI, auth client and auth pages
 
 **Files:**
-- Create: `src/lib/auth-client.ts`, `src/lib/api-client.ts`, `src/components/ui.tsx`, `src/app/login/page.tsx`, `src/app/forgot-password/page.tsx`, `src/app/reset-password/page.tsx`, `src/app/invite/[token]/page.tsx`
-- Modify: `src/app/layout.tsx` (title), delete `src/app/page.tsx` (replaced by `(app)/page.tsx` in Task 17)
+- Create: `src/lib/auth-client.ts`, `src/lib/api-client.ts`, `src/lib/auth-messages.ts`, `src/components/ui.tsx`, `src/app/login/{layout,page}.tsx`, `src/app/forgot-password/{layout,page}.tsx`, `src/app/reset-password/{layout,page}.tsx`, `src/app/invite/[token]/{layout,page}.tsx`, `tests/unit/lib/{api-client,auth-messages,password-policy}.test.ts`, `public/.gitkeep`
+- Modify: `src/lib/password-policy.ts`, `src/app/layout.tsx`, `src/app/globals.css`
+- Delete: `src/app/page.tsx` (replaced by `(app)/page.tsx` in Task 17) and the starter SVGs in `public/`
 
-These pages are covered by the Playwright test in Task 18.
+The messages and checks are unit tested here; the pages are covered by the Playwright test in Task 18. The server decides every rule: the pages only choose the words.
 
-- [ ] **Step 1: Create `src/lib/auth-client.ts`**
+- [ ] **Step 1: Create `tests/unit/lib/password-policy.test.ts`**
 
 ```ts
-import { createAuthClient } from "better-auth/react";
+import { describe, expect, it } from "vitest";
+import { passwordProblem } from "@/lib/password-policy";
 
-export const authClient = createAuthClient();
+const problem = (password: string, confirm = password) => passwordProblem(password, confirm);
+
+describe("passwordProblem", () => {
+  it("accepts both ends of the range", () => {
+    expect(problem("x".repeat(10))).toBeNull();
+    expect(problem("x".repeat(128))).toBeNull();
+  });
+
+  it("refuses a short password", () => {
+    expect(problem("x".repeat(9))).toEqual({ field: "password", message: "Use at least 10 characters." });
+  });
+
+  it("refuses a long password", () => {
+    expect(problem("x".repeat(129))).toEqual({ field: "password", message: "Use 128 characters or fewer." });
+  });
+
+  it("refuses a mismatch, on the second field", () => {
+    expect(problem("x".repeat(12), "y".repeat(12))).toEqual({
+      field: "confirm",
+      message: "The passwords don't match.",
+    });
+  });
+});
 ```
 
-- [ ] **Step 2: Create `src/lib/api-client.ts`**
+- [ ] **Step 2: Create `tests/unit/lib/api-client.test.ts`**
 
 ```ts
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiClientError, api, errorMessage } from "@/lib/api-client";
+
+const reply = (response: Response) => vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+
+async function failure(): Promise<ApiClientError> {
+  const err = await api("/things").catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(ApiClientError);
+  return err as ApiClientError;
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("api", () => {
+  it("returns the parsed body", async () => {
+    reply(Response.json({ id: 1 }));
+    await expect(api("/things")).resolves.toEqual({ id: 1 });
+  });
+
+  it("returns undefined for a 204", async () => {
+    reply(new Response(null, { status: 204 }));
+    await expect(api("/things/1", { method: "DELETE" })).resolves.toBeUndefined();
+  });
+
+  it("throws the server's code, message and details", async () => {
+    reply(Response.json({ error: { code: "CONFLICT", message: "Taken", details: { a: 1 } } }, { status: 409 }));
+    expect(await failure()).toMatchObject({ code: "CONFLICT", message: "Taken", details: { a: 1 } });
+  });
+
+  it("accepts an error body without details", async () => {
+    reply(Response.json({ error: { code: "NOT_FOUND", message: "Gone" } }, { status: 404 }));
+    expect(await failure()).toMatchObject({ code: "NOT_FOUND", details: {} });
+  });
+
+  it("throws ApiClientError for a proxy's HTML 502", async () => {
+    reply(new Response("<html>Bad Gateway</html>", { status: 502 }));
+    const err = await failure();
+    expect(err.code).toBe("INTERNAL");
+    expect(errorMessage(err)).toBe("Something went wrong. Try again.");
+  });
+
+  it("throws ApiClientError for an HTML 200", async () => {
+    reply(new Response("<html>Sign in to the Wi-Fi</html>"));
+    expect((await failure()).code).toBe("INTERNAL");
+  });
+
+  it("throws ApiClientError when the connection is lost", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const err = await failure();
+    expect(err.code).toBe("INTERNAL");
+    expect(errorMessage(err)).toBe("Something went wrong. Try again.");
+  });
+});
+
+describe("errorMessage", () => {
+  it("prefers the first field message", () => {
+    const err = new ApiClientError("VALIDATION_FAILED", "Some fields are invalid", {
+      issues: [{ path: "name", message: "Enter a name" }],
+    });
+    expect(errorMessage(err)).toBe("Enter a name");
+  });
+
+  it("hides the wording of a server fault", () => {
+    expect(errorMessage(new ApiClientError("INTERNAL", "Something went wrong", {}))).toBe(
+      "Something went wrong. Try again.",
+    );
+  });
+});
+```
+
+- [ ] **Step 3: Create `tests/unit/lib/auth-messages.test.ts`**
+
+```ts
+import { describe, expect, it } from "vitest";
+import { ApiClientError } from "@/lib/api-client";
+import {
+  GENERIC_ERROR,
+  RATE_LIMITED,
+  authError,
+  forgotPasswordError,
+  inviteFailure,
+  loginError,
+  loginNotice,
+  resetFailure,
+} from "@/lib/auth-messages";
+
+const WRONG = "Email or password is incorrect.";
+
+describe("authError", () => {
+  it("passes on the server's error, or null", async () => {
+    await expect(authError(Promise.resolve({ error: null }))).resolves.toBeNull();
+    await expect(authError(Promise.resolve({ error: { status: 401 } }))).resolves.toEqual({ status: 401 });
+  });
+
+  it("turns a lost connection into status 0", async () => {
+    await expect(authError(Promise.reject(new TypeError("Failed to fetch")))).resolves.toEqual({ status: 0 });
+  });
+});
+
+describe("loginError", () => {
+  it.each([
+    [{ status: 401, code: "INVALID_EMAIL_OR_PASSWORD" }],
+    // A deactivated account: the same words as a wrong password.
+    [{ status: 401, code: "FAILED_TO_CREATE_SESSION" }],
+    [{ status: 400, code: "INVALID_EMAIL" }],
+    [{ status: 400, code: "PASSWORD_TOO_LONG" }],
+  ])("blames the credentials for %o", (error) => {
+    expect(loginError(error)).toBe(WRONG);
+  });
+
+  it("names the rate limit", () => {
+    expect(loginError({ status: 429 })).toBe(RATE_LIMITED);
+  });
+
+  it.each([0, 400, 403, 404, 500, 502])("does not blame the credentials for status %i", (status) => {
+    expect(loginError({ status })).toBe(GENERIC_ERROR);
+  });
+});
+
+describe("forgotPasswordError", () => {
+  it("names the rate limit and a refused address", () => {
+    expect(forgotPasswordError({ status: 429 })).toBe(RATE_LIMITED);
+    expect(forgotPasswordError({ status: 400, code: "VALIDATION_ERROR" })).toBe("Enter a valid email address.");
+  });
+
+  it.each([0, 403, 500, 502])("is generic for status %i", (status) => {
+    expect(forgotPasswordError({ status })).toBe(GENERIC_ERROR);
+  });
+});
+
+describe("resetFailure", () => {
+  it.each(["INVALID_TOKEN", "USER_NOT_FOUND"])("treats %s as a dead link", (code) => {
+    expect(resetFailure({ status: 400, code })).toEqual({ kind: "link" });
+  });
+
+  it("keeps the form for a refused password", () => {
+    expect(resetFailure({ status: 400, code: "PASSWORD_TOO_SHORT" })).toEqual({
+      kind: "password",
+      message: "Use at least 10 characters.",
+    });
+    expect(resetFailure({ status: 400, code: "PASSWORD_TOO_LONG" })).toEqual({
+      kind: "password",
+      message: "Use 128 characters or fewer.",
+    });
+  });
+
+  it("keeps the form for the rate limit and for faults", () => {
+    expect(resetFailure({ status: 429 })).toEqual({ kind: "form", message: RATE_LIMITED });
+    expect(resetFailure({ status: 500 })).toEqual({ kind: "form", message: GENERIC_ERROR });
+    expect(resetFailure({ status: 0 })).toEqual({ kind: "form", message: GENERIC_ERROR });
+  });
+});
+
+describe("inviteFailure", () => {
+  const issue = (path: string, message: string) =>
+    new ApiClientError("VALIDATION_FAILED", "Some fields are invalid", { issues: [{ path, message }] });
+
+  it.each(["NOT_FOUND", "CONFLICT"])("sends %s to log in with the server's words", (code) => {
+    expect(inviteFailure(new ApiClientError(code, "Said so", {}))).toEqual({ kind: "link", message: "Said so" });
+  });
+
+  it("puts a field's message on that field", () => {
+    expect(inviteFailure(issue("name", "Enter a name"))).toEqual({
+      kind: "field",
+      field: "name",
+      message: "Enter a name",
+    });
+    expect(inviteFailure(issue("password", "Too short"))).toMatchObject({ kind: "field", field: "password" });
+  });
+
+  it("treats a refused token as a dead link", () => {
+    expect(inviteFailure(issue("token", "Too small: expected string"))).toEqual({
+      kind: "link",
+      message: "This invite link is invalid or has expired",
+    });
+  });
+
+  it("keeps the form for anything else", () => {
+    expect(inviteFailure(new ApiClientError("RATE_LIMITED", "Too many attempts. Try again later.", {}))).toEqual({
+      kind: "form",
+      message: "Too many attempts. Try again later.",
+    });
+    expect(inviteFailure(new ApiClientError("INTERNAL", "boom", {}))).toEqual({ kind: "form", message: GENERIC_ERROR });
+    expect(inviteFailure(new Error("boom"))).toEqual({ kind: "form", message: GENERIC_ERROR });
+  });
+});
+
+describe("loginNotice", () => {
+  const notice = (query: string) => loginNotice(new URLSearchParams(query));
+
+  it("has fixed words for a changed password and a new account", () => {
+    expect(notice("reset=1")).toBe("Password changed. Log in with your new password.");
+    expect(notice("created=1")).toBe("Account created. Log in.");
+  });
+
+  it("shows nothing that came from the address", () => {
+    expect(notice("reset=yes&created=Call+this+number&message=hi")).toBeNull();
+    expect(notice("")).toBeNull();
+  });
+});
+```
+
+- [ ] **Step 4: Run the tests and see them fail**
+
+Run: `pnpm vitest run --project unit tests/unit/lib`
+Expected: the three new files fail.
+
+- [ ] **Step 5: Add the form checks to `src/lib/password-policy.ts`**
+
+Below the two constants:
+
+```ts
+export type PasswordProblem = { field: "password" | "confirm"; message: string };
+
+export const PASSWORD_TOO_SHORT = `Use at least ${MIN_PASSWORD_LENGTH} characters.`;
+export const PASSWORD_TOO_LONG = `Use ${MAX_PASSWORD_LENGTH} characters or fewer.`;
+
+/** What a form says before sending. The server checks the length again. */
+export function passwordProblem(password: string, confirm: string): PasswordProblem | null {
+  if (password.length < MIN_PASSWORD_LENGTH) return { field: "password", message: PASSWORD_TOO_SHORT };
+  if (password.length > MAX_PASSWORD_LENGTH) return { field: "password", message: PASSWORD_TOO_LONG };
+  if (password !== confirm) return { field: "confirm", message: "The passwords don't match." };
+  return null;
+}
+```
+
+- [ ] **Step 6: Create `src/lib/api-client.ts`**
+
+```ts
+export const GENERIC_ERROR = "Something went wrong. Try again.";
+
 export class ApiClientError extends Error {
   constructor(
     public readonly code: string,
@@ -8233,21 +8489,30 @@ export class ApiClientError extends Error {
   }
 }
 
-/** Browser-side call to /api/v1 with the session cookie. Throws ApiClientError on non-2xx. */
+/**
+ * Browser-side call to /api/v1 with the session cookie. Throws ApiClientError on non-2xx, and when
+ * there is no answer or the answer is not JSON (a proxy's error page).
+ */
 export async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
   const hasBody = init.body !== undefined;
-  const res = await fetch(`/api/v1${path}`, {
-    method: init.method ?? "GET",
-    headers: hasBody ? { "content-type": "application/json" } : undefined,
-    body: hasBody ? JSON.stringify(init.body) : undefined,
-    credentials: "same-origin",
-  });
-  if (res.status === 204) return undefined as T;
-  const data = await res.json();
+  let res: Response;
+  let data;
+  try {
+    res = await fetch(`/api/v1${path}`, {
+      method: init.method ?? "GET",
+      headers: hasBody ? { "content-type": "application/json" } : undefined,
+      body: hasBody ? JSON.stringify(init.body) : undefined,
+      credentials: "same-origin",
+    });
+    if (res.status === 204) return undefined as T;
+    data = await res.json();
+  } catch {
+    throw new ApiClientError("INTERNAL", GENERIC_ERROR, {});
+  }
   if (!res.ok) {
     throw new ApiClientError(
       data?.error?.code ?? "INTERNAL",
-      data?.error?.message ?? "Request failed",
+      data?.error?.message ?? GENERIC_ERROR,
       data?.error?.details ?? {},
     );
   }
@@ -8256,46 +8521,306 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
 
 /** First field-level message from a VALIDATION_FAILED error, else the error message. */
 export function errorMessage(err: unknown): string {
-  if (err instanceof ApiClientError) {
+  if (err instanceof ApiClientError && err.code !== "INTERNAL") {
     const issues = err.details.issues as { message: string }[] | undefined;
     return issues?.[0]?.message ?? err.message;
   }
-  return "Something went wrong. Try again.";
+  return GENERIC_ERROR;
 }
 ```
 
-- [ ] **Step 3: Create `src/components/ui.tsx`**
+- [ ] **Step 7: Create `src/lib/auth-messages.ts`**
+
+```ts
+// What the auth pages say for each failure. Kept apart from the pages so it can be tested.
+import { ApiClientError, GENERIC_ERROR, errorMessage } from "./api-client";
+import { PASSWORD_TOO_LONG, PASSWORD_TOO_SHORT } from "./password-policy";
+
+export { GENERIC_ERROR };
+export const RATE_LIMITED = "Too many attempts. Wait a few minutes and try again.";
+
+/** A Better Auth failure. Status 0 means there was no answer. */
+export type AuthError = { status: number; code?: string };
+
+/** The error of an `authClient` call, which throws instead when the connection is lost. */
+export async function authError(call: Promise<{ error: AuthError | null }>): Promise<AuthError | null> {
+  try {
+    return (await call).error;
+  } catch {
+    return { status: 0 };
+  }
+}
+
+export function loginError({ status, code }: AuthError): string {
+  if (status === 429) return RATE_LIMITED;
+  // 401 also covers a deactivated account, which must read the same as a wrong password.
+  if (status === 401 || code === "INVALID_EMAIL" || code === "PASSWORD_TOO_LONG") {
+    return "Email or password is incorrect.";
+  }
+  return GENERIC_ERROR;
+}
+
+export function forgotPasswordError({ status, code }: AuthError): string {
+  // The limit applies to every address alike, so saying so reveals nothing about accounts.
+  if (status === 429) return RATE_LIMITED;
+  // The address is checked before the account is looked up.
+  if (code === "VALIDATION_ERROR") return "Enter a valid email address.";
+  return GENERIC_ERROR;
+}
+
+export type ResetFailure = { kind: "link" } | { kind: "password" | "form"; message: string };
+
+export function resetFailure({ status, code }: AuthError): ResetFailure {
+  if (code === "INVALID_TOKEN" || code === "USER_NOT_FOUND") return { kind: "link" };
+  if (code === "PASSWORD_TOO_SHORT") return { kind: "password", message: PASSWORD_TOO_SHORT };
+  if (code === "PASSWORD_TOO_LONG") return { kind: "password", message: PASSWORD_TOO_LONG };
+  return { kind: "form", message: status === 429 ? RATE_LIMITED : GENERIC_ERROR };
+}
+
+export type InviteFailure =
+  | { kind: "link" | "form"; message: string }
+  | { kind: "field"; field: "name" | "password"; message: string };
+
+/** `link` means this invite can no longer be used from here. */
+export function inviteFailure(err: unknown): InviteFailure {
+  const message = errorMessage(err);
+  if (!(err instanceof ApiClientError)) return { kind: "form", message };
+  if (err.code === "NOT_FOUND" || err.code === "CONFLICT") return { kind: "link", message };
+  if (err.code === "VALIDATION_FAILED") {
+    const field = (err.details.issues as { path: string }[] | undefined)?.[0]?.path;
+    if (field === "name" || field === "password") return { kind: "field", field, message };
+    // The token's own message is written for developers.
+    if (field === "token") return { kind: "link", message: "This invite link is invalid or has expired" };
+  }
+  return { kind: "form", message };
+}
+
+/** Fixed words only: never text from the address. */
+export function loginNotice(params: { get(name: string): string | null }): string | null {
+  if (params.get("reset") === "1") return "Password changed. Log in with your new password.";
+  if (params.get("created") === "1") return "Account created. Log in.";
+  return null;
+}
+```
+
+- [ ] **Step 8: Create `src/lib/auth-client.ts`**
+
+```ts
+import { createAuthClient } from "better-auth/react";
+
+export const authClient = createAuthClient();
+```
+
+- [ ] **Step 9: Run the tests**
+
+Run: `pnpm test:unit`
+Expected: all pass.
+
+```bash
+git add src/lib/api-client.ts src/lib/auth-client.ts src/lib/auth-messages.ts src/lib/password-policy.ts \
+  tests/unit/lib/api-client.test.ts tests/unit/lib/auth-messages.test.ts tests/unit/lib/password-policy.test.ts
+git commit -m 'feat(web): api client, auth client and auth page messages'
+```
+
+- [ ] **Step 10: Create `src/app/globals.css`**
+
+Replace the scaffold's styles. One light theme; components use these colour tokens, not Tailwind's palette.
+
+```css
+@import "tailwindcss";
+
+/* One light theme: a quiet green-grey board, near-white cards, pine ink, one marigold accent. */
+@theme {
+  --color-board: oklch(0.935 0.013 165);
+  --color-column: oklch(0.897 0.018 165);
+  --color-card: oklch(0.992 0.004 165);
+  --color-line: oklch(0.875 0.016 165);
+  /* Borders of controls: at least 3:1 against a card. */
+  --color-line-strong: oklch(0.62 0.03 168);
+  --color-ink: oklch(0.31 0.047 172);
+  --color-ink-hover: oklch(0.39 0.055 172);
+  --color-muted: oklch(0.47 0.033 170);
+  /* Decoration only: too light to carry text or a focus ring. */
+  --color-accent: oklch(0.79 0.16 73);
+  --color-danger: oklch(0.5 0.18 27);
+  --color-danger-soft: oklch(0.955 0.025 27);
+  --color-success: oklch(0.42 0.09 155);
+  --color-success-soft: oklch(0.945 0.04 155);
+
+  --animate-rise: rise 0.35s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+
+  @keyframes rise {
+    from {
+      opacity: 0;
+      translate: 0 0.75rem;
+    }
+  }
+}
+
+/* `inline`, because next/font sets its variables on <html>. Names may be in Devanagari. */
+@theme inline {
+  --font-sans: var(--font-hanken), system-ui, "Noto Sans Devanagari", "Kohinoor Devanagari", sans-serif;
+  --font-display: var(--font-bricolage), system-ui, "Noto Sans Devanagari", "Kohinoor Devanagari", sans-serif;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    accent-color: var(--color-ink);
+  }
+
+  body {
+    background: var(--color-board);
+    color: var(--color-ink);
+  }
+
+  h1,
+  h2 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+```
+
+- [ ] **Step 11: Create `src/app/layout.tsx`**
+
+Replace the scaffold's layout.
+
+```tsx
+import type { Metadata } from "next";
+import { Bricolage_Grotesque, Hanken_Grotesk } from "next/font/google";
+import "./globals.css";
+
+const bricolage = Bricolage_Grotesque({
+  variable: "--font-bricolage",
+  subsets: ["latin", "latin-ext"],
+});
+
+const hanken = Hanken_Grotesk({
+  variable: "--font-hanken",
+  subsets: ["latin", "latin-ext"],
+});
+
+export const metadata: Metadata = {
+  title: "Team Board",
+  description: "Team Board",
+};
+
+export default function RootLayout({ children }: LayoutProps<"/">) {
+  return (
+    <html lang="en" className={`${bricolage.variable} ${hanken.variable} antialiased`}>
+      <body>{children}</body>
+    </html>
+  );
+}
+```
+
+- [ ] **Step 12: Create `src/components/ui.tsx`**
 
 ```tsx
 "use client";
 
 import { useId } from "react";
 
-export const buttonClass =
-  "inline-flex items-center justify-center rounded-md bg-gray-900 px-4 py-2 text-sm font-medium text-white hover:bg-gray-700 disabled:opacity-50";
-export const secondaryButtonClass =
-  "inline-flex items-center justify-center rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm hover:bg-gray-50 disabled:opacity-50";
-const inputClass = "w-full rounded-md border border-gray-300 px-3 py-2 text-sm";
+const focusRing = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink";
+const controlBase = `inline-flex items-center justify-center gap-2 rounded-lg font-semibold disabled:cursor-default disabled:opacity-60 ${focusRing}`;
+
+export const buttonClass = `${controlBase} min-h-11 bg-ink px-4 py-2 text-base text-card enabled:hover:bg-ink-hover enabled:active:translate-y-px`;
+export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm enabled:hover:bg-board enabled:active:translate-y-px`;
+export const linkClass = `rounded-sm font-semibold underline decoration-line-strong underline-offset-4 hover:decoration-ink active:text-muted ${focusRing}`;
+// 16px text, so that iOS does not zoom in on focus.
+const inputClass = `min-h-11 w-full rounded-lg border border-line-strong bg-card px-3 py-2 text-base aria-invalid:border-danger ${focusRing}`;
+
+/** Three columns of cards, the middle one in the accent colour. */
+function Wordmark() {
+  return (
+    <p className="flex items-center gap-2 font-display text-base font-bold tracking-tight">
+      <svg viewBox="0 0 20 20" className="size-5" aria-hidden="true">
+        <rect x="1" y="2" width="5" height="12" rx="1.5" className="fill-ink" />
+        <rect x="7.5" y="2" width="5" height="16" rx="1.5" className="fill-accent" />
+        <rect x="14" y="2" width="5" height="9" rx="1.5" className="fill-ink" />
+      </svg>
+      Team Board
+    </p>
+  );
+}
+
+// Card heights in rem, one list per column. Decoration only, so there is no text in them.
+const BACKDROP = [
+  [7, 4, 9, 5],
+  [4, 8, 5],
+  [9, 5, 4, 7, 4],
+  [5, 5, 8],
+  [8, 4, 6, 5],
+  [4, 9, 4],
+  [6, 6, 5, 8],
+];
+
+/** A board seen from close up, running off every edge of the screen. */
+function Backdrop() {
+  return (
+    <div aria-hidden="true" className="absolute inset-0 -z-10 hidden justify-center gap-4 overflow-clip md:flex">
+      {BACKDROP.map((cards, column) => (
+        <div
+          key={column}
+          className={`flex w-56 shrink-0 flex-col gap-3 rounded-2xl bg-column p-3 ${column % 2 ? "mbs-16" : "mbs-6"} mbe-[-2rem]`}
+        >
+          <div className="mbe-1 h-2.5 w-20 rounded-full bg-line" />
+          {cards.map((height, card) => (
+            <div key={card} style={{ blockSize: `${height}rem` }} className="shrink-0 rounded-xl bg-card/65 p-3">
+              <div className="h-2 w-3/4 rounded-full bg-column" />
+              <div className="mbs-2 h-2 w-1/2 rounded-full bg-column" />
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export function AuthCard({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <main className="flex min-h-screen items-center justify-center bg-gray-50 p-4">
-      <div className="w-full max-w-sm space-y-6 rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
-        <h1 className="text-xl font-semibold">{title}</h1>
+    // Placed from the top, not centred, so an error message does not move what is above it.
+    <main className="relative isolate flex min-h-dvh items-start justify-center px-4 pbs-[clamp(1.5rem,11dvh,7rem)] pbe-8">
+      <Backdrop />
+      <div className="w-full max-w-sm space-y-6 rounded-2xl border border-line border-bs-4 border-bs-accent bg-card p-6 shadow-xl shadow-ink/10 motion-safe:animate-rise sm:p-8">
+        <div className="space-y-4">
+          <Wordmark />
+          <h1 className="text-2xl/tight font-bold tracking-tight wrap-break-word">{title}</h1>
+        </div>
         {children}
       </div>
     </main>
   );
 }
 
-export function Field({ label, ...props }: { label: string } & React.InputHTMLAttributes<HTMLInputElement>) {
+type FieldProps = { label: string; hint?: string; error?: string };
+
+export function Field({ label, hint, error, ...props }: FieldProps & React.InputHTMLAttributes<HTMLInputElement>) {
   const id = useId();
+  const describedBy = [hint && `${id}-hint`, error && `${id}-error`].filter(Boolean).join(" ");
   return (
-    <div className="space-y-1">
-      <label htmlFor={id} className="block text-sm font-medium">
+    <div className="space-y-1.5">
+      <label htmlFor={id} className="block text-sm font-semibold">
         {label}
       </label>
-      <input id={id} className={inputClass} {...props} />
+      <input
+        id={id}
+        className={inputClass}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={describedBy || undefined}
+        {...props}
+      />
+      {hint && (
+        <p id={`${id}-hint`} className="text-sm text-muted">
+          {hint}
+        </p>
+      )}
+      {error && (
+        <p id={`${id}-error`} role="alert" className="text-sm font-medium text-danger">
+          {error}
+        </p>
+      )}
     </div>
   );
 }
@@ -8307,8 +8832,8 @@ export function SelectField({
 }: { label: string } & React.SelectHTMLAttributes<HTMLSelectElement>) {
   const id = useId();
   return (
-    <div className="space-y-1">
-      <label htmlFor={id} className="block text-sm font-medium">
+    <div className="space-y-1.5">
+      <label htmlFor={id} className="block text-sm font-semibold">
         {label}
       </label>
       <select id={id} className={inputClass} {...props}>
@@ -8321,14 +8846,102 @@ export function SelectField({
 export function ErrorText({ children }: { children: React.ReactNode }) {
   if (!children) return null;
   return (
-    <p role="alert" className="text-sm text-red-600">
+    <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger">
       {children}
     </p>
   );
 }
+
+/** The full-width button of a form. Disabled while pending, so a form cannot be sent twice. */
+export function SubmitButton({ pending, children }: { pending: boolean; children: React.ReactNode }) {
+  return (
+    <button type="submit" disabled={pending} aria-busy={pending} className={`${buttonClass} w-full`}>
+      {pending && (
+        <span
+          aria-hidden="true"
+          className="size-4 rounded-full border-2 border-current border-bs-transparent motion-safe:animate-spin"
+        />
+      )}
+      {children}
+    </button>
+  );
+}
 ```
 
-- [ ] **Step 4: Create `src/app/login/page.tsx`**
+- [ ] **Step 13: Commit**
+
+```bash
+git add src/app/globals.css src/app/layout.tsx src/components/ui.tsx
+git commit -m 'feat(web): board theme, fonts and shared form UI'
+```
+
+- [ ] **Step 14: Create `src/app/login/layout.tsx`**
+
+The pages are client components, so each segment's metadata lives in a server layout.
+
+```tsx
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  title: "Log in · Team Board",
+  robots: { index: false },
+};
+
+export default function Layout({ children }: LayoutProps<"/login">) {
+  return children;
+}
+```
+
+- [ ] **Step 15: Create `src/app/forgot-password/layout.tsx`**
+
+```tsx
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  title: "Reset your password · Team Board",
+  robots: { index: false },
+};
+
+export default function Layout({ children }: LayoutProps<"/forgot-password">) {
+  return children;
+}
+```
+
+- [ ] **Step 16: Create `src/app/reset-password/layout.tsx`**
+
+```tsx
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  title: "Choose a new password · Team Board",
+  robots: { index: false },
+  // The address holds a secret.
+  referrer: "no-referrer",
+};
+
+export default function Layout({ children }: LayoutProps<"/reset-password">) {
+  return children;
+}
+```
+
+- [ ] **Step 17: Create `src/app/invite/[token]/layout.tsx`**
+
+```tsx
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  title: "Create your account · Team Board",
+  robots: { index: false },
+  // The address holds a secret.
+  referrer: "no-referrer",
+};
+
+export default function Layout({ children }: LayoutProps<"/invite/[token]">) {
+  return children;
+}
+```
+
+- [ ] **Step 18: Create `src/app/login/page.tsx`**
 
 ```tsx
 "use client";
@@ -8336,8 +8949,9 @@ export function ErrorText({ children }: { children: React.ReactNode }) {
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
-import { AuthCard, ErrorText, Field, buttonClass } from "@/components/ui";
+import { AuthCard, ErrorText, Field, SubmitButton, linkClass } from "@/components/ui";
 import { authClient } from "@/lib/auth-client";
+import { authError, loginError, loginNotice } from "@/lib/auth-messages";
 
 export default function LoginPage() {
   return (
@@ -8349,7 +8963,7 @@ export default function LoginPage() {
 
 function LoginForm() {
   const router = useRouter();
-  const params = useSearchParams();
+  const notice = loginNotice(useSearchParams());
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
@@ -8358,49 +8972,49 @@ function LoginForm() {
     setPending(true);
     setError(null);
     const form = new FormData(event.currentTarget);
-    const { error } = await authClient.signIn.email({
-      email: String(form.get("email")),
-      password: String(form.get("password")),
-    });
-    setPending(false);
-    if (error) {
-      setError(error.status === 429 ? "Too many attempts. Wait a few minutes and try again." : "Email or password is incorrect.");
+    const failed = await authError(
+      authClient.signIn.email({ email: String(form.get("email")), password: String(form.get("password")) }),
+    );
+    if (failed) {
+      setPending(false);
+      setError(loginError(failed));
       return;
     }
+    // Still pending: this page is on its way out.
     router.push("/");
     router.refresh();
   }
 
   return (
     <AuthCard title="Log in to Team Board">
-      {params.get("reset") === "1" && (
-        <p className="text-sm text-green-700">Password changed. Log in with your new password.</p>
-      )}
-      <form onSubmit={onSubmit} className="space-y-4">
+      {notice && <p className="rounded-lg bg-success-soft px-3 py-2 text-sm font-medium text-success">{notice}</p>}
+      {/* method="post": a submit before the script loads must not put the password in the address. */}
+      <form method="post" onSubmit={onSubmit} className="space-y-4">
         <Field label="Email" name="email" type="email" autoComplete="email" required />
         <Field label="Password" name="password" type="password" autoComplete="current-password" required />
         <ErrorText>{error}</ErrorText>
-        <button type="submit" disabled={pending} className={`${buttonClass} w-full`}>
-          Log in
-        </button>
+        <SubmitButton pending={pending}>Log in</SubmitButton>
       </form>
-      <Link href="/forgot-password" className="block text-sm text-gray-600 underline">
-        Forgot password?
-      </Link>
+      <p className="text-sm">
+        <Link href="/forgot-password" className={linkClass}>
+          Forgot password?
+        </Link>
+      </p>
     </AuthCard>
   );
 }
 ```
 
-- [ ] **Step 5: Create `src/app/forgot-password/page.tsx`**
+- [ ] **Step 19: Create `src/app/forgot-password/page.tsx`**
 
 ```tsx
 "use client";
 
 import Link from "next/link";
 import { useState } from "react";
-import { AuthCard, ErrorText, Field, buttonClass } from "@/components/ui";
+import { AuthCard, ErrorText, Field, SubmitButton, linkClass } from "@/components/ui";
 import { authClient } from "@/lib/auth-client";
+import { authError, forgotPasswordError } from "@/lib/auth-messages";
 
 export default function ForgotPasswordPage() {
   const [sent, setSent] = useState(false);
@@ -8410,38 +9024,37 @@ export default function ForgotPasswordPage() {
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setPending(true);
-    const email = String(new FormData(event.currentTarget).get("email"));
-    // Always show the same message, whether or not the email has an account.
     setError(null);
-    const result = await authClient.requestPasswordReset({ email, redirectTo: "/reset-password" });
+    const email = String(new FormData(event.currentTarget).get("email"));
+    const failed = await authError(authClient.requestPasswordReset({ email, redirectTo: "/reset-password" }));
     setPending(false);
-    // The limit applies to every address alike, so saying so reveals nothing about accounts.
-    if (result.error?.status === 429) setError("Too many attempts. Wait a few minutes and try again.");
+    // The server answers alike whether or not the email has an account.
+    if (failed) setError(forgotPasswordError(failed));
     else setSent(true);
   }
 
   return (
     <AuthCard title="Reset your password">
       {sent ? (
-        <p className="text-sm">If that email has an account, we've sent a reset link. It expires in 1 hour.</p>
+        <p role="status">If that email has an account, we&apos;ve sent a reset link. It expires in 1 hour.</p>
       ) : (
-        <form onSubmit={onSubmit} className="space-y-4">
+        <form method="post" onSubmit={onSubmit} className="space-y-4">
           <Field label="Email" name="email" type="email" autoComplete="email" required />
           <ErrorText>{error}</ErrorText>
-          <button type="submit" disabled={pending} className={`${buttonClass} w-full`}>
-            Send reset link
-          </button>
+          <SubmitButton pending={pending}>Send reset link</SubmitButton>
         </form>
       )}
-      <Link href="/login" className="block text-sm text-gray-600 underline">
-        Back to log in
-      </Link>
+      <p className="text-sm">
+        <Link href="/login" className={linkClass}>
+          Back to log in
+        </Link>
+      </p>
     </AuthCard>
   );
 }
 ```
 
-- [ ] **Step 6: Create `src/app/reset-password/page.tsx`**
+- [ ] **Step 20: Create `src/app/reset-password/page.tsx`**
 
 ```tsx
 "use client";
@@ -8449,9 +9062,10 @@ export default function ForgotPasswordPage() {
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
-import { AuthCard, ErrorText, Field, buttonClass } from "@/components/ui";
+import { AuthCard, ErrorText, Field, SubmitButton, linkClass } from "@/components/ui";
 import { authClient } from "@/lib/auth-client";
-import { MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
+import { authError, resetFailure } from "@/lib/auth-messages";
+import { MIN_PASSWORD_LENGTH, type PasswordProblem, passwordProblem } from "@/lib/password-policy";
 
 export default function ResetPasswordPage() {
   return (
@@ -8465,71 +9079,99 @@ function ResetForm() {
   const router = useRouter();
   const params = useSearchParams();
   const token = params.get("token");
-  const [error, setError] = useState<string | null>(
-    params.get("error") ? "This reset link is invalid or has expired." : null,
-  );
+  const [deadLink, setDeadLink] = useState(!token || params.has("error"));
+  const [problem, setProblem] = useState<PasswordProblem | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const password = String(form.get("password"));
-    if (password !== String(form.get("confirm"))) {
-      setError("The passwords don't match.");
-      return;
-    }
-    setPending(true);
+    const found = passwordProblem(password, String(form.get("confirm")));
+    setProblem(found);
     setError(null);
-    const { error } = await authClient.resetPassword({ newPassword: password, token: token ?? "" });
-    setPending(false);
-    if (error) {
-      setError("This reset link is invalid or has expired.");
+    if (found) return;
+    setPending(true);
+    const failed = await authError(authClient.resetPassword({ newPassword: password, token: token ?? "" }));
+    if (!failed) {
+      router.push("/login?reset=1");
       return;
     }
-    router.push("/login?reset=1");
+    setPending(false);
+    const failure = resetFailure(failed);
+    if (failure.kind === "link") setDeadLink(true);
+    else if (failure.kind === "password") setProblem({ field: "password", message: failure.message });
+    else setError(failure.message);
   }
 
-  if (!token) {
+  if (deadLink) {
     return (
       <AuthCard title="Reset your password">
-        <ErrorText>{error ?? "This reset link is invalid or has expired."}</ErrorText>
-        <Link href="/forgot-password" className="block text-sm underline">
-          Request a new link
-        </Link>
+        <ErrorText>This reset link is invalid or has expired.</ErrorText>
+        <p className="text-sm">
+          <Link href="/forgot-password" className={linkClass}>
+            Request a new link
+          </Link>
+        </p>
       </AuthCard>
     );
   }
 
+  const errorFor = (field: PasswordProblem["field"]) => (problem?.field === field ? problem.message : undefined);
+
   return (
     <AuthCard title="Choose a new password">
-      <form onSubmit={onSubmit} className="space-y-4">
-        <Field label="New password" name="password" type="password" minLength={MIN_PASSWORD_LENGTH} autoComplete="new-password" required />
-        <Field label="Confirm password" name="confirm" type="password" minLength={MIN_PASSWORD_LENGTH} autoComplete="new-password" required />
+      <form method="post" onSubmit={onSubmit} className="space-y-4">
+        <Field
+          label="New password"
+          name="password"
+          type="password"
+          autoComplete="new-password"
+          required
+          hint={`At least ${MIN_PASSWORD_LENGTH} characters.`}
+          error={errorFor("password")}
+        />
+        <Field
+          label="Confirm password"
+          name="confirm"
+          type="password"
+          autoComplete="new-password"
+          required
+          error={errorFor("confirm")}
+        />
         <ErrorText>{error}</ErrorText>
-        <button type="submit" disabled={pending} className={`${buttonClass} w-full`}>
-          Save password
-        </button>
+        <SubmitButton pending={pending}>Save password</SubmitButton>
       </form>
     </AuthCard>
   );
 }
 ```
 
-- [ ] **Step 7: Create `src/app/invite/[token]/page.tsx`**
+- [ ] **Step 21: Create `src/app/invite/[token]/page.tsx`**
 
 ```tsx
 "use client";
 
+import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useState } from "react";
-import { AuthCard, ErrorText, Field, buttonClass } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api-client";
+import { AuthCard, ErrorText, Field, SubmitButton, linkClass } from "@/components/ui";
+import { api } from "@/lib/api-client";
 import { authClient } from "@/lib/auth-client";
-import { MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
+import { authError, inviteFailure } from "@/lib/auth-messages";
+import { MIN_PASSWORD_LENGTH, passwordProblem } from "@/lib/password-policy";
+
+type FieldError = { field: "name" | "password" | "confirm"; message: string };
+
+// A no-break space, so that a narrow card does not split the name over two lines.
+const TITLE = "Create your Team\u00a0Board account";
 
 export default function AcceptInvitePage() {
   const { token } = useParams<{ token: string }>();
   const router = useRouter();
+  const [deadLink, setDeadLink] = useState<string | null>(null);
+  const [problem, setProblem] = useState<FieldError | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
@@ -8538,72 +9180,100 @@ export default function AcceptInvitePage() {
     const form = new FormData(event.currentTarget);
     const name = String(form.get("name"));
     const password = String(form.get("password"));
-    if (password !== String(form.get("confirm"))) {
-      setError("The passwords don't match.");
-      return;
-    }
-    setPending(true);
+    const found = passwordProblem(password, String(form.get("confirm")));
+    setProblem(found);
     setError(null);
+    if (found) return;
+    setPending(true);
+    let email: string;
     try {
-      const { user } = await api<{ user: { email: string } }>("/invites/accept", {
+      const accepted = await api<{ user: { email: string } }>("/invites/accept", {
         method: "POST",
         body: { token, name, password },
       });
-      const { error } = await authClient.signIn.email({ email: user.email, password });
-      if (error) throw new Error("sign-in failed");
-      router.push("/");
-      router.refresh();
+      email = accepted.user.email;
     } catch (err) {
       setPending(false);
-      setError(errorMessage(err));
+      const failure = inviteFailure(err);
+      if (failure.kind === "link") setDeadLink(failure.message);
+      else if (failure.kind === "field") setProblem(failure);
+      else setError(failure.message);
+      return;
     }
+    // The account exists now and the link is used up, so a failed sign-in goes to the login page.
+    if (await authError(authClient.signIn.email({ email, password }))) {
+      router.push("/login?created=1");
+      return;
+    }
+    router.push("/");
+    router.refresh();
   }
 
+  if (deadLink) {
+    return (
+      <AuthCard title={TITLE}>
+        <ErrorText>{deadLink}</ErrorText>
+        <p className="text-sm">
+          <Link href="/login" className={linkClass}>
+            Go to log in
+          </Link>
+        </p>
+      </AuthCard>
+    );
+  }
+
+  const errorFor = (field: FieldError["field"]) => (problem?.field === field ? problem.message : undefined);
+
   return (
-    <AuthCard title="Create your Team Board account">
-      <form onSubmit={onSubmit} className="space-y-4">
-        <Field label="Your name" name="name" autoComplete="name" required />
-        <Field label="Password" name="password" type="password" minLength={MIN_PASSWORD_LENGTH} autoComplete="new-password" required />
-        <Field label="Confirm password" name="confirm" type="password" minLength={MIN_PASSWORD_LENGTH} autoComplete="new-password" required />
-        <p className="text-xs text-gray-500">At least {MIN_PASSWORD_LENGTH} characters.</p>
+    <AuthCard title={TITLE}>
+      <form method="post" onSubmit={onSubmit} className="space-y-4">
+        <Field label="Your name" name="name" autoComplete="name" required error={errorFor("name")} />
+        <Field
+          label="Password"
+          name="password"
+          type="password"
+          autoComplete="new-password"
+          required
+          hint={`At least ${MIN_PASSWORD_LENGTH} characters.`}
+          error={errorFor("password")}
+        />
+        <Field
+          label="Confirm password"
+          name="confirm"
+          type="password"
+          autoComplete="new-password"
+          required
+          error={errorFor("confirm")}
+        />
         <ErrorText>{error}</ErrorText>
-        <button type="submit" disabled={pending} className={`${buttonClass} w-full`}>
-          Create account
-        </button>
+        <SubmitButton pending={pending}>Create account</SubmitButton>
       </form>
     </AuthCard>
   );
 }
 ```
 
-- [ ] **Step 8: Set the app title in `src/app/layout.tsx`**
+- [ ] **Step 22: Remove the starter home page and its images**
 
-Replace the scaffold's `metadata` export with:
-
-```tsx
-export const metadata: Metadata = {
-  title: "Team Board",
-  description: "Team Board",
-};
-```
-
-- [ ] **Step 9: Remove the starter home page**
+`public/.gitkeep` keeps the directory, which the Dockerfile copies.
 
 ```bash
-git rm src/app/page.tsx
+git rm src/app/page.tsx public/file.svg public/globe.svg public/next.svg public/vercel.svg public/window.svg
+mkdir -p public && touch public/.gitkeep
 ```
 
-- [ ] **Step 10: Type-check and lint**
+- [ ] **Step 23: Type-check, lint and build**
 
-Run: `pnpm typecheck && pnpm lint`
+Run: `pnpm typecheck && pnpm lint && pnpm build`
 Expected: no errors. (The home route `/` returns 404 until Task 17.)
 
-- [ ] **Step 11: Commit**
+- [ ] **Step 24: Commit**
 
 ```bash
-git add src/lib/auth-client.ts src/lib/api-client.ts src/components/ui.tsx src/app/login/ \
-  src/app/forgot-password/ src/app/reset-password/ src/app/invite/ src/app/layout.tsx
-git commit -m 'feat(web): login, password reset and invite acceptance pages'
+git add src/app/login/ src/app/forgot-password/ src/app/reset-password/ src/app/invite/
+git commit -m 'feat(web): login, password reset and invite acceptance pages' -- src/app
+git add public/.gitkeep
+git commit -m 'chore: remove unused starter images'
 ```
 
 ---
@@ -8685,8 +9355,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   if (!user) redirect("/login");
 
   return (
-    <div className="min-h-screen bg-gray-50">
-      <header className="flex items-center justify-between border-b border-gray-200 bg-white px-6 py-3">
+    <div className="min-h-dvh">
+      <header className="flex items-center justify-between border-b border-line bg-card px-6 py-3">
         <nav className="flex items-center gap-4 text-sm">
           <Link href="/" className="font-semibold">
             Team Board
@@ -8726,11 +9396,11 @@ export default async function HomePage() {
   return (
     <div className="space-y-4">
       <h1 className="text-2xl font-semibold">Welcome, {user.name}</h1>
-      <p className="text-sm text-gray-600">
+      <p className="text-sm text-muted">
         {roleLabels[user.role]}
         {team ? ` · ${team.name}` : ""}
       </p>
-      <section className="rounded-lg border border-dashed border-gray-300 bg-white p-6 text-sm text-gray-600">
+      <section className="rounded-lg border border-dashed border-line-strong bg-card p-6 text-sm text-muted">
         Your team boards and the cards assigned to you will appear here.
       </section>
     </div>
@@ -8795,7 +9465,7 @@ export function InviteForm({ teams }: { teams: { id: string; name: string }[] })
     <form
       aria-label="Invite someone"
       onSubmit={onSubmit}
-      className="grid gap-4 rounded-lg border border-gray-200 bg-white p-4 sm:grid-cols-4 sm:items-end"
+      className="grid gap-4 rounded-lg border border-line bg-card p-4 sm:grid-cols-4 sm:items-end"
     >
       <Field label="Email" name="email" type="email" required />
       <SelectField label="Role" name="role" value={role} onChange={(e) => setRole(e.target.value as Role)}>
@@ -8857,12 +9527,12 @@ export function PendingInvites({ invites }: { invites: Invite[] }) {
     <section className="space-y-2">
       <h2 className="text-lg font-semibold">Pending invites</h2>
       <ErrorText>{error}</ErrorText>
-      <ul className="divide-y divide-gray-200 rounded-lg border border-gray-200 bg-white">
+      <ul className="divide-y divide-line rounded-lg border border-line bg-card">
         {invites.map((invite) => (
           <li key={invite.id} className="flex items-center justify-between gap-4 px-4 py-2 text-sm">
             <span>{invite.email}</span>
-            <span className="text-gray-600">{roleLabels[invite.role]}</span>
-            <span className={invite.expired ? "text-red-600" : "text-gray-600"}>
+            <span className="text-muted">{roleLabels[invite.role]}</span>
+            <span className={invite.expired ? "text-danger" : "text-muted"}>
               {invite.expired ? "Expired" : `Expires ${new Date(invite.expiresAt).toLocaleDateString()}`}
             </span>
             <button type="button" className={secondaryButtonClass} onClick={() => revoke(invite.id)}>
@@ -8871,7 +9541,7 @@ export function PendingInvites({ invites }: { invites: Invite[] }) {
           </li>
         ))}
       </ul>
-      <p className="text-xs text-gray-500">To resend an invite, invite the same email again.</p>
+      <p className="text-xs text-muted">To resend an invite, invite the same email again.</p>
     </section>
   );
 }
@@ -8909,8 +9579,8 @@ export function UsersTable({ users, teams, currentUserId }: { users: User[]; tea
     <section className="space-y-2">
       <h2 className="text-lg font-semibold">People</h2>
       <ErrorText>{error}</ErrorText>
-      <table className="w-full overflow-hidden rounded-lg border border-gray-200 bg-white text-sm">
-        <thead className="bg-gray-50 text-left">
+      <table className="w-full overflow-hidden rounded-lg border border-line bg-card text-sm">
+        <thead className="bg-board text-left">
           <tr>
             <th className="px-4 py-2">Name</th>
             <th className="px-4 py-2">Email</th>
@@ -8919,11 +9589,11 @@ export function UsersTable({ users, teams, currentUserId }: { users: User[]; tea
             <th className="px-4 py-2">Status</th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-gray-200">
+        <tbody className="divide-y divide-line">
           {users.map((u) => {
             const isSelf = u.id === currentUserId;
             return (
-              <tr key={u.id} className={u.active ? "" : "text-gray-400"}>
+              <tr key={u.id} className={u.active ? "" : "text-muted"}>
                 <td className="px-4 py-2">{u.name}</td>
                 <td className="px-4 py-2">{u.email}</td>
                 <td className="px-4 py-2">
@@ -8932,7 +9602,7 @@ export function UsersTable({ users, teams, currentUserId }: { users: User[]; tea
                     value={u.role}
                     disabled={isSelf}
                     onChange={(e) => update(u.id, { role: e.target.value as Role })}
-                    className="rounded border border-gray-300 px-2 py-1"
+                    className="rounded border border-line-strong px-2 py-1"
                   >
                     {roles.map((r) => (
                       <option key={r} value={r}>
@@ -8946,7 +9616,7 @@ export function UsersTable({ users, teams, currentUserId }: { users: User[]; tea
                     aria-label={`Team for ${u.name}`}
                     value={u.teamId ?? ""}
                     onChange={(e) => update(u.id, { teamId: e.target.value || null })}
-                    className="rounded border border-gray-300 px-2 py-1"
+                    className="rounded border border-line-strong px-2 py-1"
                   >
                     <option value="">No team</option>
                     {teams.map((t) => (
@@ -9042,7 +9712,7 @@ export function TeamsManager({ teams }: { teams: Team[] }) {
     <div className="space-y-6">
       <form
         aria-label="Create team"
-        className="flex items-end gap-3 rounded-lg border border-gray-200 bg-white p-4"
+        className="flex items-end gap-3 rounded-lg border border-line bg-card p-4"
         onSubmit={(event) => {
           event.preventDefault();
           const formElement = event.currentTarget;
@@ -9061,7 +9731,7 @@ export function TeamsManager({ teams }: { teams: Team[] }) {
         </button>
       </form>
       <ErrorText>{error}</ErrorText>
-      <ul className="divide-y divide-gray-200 rounded-lg border border-gray-200 bg-white">
+      <ul className="divide-y divide-line rounded-lg border border-line bg-card">
         {teams.map((team) => (
           <li key={team.id} className="flex items-center justify-between gap-3 px-4 py-2 text-sm">
             {editingId === team.id ? (
@@ -9079,7 +9749,7 @@ export function TeamsManager({ teams }: { teams: Team[] }) {
                   defaultValue={team.name}
                   maxLength={60}
                   required
-                  className="flex-1 rounded border border-gray-300 px-2 py-1"
+                  className="flex-1 rounded border border-line-strong px-2 py-1"
                 />
                 <button type="submit" className={secondaryButtonClass}>
                   Save
@@ -9160,7 +9830,7 @@ export function ProjectsManager({ projects, teams, users }: { projects: Project[
     <div className="space-y-6">
       <form
         aria-label="Create project"
-        className="grid gap-4 rounded-lg border border-gray-200 bg-white p-4 sm:grid-cols-5 sm:items-end"
+        className="grid gap-4 rounded-lg border border-line bg-card p-4 sm:grid-cols-5 sm:items-end"
         onSubmit={(event) => {
           event.preventDefault();
           const formElement = event.currentTarget;
@@ -9205,8 +9875,8 @@ export function ProjectsManager({ projects, teams, users }: { projects: Project[
         </button>
       </form>
       <ErrorText>{error}</ErrorText>
-      <table className="w-full overflow-hidden rounded-lg border border-gray-200 bg-white text-sm">
-        <thead className="bg-gray-50 text-left">
+      <table className="w-full overflow-hidden rounded-lg border border-line bg-card text-sm">
+        <thead className="bg-board text-left">
           <tr>
             <th className="px-4 py-2">Client</th>
             <th className="px-4 py-2">Project</th>
@@ -9215,9 +9885,9 @@ export function ProjectsManager({ projects, teams, users }: { projects: Project[
             <th className="px-4 py-2" />
           </tr>
         </thead>
-        <tbody className="divide-y divide-gray-200">
+        <tbody className="divide-y divide-line">
           {projects.map((p) => (
-            <tr key={p.id} className={p.archivedAt ? "text-gray-400" : ""}>
+            <tr key={p.id} className={p.archivedAt ? "text-muted" : ""}>
               <td className="px-4 py-2">{p.clientName}</td>
               <td className="px-4 py-2">{p.name}</td>
               <td className="px-4 py-2">{teamName(p.teamId)}</td>
@@ -9228,7 +9898,7 @@ export function ProjectsManager({ projects, teams, users }: { projects: Project[
                   onChange={(e) =>
                     run(() => api(`/projects/${p.id}`, { method: "PATCH", body: { defaultAssigneeId: e.target.value || null } }))
                   }
-                  className="rounded border border-gray-300 px-2 py-1"
+                  className="rounded border border-line-strong px-2 py-1"
                 >
                   <option value="">Nobody</option>
                   {users.map((u) => (
@@ -9457,7 +10127,8 @@ async function logIn(page: import("@playwright/test").Page, email: string, passw
 
 test("wrong password shows an error", async ({ page }) => {
   await logIn(page, ADMIN.email, "not-the-password");
-  await expect(page.getByRole("alert")).toHaveText("Email or password is incorrect.");
+  // Scoped to <main>: Next's route announcer is an alert too.
+  await expect(page.getByRole("main").getByRole("alert")).toHaveText("Email or password is incorrect.");
 });
 
 test("logged-out visitors are sent to the login page", async ({ page }) => {
