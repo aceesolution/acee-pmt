@@ -38,9 +38,9 @@ async function main() {
     process.exit(1);
   }
 
-  // The same check Better Auth applies at sign-in: an address it refuses could never log in.
+  // The invite API's rule, and the format Better Auth checks at sign-in: an address it refuses could never log in.
   const email = values.email.trim().toLowerCase();
-  if (!z.email().safeParse(email).success) {
+  if (!z.email().max(254).safeParse(email).success) {
     console.error(`${email} is not a valid email address.`);
     process.exit(1);
   }

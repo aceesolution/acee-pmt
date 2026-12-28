@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { db, pool } from "@/db/client";
 import { account, user } from "@/db/schema";
+import { z } from "@/server/http/zod";
 import { TEST_DATABASE_NAME } from "./helpers/test-database";
 import { createUser, signIn } from "./helpers/users";
 
@@ -28,6 +29,10 @@ function createAdmin(options: Options = {}) {
 }
 
 const users = () => db.select().from(user);
+
+/** A well-formed address: only its length can make it unacceptable. */
+const emailOfLength = (length: number) =>
+  `${"a".repeat(64)}@${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(length - 197)}.com`;
 
 async function expectRejected(options: Options, message: string) {
   const result = await createAdmin(options);
@@ -80,6 +85,20 @@ describe("create-admin", () => {
 
   it("rejects an address that is not an email", async () => {
     await expectRejected({ email: "not-an-email" }, "not-an-email is not a valid email address.");
+  });
+
+  it("accepts an email of 254 characters", async () => {
+    const email = emailOfLength(254);
+    expect(email).toHaveLength(254);
+    expect((await createAdmin({ email })).code).toBe(0);
+    await expect(signIn(email, PASSWORD)).resolves.toBeTruthy();
+  });
+
+  it("rejects an email of 255 characters", async () => {
+    const email = emailOfLength(255);
+    expect(email).toHaveLength(255);
+    expect(z.email().safeParse(email).success).toBe(true);
+    await expectRejected({ email }, "is not a valid email address.");
   });
 
   it.each([
