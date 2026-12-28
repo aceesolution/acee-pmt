@@ -67,6 +67,11 @@ describe("create-admin", () => {
     await expect(signIn("admin@example.com", PASSWORD)).resolves.toBeTruthy();
   });
 
+  it("removes the spaces around the name", async () => {
+    expect((await createAdmin({ name: "  Dev Admin  " })).code).toBe(0);
+    expect(await users()).toMatchObject([{ name: "Dev Admin" }]);
+  });
+
   it("accepts a name of 80 characters", async () => {
     const name = "a".repeat(80);
     expect((await createAdmin({ name })).code).toBe(0);
