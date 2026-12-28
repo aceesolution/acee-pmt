@@ -288,6 +288,7 @@ Until Flutter desktop builds exist, staff can install the web app from Chrome or
 ## 9. Errors and edge cases
 
 - **Validation:** every request body, query and parameter is validated with Zod. Failure returns `VALIDATION_FAILED` with field details.
+- **Sorting:** the database sorts users, teams and projects by name (projects by client name first) without regard to case, with an ICU collation, and then by id.
 - **Request size:** a JSON body over 64 KB returns 413 `PAYLOAD_TOO_LARGE`, under `/api/v1` and `/api/auth`. The size is counted while the body arrives. Uploads (M3) have their own limit.
 - **Concurrent edits:** card `version` check; 409 `CONFLICT` returns the current card, and the client shows it.
 - **Lists:**
@@ -380,7 +381,7 @@ Field `name`, on `POST /api/v1/teams` and `PATCH /api/v1/teams/{id}`. Tests are 
 | A change of `active` ends the user's sessions | service | unchanged flag keeps them (`keeps sessions when the active flag does not change`) | old session refused (`deactivating a user ends their sessions`, `reactivating a user does not bring back an old session`) |
 | `PATCH /me` changes only `name` and `timeZone` | schema | both (`updates own name and time zone, and rejects an unknown time zone`) | `role`, `teamId`, `active`, `email` have no effect (`changes only the name when role, team, active and email are sent with it`) |
 | `timeZone`: an IANA name known to the server, stored as sent. Offsets are refused. It cannot be cleared | schema | "UTC", "Asia/Kathmandu" (`stores the time zone UTC as sent`, `stores the time zone Asia/Kathmandu as sent`) | `rejects an unknown name as a time zone`, `rejects an empty string as a time zone`, `rejects a positive offset as a time zone`, `rejects a negative offset as a time zone`, `rejects an offset without a colon as a time zone`, `rejects an hour-only offset as a time zone`, `rejects an offset with a minus sign as a time zone`, `rejects a null time zone with 422`, `rejects a numeric time zone with 422` |
-| `includeInactive`: "true" or "false" | schema | `returns only the public fields, ordered by name` | "yes" (`rejects an includeInactive value other than true or false`) |
+| `includeInactive`: "true" or "false" | schema | `returns only the public fields, ordered by name`, `sorts names without regard to case, and equal names always the same way` | "yes" (`rejects an includeInactive value other than true or false`) |
 | Only admins see deactivated users | route | admin (`lists active users for any staff member; inactive ones only for admins`) | member: 403 (same test) |
 
 ### Projects

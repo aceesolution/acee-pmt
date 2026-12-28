@@ -1,4 +1,5 @@
-import { asc, eq, isNull, sql } from "drizzle-orm";
+import { eq, isNull, sql } from "drizzle-orm";
+import { byName } from "@/db/by-name";
 import { db } from "@/db/client";
 import { projects, user } from "@/db/schema";
 import { ApiError } from "@/server/http/errors";
@@ -23,7 +24,10 @@ async function assertActiveUser(userId: string): Promise<void> {
 }
 
 export async function listProjects({ includeArchived }: { includeArchived: boolean }) {
-  const query = db.select(projectColumns).from(projects).orderBy(asc(projects.clientName), asc(projects.name));
+  const query = db
+    .select(projectColumns)
+    .from(projects)
+    .orderBy(byName(projects.clientName), byName(projects.name), projects.id);
   return includeArchived ? query : query.where(isNull(projects.archivedAt));
 }
 

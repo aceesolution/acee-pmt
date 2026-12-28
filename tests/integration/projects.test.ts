@@ -381,6 +381,26 @@ describe("GET /api/v1/projects", () => {
     ]);
   });
 
+  it("sorts without regard to case, and equal names always the same way", async () => {
+    const { admin, team } = await setup();
+    const add = (clientName: string, name: string) =>
+      createProject({ name, clientName, teamId: team.id, defaultAssigneeId: null });
+    await add("beta", "site");
+    await add("Émile", "site");
+    await add("Acme", "web");
+    await add("acme", "App");
+    const same = [];
+    for (let i = 0; i < 6; i++) same.push(await add("Acme", i % 2 ? "Blog" : "blog"));
+
+    const { body } = await call(GET, { headers: admin.headers });
+
+    const listed = body.projects as { id: string; clientName: string; name: string }[];
+    const label = (p: { clientName: string; name: string }) => `${p.clientName} ${p.name}`;
+    expect(label(listed[0])).toBe("acme App");
+    expect(listed.slice(1, 7).map((p) => p.id)).toEqual(same.map((p) => p.id).sort());
+    expect(listed.slice(7).map(label)).toEqual(["Acme web", "beta site", "Émile site"]);
+  });
+
   it("rejects an includeArchived value other than true or false", async () => {
     const { admin } = await setup();
     const res = await call(GET, { path: "/api/v1/projects?includeArchived=yes", headers: admin.headers });

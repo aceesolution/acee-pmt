@@ -1,4 +1,5 @@
 import { and, asc, eq, isNull } from "drizzle-orm";
+import { byName } from "@/db/by-name";
 import { db } from "@/db/client";
 import { invites, session, user } from "@/db/schema";
 import { roleRequiresTeam, type Role } from "@/lib/roles";
@@ -18,7 +19,7 @@ const userColumns = {
 };
 
 export async function listUsers({ includeInactive }: { includeInactive: boolean }) {
-  const query = db.select(userColumns).from(user).orderBy(asc(user.name));
+  const query = db.select(userColumns).from(user).orderBy(byName(user.name), user.id);
   return includeInactive ? query : query.where(eq(user.active, true));
 }
 

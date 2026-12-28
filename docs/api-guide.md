@@ -267,7 +267,7 @@ Lengths count like Dart's `String.length`.
 | `DELETE /api/v1/invites/{id}` | admin |
 | `POST /api/v1/invites/accept` | public |
 
-Lists return everything. There are no pages yet.
+Lists return everything. There are no pages yet. Users, teams and projects are sorted by name without regard to upper and lower case, projects by client name first.
 
 Boards and cards come in M2 and M3. Live events and push notifications come in M4.
 

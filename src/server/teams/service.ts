@@ -1,4 +1,5 @@
-import { asc, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
+import { byName } from "@/db/by-name";
 import { type DbExecutor, db } from "@/db/client";
 import { isUniqueViolation } from "@/db/errors";
 import { teams } from "@/db/schema";
@@ -7,7 +8,7 @@ import { ApiError } from "@/server/http/errors";
 const teamColumns = { id: teams.id, name: teams.name };
 
 export async function listTeams() {
-  return db.select(teamColumns).from(teams).orderBy(asc(teams.name));
+  return db.select(teamColumns).from(teams).orderBy(byName(teams.name), teams.id);
 }
 
 export async function createTeam(name: string) {

@@ -35,6 +35,21 @@ describe("teams API", () => {
     expect(list.body.teams.map((t: { name: string }) => t.name)).toEqual(["Development"]);
   });
 
+  it("lists teams without regard to case, with accented letters beside the plain ones", async () => {
+    for (const name of ["Zebra", "apple", "मिडिया", "Émile", "Banana", "echo", "Fox"]) await insertTeam(name);
+    const { headers } = await loginAs("member");
+    const list = await call(GET, { headers });
+    expect(list.body.teams.map((t: { name: string }) => t.name)).toEqual([
+      "apple",
+      "Banana",
+      "echo",
+      "Émile",
+      "Fox",
+      "Zebra",
+      "मिडिया",
+    ]);
+  });
+
   it("forbids non-admins from creating teams", async () => {
     const lead = await loginAs("team_lead");
     const res = await create(lead.headers, { name: "Media" });

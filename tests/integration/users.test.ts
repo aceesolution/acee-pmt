@@ -196,6 +196,20 @@ describe("GET /api/v1/users", () => {
     );
   });
 
+  it("sorts names without regard to case, and equal names always the same way", async () => {
+    const me = await loginAs("member", { name: "zoe" });
+    const same = [];
+    for (let i = 0; i < 6; i++) same.push(await createUser({ name: i % 2 ? "Asha" : "asha" }));
+    await createUser({ name: "Émile" });
+    await createUser({ name: "Bina" });
+
+    const res = await call(listUsers, { headers: me.headers });
+
+    const listed = res.body.users as { id: string; name: string }[];
+    expect(listed.slice(0, 6).map((u) => u.id)).toEqual(same.map((u) => u.id).sort());
+    expect(listed.slice(6).map((u) => u.name)).toEqual(["Bina", "Émile", "zoe"]);
+  });
+
   it("rejects an includeInactive value other than true or false", async () => {
     const admin = await loginAs("admin");
     const res = await call(listUsers, { path: "/api/v1/users?includeInactive=yes", headers: admin.headers });
