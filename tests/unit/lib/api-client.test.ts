@@ -12,6 +12,28 @@ async function failure(): Promise<ApiClientError> {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("api", () => {
+  it("sends a GET with the session cookie and no body", async () => {
+    reply(Response.json({}));
+    await api("/things");
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/things", {
+      method: "GET",
+      headers: undefined,
+      body: undefined,
+      credentials: "same-origin",
+    });
+  });
+
+  it("sends a change as JSON with the session cookie", async () => {
+    reply(Response.json({}));
+    await api("/things/1", { method: "PATCH", body: { name: null } });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/things/1", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: '{"name":null}',
+      credentials: "same-origin",
+    });
+  });
+
   it("returns the parsed body", async () => {
     reply(Response.json({ id: 1 }));
     await expect(api("/things")).resolves.toEqual({ id: 1 });
