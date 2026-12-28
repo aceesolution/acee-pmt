@@ -11952,46 +11952,75 @@ git commit -m 'chore(deploy): add production docker images, compose and nginx ex
 **Files:**
 - Create: `.github/workflows/ci.yml`
 
-- [ ] **Step 1: Create `.github/workflows/ci.yml`**
+`package.json` already has the `packageManager` field that `pnpm/action-setup` reads the pnpm version from. The default branch is `master`.
+
+- [x] **Step 1: Create `.github/workflows/ci.yml`**
 
 ```yaml
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it replaces. Every run on master has a group of its
+# own, so none of them is cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      # The whole history, so that the contract of the base branch can be read.
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@v7
         with: { node-version: 24, cache: pnpm }
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm typecheck
+      # Includes the check that openapi/openapi.json matches the code.
       - run: pnpm test:unit
       - run: pnpm test:integration
-      - name: OpenAPI contract is up to date
-        run: |
-          pnpm openapi:generate
-          git diff --exit-code openapi/openapi.json
       - name: No breaking API changes
         if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          OASDIFF_IMAGE: tufin/oasdiff:v1.46.0
         run: |
-          if git show origin/${{ github.base_ref }}:openapi/openapi.json > /tmp/base.json 2>/dev/null; then
-            docker run --rm -v /tmp:/base -v "$PWD/openapi:/rev" tufin/oasdiff \
-              breaking /base/base.json /rev/openapi.json --fail-on ERR
-          else
-            echo "No base contract yet; skipping."
+          set -euo pipefail
+          base="refs/remotes/origin/$BASE_REF"
+          git rev-parse --verify "$base^{commit}"
+          # ls-tree fails if git does; it prints nothing only if the file is not there.
+          contract="$(git ls-tree --name-only "$base" -- openapi/openapi.json)"
+          if [ -z "$contract" ]; then
+            echo "The base branch has no API contract yet; nothing to compare."
+            exit 0
           fi
+          specs="$(mktemp -d)"
+          git show "$base:openapi/openapi.json" > "$specs/base.json"
+          cp openapi/openapi.json "$specs/revision.json"
+          # oasdiff only notes the removal of an optional response field; here it fails too.
+          echo "response-optional-property-removed err" > "$specs/severity.txt"
+          # The user in the container must be able to read them.
+          chmod 755 "$specs"
+          docker run --rm --network none -v "$specs:/specs:ro" "$OASDIFF_IMAGE" \
+            breaking /specs/base.json /specs/revision.json --fail-on ERR --severity-levels /specs/severity.txt
 
   e2e:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine
@@ -12000,36 +12029,80 @@ jobs:
           POSTGRES_PASSWORD: teamboard
           POSTGRES_DB: teamboard_e2e
         ports: ["5432:5432"]
+        # Over TCP: the temporary server of a first start listens on the socket only.
         options: >-
-          --health-cmd "pg_isready -U teamboard" --health-interval 5s --health-retries 10
+          --health-cmd "pg_isready -h 127.0.0.1 -U teamboard" --health-interval 5s --health-retries 10
       mailpit:
-        image: axllent/mailpit:latest
+        image: axllent/mailpit:v1.35.1
         ports: ["1025:1025", "8025:8025"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@v7
         with: { node-version: 24, cache: pnpm }
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test:e2e
-      - uses: actions/upload-artifact@v4
+      # The report, and the traces of failed tests. They hold only the run's throwaway values.
+      - uses: actions/upload-artifact@v7
         if: failure()
-        with: { name: playwright-report, path: playwright-report }
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  # What a server runs, built on amd64. Nothing is pushed anywhere.
+  production:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - name: compose.yaml is valid
+        env:
+          POSTGRES_PASSWORD: ci-throwaway
+        run: |
+          cp .env.production.example .env.production
+          docker compose --env-file .env.production config --quiet
+          rm .env.production
+      - name: The Nginx example passes nginx -t on 1.24
+        run: |
+          set -euo pipefail
+          certs="$(mktemp -d)"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=board.example.com \
+            -keyout "$certs/privkey.pem" -out "$certs/fullchain.pem"
+          docker run --rm --network none \
+            -v "$PWD/deploy/nginx/teamboard.conf:/etc/nginx/conf.d/default.conf:ro" \
+            -v "$certs:/etc/letsencrypt/live/board.example.com:ro" \
+            nginx:1.24-alpine nginx -t
+      # The build target runs `pnpm build`.
+      - name: Build the web image
+        run: docker build --target web --tag teamboard-web:ci .
+      - name: Build the worker image
+        run: docker build --target worker --tag teamboard-worker:ci .
 ```
 
-`pnpm/action-setup@v4` reads the pnpm version from the `packageManager` field. If `package.json` has none, add `"packageManager": "pnpm@9.15.0"` (the version installed on this machine).
+Choices:
 
-- [ ] **Step 2: Validate the YAML locally**
+- The unit test `openapi-document.test.ts` already compares `openapi/openapi.json` with the code, and its name says to run `pnpm openapi:generate`, so no step repeats it.
+- All response fields are required today. oasdiff reports the removal of an optional one as information only, so the severity file raises it to an error.
+- The third-party action is pinned to a commit. Update the SHA and the version comment together.
 
-Run: `node -e "require('node:fs').readFileSync('.github/workflows/ci.yml','utf8')" && echo ok`
-Expected: `ok`. The workflow is fully checked on the first push to GitHub.
+- [x] **Step 2: Validate and try locally**
 
-- [ ] **Step 3: Commit**
+Run: `docker run --rm --network none -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12`
+Expected: no output.
+
+Then, in a clean clone, run every `run` step, with throwaway Postgres and Mailpit containers for `pnpm test:e2e`. Try the breaking-change script in a throwaway repository: an unchanged contract and an added optional field pass; a removed response field and a new required request field fail.
+
+- [x] **Step 3: Commit**
 
 ```bash
-git add .github/workflows/ci.yml package.json
-git commit -m 'chore(ci): lint, types, unit, integration, contract and e2e checks'
+git add .github/workflows/ci.yml
+git commit -m 'chore(ci): check code, API contract, browser tests and production build'
 ```
 
 ---
@@ -12060,7 +12133,7 @@ npx @openapitools/openapi-generator-cli generate \
   -g dart-dio -o lib/api
 ```
 
-Regenerate whenever `openapi/openapi.json` changes. `/api/v1` never has breaking changes; CI blocks them.
+Regenerate whenever `openapi/openapi.json` changes. `/api/v1` never has breaking changes; CI fails a pull request that makes one.
 
 ## Logging in (bearer tokens)
 
@@ -12167,7 +12240,7 @@ pnpm test:e2e           # needs compose.dev.yaml running; uses port 3100 and its
 
 ## API contract
 
-After changing any API schema, run `pnpm openapi:generate` and commit `openapi/openapi.json`. CI fails if it is out of date or has breaking changes.
+After changing any API schema, run `pnpm openapi:generate` and commit `openapi/openapi.json`. CI fails if it is out of date, and fails a pull request that has breaking changes.
 
 ## Production
 
@@ -12222,7 +12295,11 @@ Expected: all pass, and `pnpm build` finishes without needing a `.env` for the r
 Run: `pnpm openapi:generate && git diff --exit-code openapi/openapi.json`
 Expected: no diff.
 
-- [ ] **Step 3: Hand-off checklist for the Flutter developer (M1)**
+- [ ] **Step 3: Check CI on GitHub**
+
+Once the repository has a GitHub remote, push and open a pull request. All three jobs (`test`, `e2e`, `production`) must pass; only there has the workflow really run. Then require them in the protection rules of `master`, if the GitHub plan allows it: without that, a failing check does not stop a merge.
+
+- [ ] **Step 4: Hand-off checklist for the Flutter developer (M1)**
 
 - Test server running with the production compose setup.
 - One test account per role: admin, team lead, member, front desk.
