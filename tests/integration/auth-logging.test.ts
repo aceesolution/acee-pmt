@@ -138,6 +138,30 @@ describe("logging when the database fails under Better Auth", () => {
   });
 });
 
+describe("text from a request in Better Auth's own log lines", () => {
+  it("cannot start a new line, send terminal codes or fill the log", async () => {
+    const lines = vi.spyOn(console, "error").mockImplementation(() => {});
+    const redirectTo = `https://evil.test/\n[Better Auth] forged\u001b[2J\u2028${"x".repeat(5000)}`;
+
+    const res = await authPost("/request-password-reset", { email: EMAIL, redirectTo });
+
+    expect(res.status).toBe(403);
+    const line = lines.mock.calls.map((args) => args.join(" ")).find((text) => text.includes("evil.test"));
+    expect(line).toContain("forged");
+    expect(line).not.toMatch(/[\p{Cc}\p{Zl}\p{Zp}]/u);
+    expect(line!.length).toBeLessThan(400);
+  });
+
+  it("is also cleaned inside an object", async () => {
+    const { logger } = await getAuth().$context;
+    const lines = vi.spyOn(console, "error").mockImplementation(() => {});
+    logger.error("something failed", { path: `/a\nb${"x".repeat(5000)}` });
+    const { path } = lines.mock.calls[0].at(-1) as { path: string };
+    expect(path).toMatch(/^\/a b/);
+    expect(path.length).toBeLessThan(400);
+  });
+});
+
 // Errors are now thrown out of Better Auth rather than handled in it, which must not change these.
 describe("ordinary Better Auth errors", () => {
   it("answers a wrong password with 401 and logs no error", async () => {
