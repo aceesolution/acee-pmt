@@ -646,7 +646,11 @@ describe("invite secrets", () => {
       expect((await acceptWith(token)).status).toBe(500);
     });
     expect(logs()).toContain("rejected by test");
-    expect(logs()).not.toContain("credential");
+    // Drizzle's message would bring the parameters with it: the address, the name, the hash.
+    expect(logs()).not.toContain("Failed query");
+    expect(logs()).not.toContain("params:");
+    expect(logs()).not.toContain("a@x.com");
+    expect(logs()).not.toMatch(/[0-9a-f]{32}:/);
     expect(logs()).not.toContain(PASSWORD);
     expect(logs()).not.toMatch(/[0-9a-f]{64}/);
   });

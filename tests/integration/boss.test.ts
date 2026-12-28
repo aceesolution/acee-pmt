@@ -69,22 +69,22 @@ describe("dev reloads", () => {
 describe("pg-boss error logging", () => {
   const failure = (message: string) => Object.assign(new Error(message), { code: "57P01", detail: "private" });
 
-  it("logs only the message and code of an error event", async () => {
+  it("logs only the message, code and stack of an error event", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
     (await getBoss()).emit("error", failure("connection lost"));
 
-    expect(error.mock.calls).toEqual([["pg-boss error", { message: "connection lost", code: "57P01" }]]);
+    expect(error.mock.calls).toEqual([["pg-boss error", { message: "connection lost", code: "57P01", stack: expect.any(String) }]]);
   });
 
-  it("logs only the message and code when the cleanup stop fails", async () => {
+  it("logs only the message, code and stack when the cleanup stop fails", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(PgBoss.prototype, "createQueue").mockRejectedValueOnce(new Error("no queue"));
     const stop = vi.spyOn(PgBoss.prototype, "stop").mockRejectedValueOnce(failure("cannot stop"));
 
     await expect(getBoss()).rejects.toThrow("no queue");
 
-    expect(error.mock.calls).toEqual([["pg-boss stop failed", { message: "cannot stop", code: "57P01" }]]);
+    expect(error.mock.calls).toEqual([["pg-boss stop failed", { message: "cannot stop", code: "57P01", stack: expect.any(String) }]]);
     await (stop.mock.contexts[0] as PgBoss).stop(); // the mocked call left it running
   });
 });

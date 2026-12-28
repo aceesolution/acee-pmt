@@ -309,6 +309,7 @@ describe("password reset", () => {
       expect(log).toHaveBeenCalledWith("password reset email could not be queued", {
         message: "connection refused",
         code: "ECONNREFUSED",
+        stack: expect.any(String),
       }),
     );
     const logged = JSON.stringify(log.mock.calls);

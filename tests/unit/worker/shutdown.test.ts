@@ -31,7 +31,7 @@ describe("createShutdown", () => {
 
     await createShutdown(() => Promise.reject(failure), exit)();
 
-    expect(error).toHaveBeenCalledWith("worker stop failed", { message: "connection lost", code: "57P01" });
+    expect(error).toHaveBeenCalledWith("worker stop failed", { message: "connection lost", code: "57P01", stack: failure.stack });
     expect(exit.mock.calls).toEqual([[1]]);
   });
 });

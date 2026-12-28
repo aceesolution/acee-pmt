@@ -40,7 +40,10 @@ describe("errorResponse", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     const cause = Object.assign(new Error("connection lost"), { code: "08006" });
     errorResponse(new DrizzleQueryError("insert into t values ($1)", ["secret-hash"], cause));
-    expect(spy.mock.calls).toEqual([["request failed", { message: "connection lost", code: "08006" }]]);
+    expect(spy.mock.calls).toEqual([
+      ["request failed", { message: "connection lost", code: "08006", stack: cause.stack }],
+    ]);
+    expect(JSON.stringify(spy.mock.calls)).not.toContain("secret-hash");
     spy.mockRestore();
   });
 });
