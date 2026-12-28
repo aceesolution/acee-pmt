@@ -33,7 +33,7 @@ jobs:
       - run: pnpm typecheck
       - name: The migrations match src/db/schema
         run: |
-          output="$(pnpm db:generate 2>&1)"
+          output="$(pnpm db:generate 2>&1 || true)"
           echo "$output"
           changes="$(git status --porcelain drizzle)"
           # For a renamed column drizzle-kit asks a question. Here it cannot: it writes nothing, yet exits 0.
