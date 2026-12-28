@@ -110,3 +110,64 @@ describe("commit-msg hook", () => {
     expect(merge).toMatchObject({ status: 0 });
   });
 });
+
+describe("pr-size", () => {
+  const size = (labels = "[]") => run("bash", [`${root}/scripts/pr-size.sh`, "master"], { PR_LABELS: labels });
+
+  beforeEach(() => git("switch", "--quiet", "-c", "feat/a"));
+
+  it.each([
+    [400, 0, false],
+    [401, 0, true],
+    [600, 0, true],
+    [601, 1, false],
+  ])("%i lines: exit code %i, warning %s", (lines, status, warns) => {
+    write("src/new.ts", lines - 100);
+    write("tests/new.test.ts", 100);
+    commitAll();
+    const result = size();
+    expect(result.status).toBe(status);
+    expect(result.output).toContain(`${lines} hand-written changed lines`);
+    expect(result.output.includes("::warning")).toBe(warns);
+    expect(result.output.includes("::error")).toBe(status === 1);
+  });
+
+  it("counts removed lines in a file that stays", () => {
+    write("src/old.ts", 100);
+    commitAll();
+    expect(size().output).toContain("600 hand-written changed lines");
+  });
+
+  it("does not count documents, generated files, deleted files or renames", () => {
+    for (const file of ["docs/plan.md", "README.md", "pnpm-lock.yaml", "openapi/openapi.json", "drizzle/0002_boards.sql"])
+      write(file, 1000);
+    git("mv", "src/old.ts", "src/renamed.ts");
+    commitAll();
+    expect(size()).toMatchObject({ status: 0, output: expect.stringContaining("0 hand-written changed lines") });
+
+    git("rm", "--quiet", "src/renamed.ts");
+    commitAll();
+    expect(size().output).toContain(" 0 hand-written changed lines");
+  });
+
+  it("does not count what others merged into the base branch", () => {
+    write("src/new.ts", 10);
+    commitAll();
+    git("switch", "--quiet", "master");
+    write("src/theirs.ts", 900);
+    commitAll();
+    git("switch", "--quiet", "feat/a");
+    expect(size().output).toContain(" 10 hand-written changed lines");
+  });
+
+  it("only warns about a large pull request with the large-pr label", () => {
+    write("src/new.ts", 601);
+    commitAll();
+    expect(size('["bug","large-pr"]')).toMatchObject({ status: 0, output: expect.stringContaining("::warning") });
+    expect(size('["not-large-pr"]').status).toBe(1);
+  });
+
+  it("fails when the base branch does not exist", () => {
+    expect(run("bash", [`${root}/scripts/pr-size.sh`, "missing"]).status).not.toBe(0);
+  });
+});
