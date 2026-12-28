@@ -16,6 +16,31 @@ test("logged-out visitors are sent to the login page", async ({ page }) => {
   await expect(page).toHaveURL(/\/login$/);
 });
 
+test.describe("before the scripts load", () => {
+  test.use({ javaScriptEnabled: false });
+
+  test("the login page works and keeps the password out of the address", async ({ page }) => {
+    await page.goto("/login?reset=1");
+    await expect(page.getByRole("heading", { name: "Log in to Team Board" })).toBeVisible();
+    await expect(page.getByText("Password changed. Log in with your new password.")).toBeVisible();
+    await page.getByLabel("Email").fill(ADMIN.email);
+    await page.getByLabel("Password").fill("typed-too-early");
+    await page.getByRole("button", { name: "Log in" }).click();
+    await expect(page.getByLabel("Password")).toHaveValue("");
+    expect(page.url()).not.toContain("typed-too-early");
+  });
+
+  test("the reset page works and keeps the password out of the address", async ({ page }) => {
+    await page.goto("/reset-password?token=unused");
+    await expect(page.getByRole("heading", { name: "Choose a new password" })).toBeVisible();
+    await page.getByLabel("New password").fill("typed-too-early");
+    await page.getByLabel("Confirm password").fill("typed-too-early");
+    await page.getByRole("button", { name: "Save password" }).click();
+    await expect(page.getByLabel("New password")).toHaveValue("");
+    expect(page.url()).not.toContain("typed-too-early");
+  });
+});
+
 test("a used invite link says what to do next", async ({ page }) => {
   await page.goto("/invite/not-a-real-token");
   const create = page.getByRole("button", { name: "Create account" });
