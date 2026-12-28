@@ -42,6 +42,8 @@ src/
   lib/
     env.ts                           validated environment (lazy)
     roles.ts                         roles, labels, roleRequiresTeam
+    admin-changes.ts                 what the admin pages send, ask and format
+    app-errors.ts                    expired session and log-out failures
     password-policy.ts               length limits, the forms' password check
     single-line-name.ts              shared rule for one-line names
     auth-client.ts                   Better Auth browser client
@@ -68,6 +70,7 @@ src/
     auth/auth.ts                     Better Auth instance (lazy)
     auth/bearer.ts                   isBearerRequest
     auth/session.ts                  getSessionUser
+    auth/guards.ts                   requireUser, requireAdmin (pages)
     auth/email-limits.ts             per-email sign-in and reset limits
     email/templates.ts               invite + reset emails
     email/mailer.ts                  SMTP mailer
@@ -102,11 +105,10 @@ src/
     forgot-password/{layout,page}.tsx
     reset-password/{layout,page}.tsx
     invite/[token]/{layout,page}.tsx
-    (app)/layout.tsx
-    (app)/page.tsx
-    (app)/sign-out-button.tsx
-    (app)/admin/layout.tsx
-    (app)/admin/users/{page,invite-form,pending-invites,users-table}.tsx
+    (app)/{layout,page}.tsx
+    (app)/{announcer,app-nav,session-refresh,sign-out-button}.tsx, use-action.ts
+    (app)/admin/layout.tsx, create-team-first.tsx
+    (app)/admin/users/{page,invite-form,pending-invites,users-list,confirm-dialog}.tsx
     (app)/admin/teams/{page,teams-manager}.tsx
     (app)/admin/projects/{page,projects-manager}.tsx
 tests/
@@ -9281,38 +9283,658 @@ git commit -m 'chore: remove unused starter images'
 ### Task 17: Web — app shell, home and admin pages
 
 **Files:**
-- Create: `src/app/(app)/layout.tsx`, `src/app/(app)/page.tsx`, `src/app/(app)/sign-out-button.tsx`, `src/app/(app)/session-refresh.tsx`, `src/app/(app)/admin/layout.tsx`, `src/app/(app)/admin/users/{page,invite-form,pending-invites,users-table}.tsx`, `src/app/(app)/admin/teams/{page,teams-manager}.tsx`, `src/app/(app)/admin/projects/{page,projects-manager}.tsx`
+- Create: `src/lib/{admin-changes,app-errors}.ts`, `src/server/auth/guards.ts`, `src/app/(app)/{layout,page,announcer,app-nav,sign-out-button,session-refresh}.tsx`, `src/app/(app)/use-action.ts`, `src/app/(app)/admin/{layout,create-team-first}.tsx`, `src/app/(app)/admin/users/{page,invite-form,pending-invites,users-list,confirm-dialog}.tsx`, `src/app/(app)/admin/teams/{page,teams-manager}.tsx`, `src/app/(app)/admin/projects/{page,projects-manager}.tsx`
+- Modify: `src/components/ui.tsx`, `vitest.config.mts`
+- Test: `tests/unit/lib/{admin-changes,app-errors}.test.ts`, `tests/integration/page-guards.test.ts`
 
 Server components read through the service functions; every change goes through `/api/v1` from client components, then `router.refresh()` re-renders the page.
 
-- [ ] **Step 1: Create `src/app/(app)/sign-out-button.tsx`**
+Rules these pages keep:
+- **Each page guards itself** with `requireUser()` or `requireAdmin()` before it reads anything. Layouts are not re-run on navigation, and a layout's redirect does not stop the page from reading data.
+- **Only the fields a component needs are passed to it**, mapped one by one. An invite's token hash never reaches the browser.
+- A 401 from a change goes to `/login`; a 403 shows its message. Every action disables its buttons until the refreshed page is on screen, and announces success in one `role="status"` region.
+- Role and team are edited together and saved in one PATCH. Deactivating someone, and demoting an admin, ask first in a `<dialog>`.
+- Only changed fields are sent. A project's deactivated default assignee stays visible, marked, and is not sent again.
+- Dates are formatted on the server in the admin's time zone, or UTC, with the zone named.
+- Lists are cards when narrow and share columns when wide; everything fits 320 px.
+
+- [ ] **Step 1: Write the failing unit tests, then the rules they cover**
+
+`tests/unit/lib/admin-changes.test.ts`:
+
+```ts
+import { describe, expect, it } from "vitest";
+import { assigneeOptions, formatDateTime, projectChanges, userChanges, userConfirmation } from "@/lib/admin-changes";
+
+describe("userChanges", () => {
+  const frontDesk = { role: "front_desk", teamId: null } as const;
+  const member = { role: "member", teamId: "t1" } as const;
+
+  it("sends role and team together when a front desk user with no team becomes a member", () => {
+    expect(userChanges(frontDesk, { role: "member", teamId: "t1" })).toEqual({ role: "member", teamId: "t1" });
+  });
+
+  it("sends only the changed field", () => {
+    expect(userChanges(member, { role: "team_lead", teamId: "t1" })).toEqual({ role: "team_lead" });
+    expect(userChanges(member, { role: "member", teamId: "t2" })).toEqual({ teamId: "t2" });
+  });
+
+  it("sends a cleared team as null", () => {
+    expect(userChanges(member, { role: "front_desk", teamId: "" })).toEqual({ role: "front_desk", teamId: null });
+  });
+
+  it("is null when nothing changed", () => {
+    expect(userChanges(member, { role: "member", teamId: "t1" })).toBeNull();
+    expect(userChanges(frontDesk, { role: "front_desk", teamId: "" })).toBeNull();
+  });
+});
+
+describe("userConfirmation", () => {
+  const member = { name: "Sita", role: "member", active: true } as const;
+  const admin = { name: "Ram", role: "admin", active: true } as const;
+
+  it("asks before deactivating, and says they are logged out everywhere", () => {
+    const confirmation = userConfirmation(member, { active: false });
+    expect(confirmation?.title).toBe("Deactivate Sita?");
+    expect(confirmation?.body).toContain("logged out everywhere");
+    expect(confirmation?.body).not.toContain("invites");
+    expect(confirmation?.confirmLabel).toBe("Deactivate");
+  });
+
+  it("says an admin's unused invites are cancelled for good when deactivating them", () => {
+    const body = userConfirmation(admin, { active: false })?.body;
+    expect(body).toContain("logged out everywhere");
+    expect(body).toContain("unused invites they sent are cancelled");
+    expect(body).toContain("Reactivating them does not restore");
+  });
+
+  it("asks before demoting an active admin", () => {
+    const confirmation = userConfirmation(admin, { role: "member", teamId: "t1" });
+    expect(confirmation?.title).toBe("Change Ram from Admin to Member?");
+    expect(confirmation?.body).toContain("unused invites they sent are cancelled");
+  });
+
+  it("does not ask for other changes", () => {
+    expect(userConfirmation(member, { role: "team_lead" })).toBeNull();
+    expect(userConfirmation(member, { teamId: "t2" })).toBeNull();
+    expect(userConfirmation({ ...member, active: false }, { active: true })).toBeNull();
+    expect(userConfirmation(admin, { teamId: "t2" })).toBeNull();
+    // Their invites went when they were deactivated.
+    expect(userConfirmation({ ...admin, active: false }, { role: "member" })).toBeNull();
+  });
+});
+
+describe("projectChanges", () => {
+  const project = { name: "Shop", clientName: "Acme", teamId: "t1", defaultAssigneeId: "gone" };
+  const same = { name: "Shop", clientName: "Acme", teamId: "t1", defaultAssigneeId: "gone" };
+
+  it("is null when nothing changed, including surrounding spaces", () => {
+    expect(projectChanges(project, same)).toBeNull();
+    expect(projectChanges(project, { ...same, name: "  Shop " })).toBeNull();
+  });
+
+  it("leaves out an unchanged default assignee, who may be deactivated", () => {
+    expect(projectChanges(project, { ...same, name: "Shop app" })).toEqual({ name: "Shop app" });
+  });
+
+  it("sends each changed field", () => {
+    expect(projectChanges(project, { ...same, clientName: "Beta", teamId: "t2" })).toEqual({
+      clientName: "Beta",
+      teamId: "t2",
+    });
+    expect(projectChanges(project, { ...same, defaultAssigneeId: "" })).toEqual({ defaultAssigneeId: null });
+  });
+
+  it("sends an emptied name, so the server can refuse it", () => {
+    expect(projectChanges(project, { ...same, name: "" })).toEqual({ name: "" });
+  });
+});
+
+describe("assigneeOptions", () => {
+  const people = [
+    { id: "a", name: "Asha", active: true },
+    { id: "b", name: "Bikash", active: false },
+    { id: "c", name: "Chitra", active: false },
+  ];
+
+  it("offers only active people", () => {
+    expect(assigneeOptions(people, null)).toEqual([{ id: "a", label: "Asha" }]);
+  });
+
+  it("keeps a deactivated current assignee, marked", () => {
+    expect(assigneeOptions(people, "b")).toEqual([
+      { id: "a", label: "Asha" },
+      { id: "b", label: "Bikash (deactivated)" },
+    ]);
+  });
+});
+
+describe("formatDateTime", () => {
+  const date = new Date("2027-01-04T20:30:00Z");
+
+  it("uses UTC and says so when the user has no time zone", () => {
+    expect(formatDateTime(date, null)).toBe("4 Jan 2027, 20:30 UTC");
+  });
+
+  it("uses the user's time zone and names the offset", () => {
+    expect(formatDateTime(date, "Asia/Kathmandu")).toBe("5 Jan 2027, 02:15 GMT+5:45");
+  });
+
+  it("falls back to UTC for a zone this runtime does not know", () => {
+    expect(formatDateTime(date, "Mars/Base")).toBe("4 Jan 2027, 20:30 UTC");
+  });
+});
+```
+
+`tests/unit/lib/app-errors.test.ts`:
+
+```ts
+import { describe, expect, it } from "vitest";
+import { ApiClientError, GENERIC_ERROR } from "@/lib/api-client";
+import { LOGOUT_FAILED, actionFailure, logOut } from "@/lib/app-errors";
+
+describe("actionFailure", () => {
+  it("treats a 401 as an expired session", () => {
+    expect(actionFailure(new ApiClientError("UNAUTHENTICATED", "Log in to continue", {}))).toEqual({
+      kind: "signed-out",
+    });
+  });
+
+  it("shows a 403 rather than leaving the page", () => {
+    expect(actionFailure(new ApiClientError("FORBIDDEN", "You don't have permission to do this", {}))).toEqual({
+      kind: "message",
+      message: "You don't have permission to do this",
+    });
+  });
+
+  it("shows the first field message, and a generic one for anything unknown", () => {
+    const invalid = new ApiClientError("VALIDATION_FAILED", "Some fields are invalid", {
+      issues: [{ path: "name", message: "Use 60 characters or fewer" }],
+    });
+    expect(actionFailure(invalid)).toEqual({ kind: "message", message: "Use 60 characters or fewer" });
+    expect(actionFailure(new TypeError("x"))).toEqual({ kind: "message", message: GENERIC_ERROR });
+  });
+});
+
+describe("logOut", () => {
+  it("is null once the session has ended", async () => {
+    await expect(logOut(async () => ({ error: null }))).resolves.toBeNull();
+  });
+
+  it("fails when the server refuses", async () => {
+    await expect(logOut(async () => ({ error: { status: 500 } }))).resolves.toBe(LOGOUT_FAILED);
+  });
+
+  it("fails when there is no connection", async () => {
+    await expect(logOut(() => Promise.reject(new TypeError("fetch failed")))).resolves.toBe(LOGOUT_FAILED);
+  });
+});
+```
+
+`src/lib/admin-changes.ts`:
+
+```ts
+// What the admin pages send and ask before sending. Kept apart from the pages so it can be tested.
+import { type Role, roleLabels } from "./roles";
+
+export type UserPatch = { role?: Role; teamId?: string | null; active?: boolean };
+
+/** The fields the admin changed, or null. `teamId` "" in the draft means no team. */
+export function userChanges(
+  current: { role: Role; teamId: string | null },
+  draft: { role: Role; teamId: string },
+): UserPatch | null {
+  const teamId = draft.teamId || null;
+  const patch: UserPatch = {};
+  if (draft.role !== current.role) patch.role = draft.role;
+  if (teamId !== current.teamId) patch.teamId = teamId;
+  return Object.keys(patch).length ? patch : null;
+}
+
+export type Confirmation = { title: string; body: string; confirmLabel: string };
+
+/** What to ask before sending a patch that is hard to take back, or null to send it at once. */
+export function userConfirmation(
+  user: { name: string; role: Role; active: boolean },
+  patch: UserPatch,
+): Confirmation | null {
+  // A deactivated admin's invites are gone already, so only an active one has anything to lose.
+  const activeAdmin = user.role === "admin" && user.active;
+
+  if (patch.active === false) {
+    const invites = activeAdmin
+      ? " The unused invites they sent are cancelled. Reactivating them does not restore those invites."
+      : "";
+    return {
+      title: `Deactivate ${user.name}?`,
+      body: `They are logged out everywhere and can't log in until reactivated.${invites}`,
+      confirmLabel: "Deactivate",
+    };
+  }
+  if (activeAdmin && patch.role && patch.role !== "admin") {
+    return {
+      title: `Change ${user.name} from ${roleLabels.admin} to ${roleLabels[patch.role]}?`,
+      body: "They can no longer manage users, teams and projects, and the unused invites they sent are cancelled. Making them an admin again does not restore those invites.",
+      confirmLabel: "Change role",
+    };
+  }
+  return null;
+}
+
+export type ProjectFields = {
+  name: string;
+  clientName: string;
+  teamId: string;
+  defaultAssigneeId: string | null;
+};
+export type ProjectDraft = { name: string; clientName: string; teamId: string; defaultAssigneeId: string };
+
+/**
+ * The fields the admin changed, or null. An unchanged default assignee is left out, because the
+ * server refuses a deactivated one even when it is only sent again.
+ */
+export function projectChanges(current: ProjectFields, draft: ProjectDraft): Partial<ProjectFields> | null {
+  const patch: Partial<ProjectFields> = {};
+  // The server stores names trimmed.
+  if (draft.name.trim() !== current.name) patch.name = draft.name;
+  if (draft.clientName.trim() !== current.clientName) patch.clientName = draft.clientName;
+  if (draft.teamId !== current.teamId) patch.teamId = draft.teamId;
+  const defaultAssigneeId = draft.defaultAssigneeId || null;
+  if (defaultAssigneeId !== current.defaultAssigneeId) patch.defaultAssigneeId = defaultAssigneeId;
+  return Object.keys(patch).length ? patch : null;
+}
+
+export type Person = { id: string; name: string; active: boolean };
+
+/** Active people, plus the current assignee if deactivated, so they do not look unassigned. */
+export function assigneeOptions(people: Person[], currentId: string | null): { id: string; label: string }[] {
+  return people
+    .filter((person) => person.active || person.id === currentId)
+    .map((person) => ({ id: person.id, label: person.active ? person.name : `${person.name} (deactivated)` }));
+}
+
+/**
+ * Such as "4 Jan 2027, 20:30 UTC". The zone is always named. Call on the server: browsers may word
+ * the same date differently, which breaks hydration.
+ */
+export function formatDateTime(date: Date, timeZone: string | null): string {
+  const format = (zone: string) =>
+    new Intl.DateTimeFormat("en-GB", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      timeZone: zone,
+      timeZoneName: "short",
+    }).format(date);
+  try {
+    return format(timeZone ?? "UTC");
+  } catch {
+    return format("UTC");
+  }
+}
+```
+
+`src/lib/app-errors.ts`:
+
+```ts
+// How the signed-in pages react to a failed call.
+import { ApiClientError, errorMessage } from "./api-client";
+import { type AuthError, authError } from "./auth-messages";
+
+export const LOGOUT_FAILED = "Logging out failed. You are still logged in. Try again.";
+
+export type ActionFailure = { kind: "signed-out" } | { kind: "message"; message: string };
+
+/** `signed-out` means the session has ended, so the only way on is the login page. */
+export function actionFailure(err: unknown): ActionFailure {
+  if (err instanceof ApiClientError && err.code === "UNAUTHENTICATED") return { kind: "signed-out" };
+  return { kind: "message", message: errorMessage(err) };
+}
+
+/** Null once the session has ended, else what to say while staying on the page. */
+export async function logOut(signOut: () => Promise<{ error: AuthError | null }>): Promise<string | null> {
+  const failed = await authError(Promise.resolve().then(signOut));
+  return failed ? LOGOUT_FAILED : null;
+}
+```
+
+Run `pnpm exec vitest run --project unit tests/unit/lib`. Expected: pass.
+
+- [ ] **Step 2: Add the page guards**
+
+React's `cache` makes one render read the session once. Next handles the `server-only` import itself (there is no package to install), so Vitest needs an alias for it.
+
+`vitest.config.mts`:
+
+```diff
+@@ -1,7 +1,11 @@
+ import { defineConfig } from "vitest/config";
+ import { fileURLToPath } from "node:url";
+ 
+-const alias = { "@": fileURLToPath(new URL("./src", import.meta.url)) };
++const alias = {
++  "@": fileURLToPath(new URL("./src", import.meta.url)),
++  // Next handles this import itself; there is no package of that name to load.
++  "server-only": fileURLToPath(new URL("./node_modules/next/dist/compiled/server-only/empty.js", import.meta.url)),
++};
+ 
+ export default defineConfig({
+   resolve: { alias },
+```
+
+`src/server/auth/guards.ts`:
+
+```ts
+import "server-only";
+import { headers } from "next/headers";
+import { redirect } from "next/navigation";
+import { cache } from "react";
+import { getSessionUser, type SessionUser } from "./session";
+
+// Read once per render, however many layouts and pages ask.
+const currentUser = cache(async () => getSessionUser(await headers()));
+
+/**
+ * Every signed-in page calls this, or `requireAdmin`, before it reads anything. A layout's check is
+ * not enough: layouts are not re-run on navigation, and a layout's redirect does not stop the page.
+ */
+export async function requireUser(): Promise<SessionUser> {
+  const user = await currentUser();
+  if (!user) redirect("/login");
+  return user;
+}
+
+export async function requireAdmin(): Promise<SessionUser> {
+  const user = await requireUser();
+  if (user.role !== "admin") redirect("/");
+  return user;
+}
+```
+
+- [ ] **Step 3: Share more of `src/components/ui.tsx`**
+
+`Wordmark` is exported (and is a `span`, so it can sit in a link), `panelClass` and `PageHeading` are added, and small buttons are 44 px tall on touch screens. Server components must not import the class strings: from a `"use client"` module they are references, not strings.
+
+```diff
+@@ -6,22 +6,23 @@ const focusRing = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-
+ const controlBase = `inline-flex items-center justify-center gap-2 rounded-lg font-semibold disabled:cursor-default disabled:opacity-60 ${focusRing}`;
+ 
+ export const buttonClass = `${controlBase} min-h-11 bg-ink px-4 py-2 text-base text-card enabled:hover:bg-ink-hover enabled:active:translate-y-px`;
+-export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm enabled:hover:bg-board enabled:active:translate-y-px`;
++export const secondaryButtonClass = `${controlBase} min-h-9 border border-line-strong bg-card px-3 py-1.5 text-sm pointer-coarse:min-h-11 enabled:hover:bg-board enabled:active:translate-y-px`;
+ export const linkClass = `rounded-sm font-semibold underline decoration-line-strong underline-offset-4 hover:decoration-ink active:text-muted ${focusRing}`;
++export const panelClass = "rounded-xl border border-line bg-card";
+ // 16px text, so that iOS does not zoom in on focus.
+ const inputClass = `min-h-11 w-full rounded-lg border border-line-strong bg-card px-3 py-2 text-base aria-invalid:border-danger ${focusRing}`;
+ 
+ /** Three columns of cards, the middle one in the accent colour. */
+-function Wordmark() {
++export function Wordmark() {
+   return (
+-    <p className="flex items-center gap-2 font-display text-base font-bold tracking-tight">
++    <span className="flex items-center gap-2 font-display text-base font-bold tracking-tight">
+       <svg viewBox="0 0 20 20" className="size-5" aria-hidden="true">
+         <rect x="1" y="2" width="5" height="12" rx="1.5" className="fill-ink" />
+         <rect x="7.5" y="2" width="5" height="16" rx="1.5" className="fill-accent" />
+         <rect x="14" y="2" width="5" height="9" rx="1.5" className="fill-ink" />
+       </svg>
+       Team Board
+-    </p>
++    </span>
+   );
+ }
+ 
+@@ -123,6 +124,10 @@ export function SelectField({
+   );
+ }
+ 
++export function PageHeading({ children }: { children: React.ReactNode }) {
++  return <h1 className="text-2xl/tight font-bold tracking-tight wrap-anywhere">{children}</h1>;
++}
++
+ export function ErrorText({ children }: { children: React.ReactNode }) {
+   if (!children) return null;
+   return (
+```
+
+- [ ] **Step 4: Create the app shell and home page**
+
+`SessionRefresh` exists because pages read the session on the server, which cannot send a renewed cookie: without it a web user is signed out 7 days after signing in however active they are.
+
+`src/app/(app)/layout.tsx`:
+
+```tsx
+import type { Metadata } from "next";
+import { requireUser } from "@/server/auth/guards";
+import { Announcer } from "./announcer";
+import { AppNav } from "./app-nav";
+import { SessionRefresh } from "./session-refresh";
+import { SignOutButton } from "./sign-out-button";
+
+export const metadata: Metadata = { robots: { index: false } };
+
+export default async function AppLayout({ children }: LayoutProps<"/">) {
+  const user = await requireUser();
+
+  return (
+    <div className="min-h-dvh">
+      <header className="border-be border-line bg-card">
+        <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-6 px-4 sm:px-6">
+          <AppNav isAdmin={user.role === "admin"} />
+          <div className="ms-auto flex min-w-0 flex-1 items-center justify-end gap-3 py-2 text-sm">
+            <span className="min-w-0 text-end wrap-anywhere">{user.name}</span>
+            <SignOutButton />
+          </div>
+        </div>
+      </header>
+      <Announcer>
+        <main className="mx-auto max-w-5xl px-4 pbs-6 pbe-24 sm:px-6">{children}</main>
+      </Announcer>
+      <SessionRefresh />
+    </div>
+  );
+}
+```
+
+`src/app/(app)/app-nav.tsx`:
+
+```tsx
+"use client";
+
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import { Wordmark } from "@/components/ui";
+
+const adminLinks = [
+  { href: "/admin/users", label: "Users" },
+  { href: "/admin/teams", label: "Teams" },
+  { href: "/admin/projects", label: "Projects" },
+];
+
+const linkBase =
+  "flex min-h-11 items-center border-bs-2 border-be-2 border-transparent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink aria-[current=page]:border-be-accent";
+
+export function AppNav({ isAdmin }: { isAdmin: boolean }) {
+  const pathname = usePathname();
+  const current = (href: string) => (pathname === href ? "page" : undefined);
+
+  return (
+    <>
+      <Link href="/" aria-current={current("/")} className={`${linkBase} shrink-0`}>
+        <Wordmark />
+      </Link>
+      {isAdmin && (
+        // On its own row on a phone.
+        <nav aria-label="Admin" className="order-last flex basis-full gap-5 text-sm font-semibold sm:order-none sm:basis-auto">
+          {adminLinks.map((link) => (
+            <Link
+              key={link.href}
+              href={link.href}
+              aria-current={current(link.href)}
+              className={`${linkBase} text-muted hover:text-ink active:text-ink aria-[current=page]:text-ink`}
+            >
+              {link.label}
+            </Link>
+          ))}
+        </nav>
+      )}
+    </>
+  );
+}
+```
+
+`src/app/(app)/announcer.tsx`:
+
+```tsx
+"use client";
+
+import { createContext, useContext, useEffect, useState } from "react";
+
+const AnnounceContext = createContext<(message: string) => void>(() => {});
+
+/** Says that an action worked. An empty message clears the last one. */
+export const useAnnounce = () => useContext(AnnounceContext);
+
+const SHOWN_MS = 6000;
+
+/** One status region for every page, so a message outlives the row or form that caused it. */
+export function Announcer({ children }: { children: React.ReactNode }) {
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    if (!message) return;
+    const timer = setTimeout(() => setMessage(""), SHOWN_MS);
+    return () => clearTimeout(timer);
+  }, [message]);
+
+  return (
+    <AnnounceContext value={setMessage}>
+      {children}
+      <div role="status" className="pointer-events-none fixed inset-x-4 inset-be-4 z-10 flex justify-center">
+        {message && (
+          <p className="max-w-md rounded-lg border border-success/30 bg-success-soft px-4 py-2 text-sm font-semibold text-success shadow-lg shadow-ink/10 wrap-anywhere">
+            {message}
+          </p>
+        )}
+      </div>
+    </AnnounceContext>
+  );
+}
+```
+
+`src/app/(app)/use-action.ts`:
+
+```ts
+"use client";
+
+import { useRouter } from "next/navigation";
+import { useRef, useState, useTransition } from "react";
+import { actionFailure } from "@/lib/app-errors";
+import { useAnnounce } from "./announcer";
+
+/**
+ * One change sent to the API from a signed-in page. `pending` lasts until the page shows the result,
+ * so the same thing cannot be sent twice.
+ */
+export function useAction() {
+  const router = useRouter();
+  const announce = useAnnounce();
+  const [sending, setSending] = useState(false);
+  const [refreshing, startRefresh] = useTransition();
+  const [error, setError] = useState<string | null>(null);
+  const busy = useRef(false);
+
+  /**
+   * `onSuccess` is applied together with the refreshed data, so use it to close what shows the old
+   * values. Clear a form inside `action` instead, before more can be typed into it.
+   */
+  async function run(action: () => Promise<unknown>, success: string, onSuccess?: () => void) {
+    if (busy.current) return;
+    busy.current = true;
+    setSending(true);
+    setError(null);
+    announce("");
+    try {
+      await action();
+    } catch (err) {
+      const failure = actionFailure(err);
+      if (failure.kind === "signed-out") {
+        // Still busy: this page is on its way out.
+        router.replace("/login");
+        router.refresh();
+        return;
+      }
+      setError(failure.message);
+      busy.current = false;
+      setSending(false);
+      return;
+    }
+    announce(success);
+    startRefresh(() => {
+      router.refresh();
+      onSuccess?.();
+    });
+    busy.current = false;
+    setSending(false);
+  }
+
+  return { run, pending: sending || refreshing, error, clearError: () => setError(null) };
+}
+```
+
+`src/app/(app)/sign-out-button.tsx`:
 
 ```tsx
 "use client";
 
 import { useRouter } from "next/navigation";
+import { useState } from "react";
 import { secondaryButtonClass } from "@/components/ui";
+import { logOut } from "@/lib/app-errors";
 import { authClient } from "@/lib/auth-client";
 
 export function SignOutButton() {
   const router = useRouter();
+  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+
+  async function onClick() {
+    setPending(true);
+    setError(null);
+    const failed = await logOut(() => authClient.signOut());
+    if (failed) {
+      setPending(false);
+      setError(failed);
+      return;
+    }
+    // Still pending: this page is on its way out.
+    router.replace("/login");
+    router.refresh();
+  }
+
   return (
-    <button
-      type="button"
-      className={secondaryButtonClass}
-      onClick={async () => {
-        await authClient.signOut();
-        router.push("/login");
-        router.refresh();
-      }}
-    >
-      Log out
-    </button>
+    <div className="relative shrink-0">
+      <button type="button" disabled={pending} className={secondaryButtonClass} onClick={onClick}>
+        Log out
+      </button>
+      {error && (
+        // Over the page, under the button, so the header does not jump.
+        <p
+          role="alert"
+          className="absolute inset-bs-full inset-e-0 z-20 mbs-2 w-64 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-sm font-medium text-danger shadow-lg shadow-ink/10"
+        >
+          {error}
+        </p>
+      )}
+    </div>
   );
 }
 ```
 
-Also create `src/app/(app)/session-refresh.tsx`. Pages read the session on the server, which cannot send a renewed cookie, so without this a web user is signed out 7 days after signing in however active they are.
+`src/app/(app)/session-refresh.tsx`:
 
 ```tsx
 "use client";
@@ -9340,67 +9962,30 @@ export function SessionRefresh() {
 }
 ```
 
-- [ ] **Step 2: Create `src/app/(app)/layout.tsx`**
+`src/app/(app)/page.tsx`:
 
 ```tsx
-import Link from "next/link";
-import { headers } from "next/headers";
-import { redirect } from "next/navigation";
-import { getSessionUser } from "@/server/auth/session";
-import { SessionRefresh } from "./session-refresh";
-import { SignOutButton } from "./sign-out-button";
-
-export default async function AppLayout({ children }: { children: React.ReactNode }) {
-  const user = await getSessionUser(await headers());
-  if (!user) redirect("/login");
-
-  return (
-    <div className="min-h-dvh">
-      <header className="flex items-center justify-between border-b border-line bg-card px-6 py-3">
-        <nav className="flex items-center gap-4 text-sm">
-          <Link href="/" className="font-semibold">
-            Team Board
-          </Link>
-          {user.role === "admin" && (
-            <>
-              <Link href="/admin/users">Users</Link>
-              <Link href="/admin/teams">Teams</Link>
-              <Link href="/admin/projects">Projects</Link>
-            </>
-          )}
-        </nav>
-        <div className="flex items-center gap-3 text-sm">
-          <span>{user.name}</span>
-          <SignOutButton />
-        </div>
-      </header>
-      <main className="mx-auto max-w-5xl p-6">{children}</main>
-      <SessionRefresh />
-    </div>
-  );
-}
-```
-
-- [ ] **Step 3: Create `src/app/(app)/page.tsx`**
-
-```tsx
-import { headers } from "next/headers";
+import type { Metadata } from "next";
+import { PageHeading } from "@/components/ui";
 import { roleLabels } from "@/lib/roles";
-import { getSessionUser } from "@/server/auth/session";
+import { requireUser } from "@/server/auth/guards";
 import { listTeams } from "@/server/teams/service";
 
+export const metadata: Metadata = { title: "Home · Team Board" };
+
 export default async function HomePage() {
-  const user = (await getSessionUser(await headers()))!;
+  const user = await requireUser();
   const team = user.teamId ? (await listTeams()).find((t) => t.id === user.teamId) : undefined;
 
   return (
-    <div className="space-y-4">
-      <h1 className="text-2xl font-semibold">Welcome, {user.name}</h1>
-      <p className="text-sm text-muted">
-        {roleLabels[user.role]}
-        {team ? ` · ${team.name}` : ""}
-      </p>
-      <section className="rounded-lg border border-dashed border-line-strong bg-card p-6 text-sm text-muted">
+    <div className="space-y-6">
+      <div className="space-y-1">
+        <PageHeading>Welcome, {user.name}</PageHeading>
+        <p className="text-sm text-muted wrap-anywhere">
+          {team ? `${roleLabels[user.role]} · ${team.name}` : roleLabels[user.role]}
+        </p>
+      </div>
+      <section className="rounded-xl border border-dashed border-line-strong bg-column/50 px-4 py-10 text-center text-sm text-muted">
         Your team boards and the cards assigned to you will appear here.
       </section>
     </div>
@@ -9408,453 +9993,149 @@ export default async function HomePage() {
 }
 ```
 
-- [ ] **Step 4: Create `src/app/(app)/admin/layout.tsx`**
+- [ ] **Step 5: Create the admin pages**
+
+`src/app/(app)/admin/layout.tsx`:
 
 ```tsx
-import { headers } from "next/headers";
-import { redirect } from "next/navigation";
-import { getSessionUser } from "@/server/auth/session";
+import { requireAdmin } from "@/server/auth/guards";
 
-export default async function AdminLayout({ children }: { children: React.ReactNode }) {
-  const user = await getSessionUser(await headers());
-  if (user?.role !== "admin") redirect("/");
-  return <>{children}</>;
+export default async function AdminLayout({ children }: LayoutProps<"/admin">) {
+  await requireAdmin();
+  return children;
 }
 ```
 
-- [ ] **Step 5: Create `src/app/(app)/admin/users/invite-form.tsx`**
+`src/app/(app)/admin/create-team-first.tsx`:
 
 ```tsx
-"use client";
+import Link from "next/link";
 
-import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { ErrorText, Field, SelectField, buttonClass } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api-client";
-import { type Role, roleLabels, roleRequiresTeam, roles } from "@/lib/roles";
-
-export function InviteForm({ teams }: { teams: { id: string; name: string }[] }) {
-  const router = useRouter();
-  const [role, setRole] = useState<Role>("member");
-  const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
-
-  async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const formElement = event.currentTarget;
-    const form = new FormData(formElement);
-    const teamId = String(form.get("teamId") ?? "");
-    setPending(true);
-    setError(null);
-    try {
-      await api("/invites", {
-        method: "POST",
-        body: { email: String(form.get("email")), role, teamId: teamId || null },
-      });
-      formElement.reset();
-      setRole("member");
-      router.refresh();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setPending(false);
-    }
-  }
-
+export function CreateTeamFirst({ children }: { children: React.ReactNode }) {
   return (
-    <form
-      aria-label="Invite someone"
-      onSubmit={onSubmit}
-      className="grid gap-4 rounded-lg border border-line bg-card p-4 sm:grid-cols-4 sm:items-end"
-    >
-      <Field label="Email" name="email" type="email" required />
-      <SelectField label="Role" name="role" value={role} onChange={(e) => setRole(e.target.value as Role)}>
-        {roles.map((r) => (
-          <option key={r} value={r}>
-            {roleLabels[r]}
-          </option>
-        ))}
-      </SelectField>
-      <SelectField label="Team" name="teamId" required={roleRequiresTeam(role)} defaultValue="">
-        <option value="">{roleRequiresTeam(role) ? "Choose a team" : "No team"}</option>
-        {teams.map((t) => (
-          <option key={t.id} value={t.id}>
-            {t.name}
-          </option>
-        ))}
-      </SelectField>
-      <button type="submit" disabled={pending} className={buttonClass}>
-        Send invite
-      </button>
-      <div className="sm:col-span-4">
-        <ErrorText>{error}</ErrorText>
-      </div>
-    </form>
+    <p className="text-sm text-muted">
+      There are no teams yet.{" "}
+      <Link href="/admin/teams" className="font-semibold text-ink underline underline-offset-4">
+        Create a team
+      </Link>{" "}
+      {children}
+    </p>
   );
 }
 ```
 
-- [ ] **Step 6: Create `src/app/(app)/admin/users/pending-invites.tsx`**
+`src/app/(app)/admin/users/page.tsx`:
 
 ```tsx
-"use client";
-
-import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { ErrorText, secondaryButtonClass } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api-client";
-import { type Role, roleLabels } from "@/lib/roles";
-
-type Invite = { id: string; email: string; role: Role; expiresAt: Date | string; expired: boolean };
-
-export function PendingInvites({ invites }: { invites: Invite[] }) {
-  const router = useRouter();
-  const [error, setError] = useState<string | null>(null);
-
-  if (invites.length === 0) return null;
-
-  async function revoke(id: string) {
-    setError(null);
-    try {
-      await api(`/invites/${id}`, { method: "DELETE" });
-      router.refresh();
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  }
-
-  return (
-    <section className="space-y-2">
-      <h2 className="text-lg font-semibold">Pending invites</h2>
-      <ErrorText>{error}</ErrorText>
-      <ul className="divide-y divide-line rounded-lg border border-line bg-card">
-        {invites.map((invite) => (
-          <li key={invite.id} className="flex items-center justify-between gap-4 px-4 py-2 text-sm">
-            <span>{invite.email}</span>
-            <span className="text-muted">{roleLabels[invite.role]}</span>
-            <span className={invite.expired ? "text-danger" : "text-muted"}>
-              {invite.expired ? "Expired" : `Expires ${new Date(invite.expiresAt).toLocaleDateString()}`}
-            </span>
-            <button type="button" className={secondaryButtonClass} onClick={() => revoke(invite.id)}>
-              Revoke
-            </button>
-          </li>
-        ))}
-      </ul>
-      <p className="text-xs text-muted">To resend an invite, invite the same email again.</p>
-    </section>
-  );
-}
-```
-
-- [ ] **Step 7: Create `src/app/(app)/admin/users/users-table.tsx`**
-
-```tsx
-"use client";
-
-import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { ErrorText, secondaryButtonClass } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api-client";
-import { type Role, roleLabels, roles } from "@/lib/roles";
-
-type User = { id: string; name: string; email: string; role: Role; teamId: string | null; active: boolean };
-type Team = { id: string; name: string };
-
-export function UsersTable({ users, teams, currentUserId }: { users: User[]; teams: Team[]; currentUserId: string }) {
-  const router = useRouter();
-  const [error, setError] = useState<string | null>(null);
-
-  async function update(id: string, body: Partial<Pick<User, "role" | "teamId" | "active">>) {
-    setError(null);
-    try {
-      await api(`/users/${id}`, { method: "PATCH", body });
-      router.refresh();
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  }
-
-  return (
-    <section className="space-y-2">
-      <h2 className="text-lg font-semibold">People</h2>
-      <ErrorText>{error}</ErrorText>
-      <table className="w-full overflow-hidden rounded-lg border border-line bg-card text-sm">
-        <thead className="bg-board text-left">
-          <tr>
-            <th className="px-4 py-2">Name</th>
-            <th className="px-4 py-2">Email</th>
-            <th className="px-4 py-2">Role</th>
-            <th className="px-4 py-2">Team</th>
-            <th className="px-4 py-2">Status</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-line">
-          {users.map((u) => {
-            const isSelf = u.id === currentUserId;
-            return (
-              <tr key={u.id} className={u.active ? "" : "text-muted"}>
-                <td className="px-4 py-2">{u.name}</td>
-                <td className="px-4 py-2">{u.email}</td>
-                <td className="px-4 py-2">
-                  <select
-                    aria-label={`Role for ${u.name}`}
-                    value={u.role}
-                    disabled={isSelf}
-                    onChange={(e) => update(u.id, { role: e.target.value as Role })}
-                    className="rounded border border-line-strong px-2 py-1"
-                  >
-                    {roles.map((r) => (
-                      <option key={r} value={r}>
-                        {roleLabels[r]}
-                      </option>
-                    ))}
-                  </select>
-                </td>
-                <td className="px-4 py-2">
-                  <select
-                    aria-label={`Team for ${u.name}`}
-                    value={u.teamId ?? ""}
-                    onChange={(e) => update(u.id, { teamId: e.target.value || null })}
-                    className="rounded border border-line-strong px-2 py-1"
-                  >
-                    <option value="">No team</option>
-                    {teams.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
-                </td>
-                <td className="px-4 py-2">
-                  {isSelf ? (
-                    "You"
-                  ) : (
-                    <button
-                      type="button"
-                      className={secondaryButtonClass}
-                      onClick={() => update(u.id, { active: !u.active })}
-                    >
-                      {u.active ? "Deactivate" : "Reactivate"}
-                    </button>
-                  )}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </section>
-  );
-}
-```
-
-- [ ] **Step 8: Create `src/app/(app)/admin/users/page.tsx`**
-
-```tsx
-import { headers } from "next/headers";
-import { getSessionUser } from "@/server/auth/session";
+import type { Metadata } from "next";
+import { PageHeading } from "@/components/ui";
+import { formatDateTime } from "@/lib/admin-changes";
+import { requireAdmin } from "@/server/auth/guards";
 import { listPendingInvites } from "@/server/invites/service";
 import { listTeams } from "@/server/teams/service";
 import { listUsers } from "@/server/users/service";
 import { InviteForm } from "./invite-form";
 import { PendingInvites } from "./pending-invites";
-import { UsersTable } from "./users-table";
+import { UsersList } from "./users-list";
+
+export const metadata: Metadata = { title: "Users · Team Board" };
 
 export default async function UsersPage() {
-  const me = (await getSessionUser(await headers()))!;
+  const me = await requireAdmin();
   const [users, invites, teams] = await Promise.all([
     listUsers({ includeInactive: true }),
     listPendingInvites(),
     listTeams(),
   ]);
+  const timeZone = users.find((u) => u.id === me.id)?.timeZone ?? null;
 
+  // Only what the browser needs: field by field, never a whole row.
   return (
     <div className="space-y-8">
-      <h1 className="text-2xl font-semibold">Users</h1>
-      <InviteForm teams={teams} />
-      <PendingInvites invites={invites} />
-      <UsersTable users={users} teams={teams} currentUserId={me.id} />
+      <PageHeading>Users</PageHeading>
+      <InviteForm teams={teams.map(({ id, name }) => ({ id, name }))} />
+      <PendingInvites
+        invites={invites.map((invite) => ({
+          id: invite.id,
+          email: invite.email,
+          role: invite.role,
+          teamName: teams.find((t) => t.id === invite.teamId)?.name ?? null,
+          expired: invite.expired,
+          expires: formatDateTime(invite.expiresAt, timeZone),
+        }))}
+      />
+      <UsersList
+        users={users.map(({ id, name, email, role, teamId, active }) => ({ id, name, email, role, teamId, active }))}
+        teams={teams.map(({ id, name }) => ({ id, name }))}
+        currentUserId={me.id}
+      />
     </div>
   );
 }
 ```
 
-- [ ] **Step 9: Create `src/app/(app)/admin/teams/teams-manager.tsx`**
+`src/app/(app)/admin/users/invite-form.tsx`:
 
 ```tsx
 "use client";
 
-import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api-client";
+import { ErrorText, Field, SelectField, buttonClass, panelClass } from "@/components/ui";
+import { api } from "@/lib/api-client";
+import { type Role, roleLabels, roleRequiresTeam, roles } from "@/lib/roles";
+import { useAction } from "../../use-action";
+import { CreateTeamFirst } from "../create-team-first";
 
-type Team = { id: string; name: string };
+const EMPTY = { email: "", role: "member" as Role, teamId: "" };
 
-export function TeamsManager({ teams }: { teams: Team[] }) {
-  const router = useRouter();
-  const [error, setError] = useState<string | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
+export function InviteForm({ teams }: { teams: { id: string; name: string }[] }) {
+  const { run, pending, error } = useAction();
+  const [draft, setDraft] = useState(EMPTY);
+  const needsTeam = roleRequiresTeam(draft.role);
 
-  async function run(action: () => Promise<unknown>) {
-    setError(null);
-    try {
-      await action();
-      setEditingId(null);
-      router.refresh();
-    } catch (err) {
-      setError(errorMessage(err));
-    }
+  function onSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    const { email, role, teamId } = draft;
+    void run(async () => {
+      await api("/invites", { method: "POST", body: { email, role, teamId: teamId || null } });
+      setDraft(EMPTY);
+    }, `Invite sent to ${email}`);
   }
 
   return (
-    <div className="space-y-6">
-      <form
-        aria-label="Create team"
-        className="flex items-end gap-3 rounded-lg border border-line bg-card p-4"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const formElement = event.currentTarget;
-          const name = String(new FormData(formElement).get("name"));
-          void run(async () => {
-            await api("/teams", { method: "POST", body: { name } });
-            formElement.reset();
-          });
-        }}
-      >
-        <div className="flex-1">
-          <Field label="New team name" name="name" required maxLength={60} />
-        </div>
-        <button type="submit" className={buttonClass}>
-          Create team
-        </button>
-      </form>
-      <ErrorText>{error}</ErrorText>
-      <ul className="divide-y divide-line rounded-lg border border-line bg-card">
-        {teams.map((team) => (
-          <li key={team.id} className="flex items-center justify-between gap-3 px-4 py-2 text-sm">
-            {editingId === team.id ? (
-              <form
-                className="flex flex-1 gap-2"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  const name = String(new FormData(event.currentTarget).get("name"));
-                  void run(() => api(`/teams/${team.id}`, { method: "PATCH", body: { name } }));
-                }}
-              >
-                <input
-                  name="name"
-                  aria-label={`New name for ${team.name}`}
-                  defaultValue={team.name}
-                  maxLength={60}
-                  required
-                  className="flex-1 rounded border border-line-strong px-2 py-1"
-                />
-                <button type="submit" className={secondaryButtonClass}>
-                  Save
-                </button>
-                <button type="button" className={secondaryButtonClass} onClick={() => setEditingId(null)}>
-                  Cancel
-                </button>
-              </form>
-            ) : (
-              <>
-                <span>{team.name}</span>
-                <button type="button" className={secondaryButtonClass} onClick={() => setEditingId(team.id)}>
-                  Rename
-                </button>
-              </>
-            )}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-```
-
-- [ ] **Step 10: Create `src/app/(app)/admin/teams/page.tsx`**
-
-```tsx
-import { listTeams } from "@/server/teams/service";
-import { TeamsManager } from "./teams-manager";
-
-export default async function TeamsPage() {
-  const teams = await listTeams();
-  return (
-    <div className="space-y-6">
-      <h1 className="text-2xl font-semibold">Teams</h1>
-      <TeamsManager teams={teams} />
-    </div>
-  );
-}
-```
-
-- [ ] **Step 11: Create `src/app/(app)/admin/projects/projects-manager.tsx`**
-
-```tsx
-"use client";
-
-import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { ErrorText, Field, SelectField, buttonClass, secondaryButtonClass } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api-client";
-
-type Project = {
-  id: string;
-  name: string;
-  clientName: string;
-  teamId: string;
-  defaultAssigneeId: string | null;
-  archivedAt: Date | string | null;
-};
-type Option = { id: string; name: string };
-
-export function ProjectsManager({ projects, teams, users }: { projects: Project[]; teams: Option[]; users: Option[] }) {
-  const router = useRouter();
-  const [error, setError] = useState<string | null>(null);
-  const teamName = (id: string) => teams.find((t) => t.id === id)?.name ?? "—";
-
-  async function run(action: () => Promise<unknown>) {
-    setError(null);
-    try {
-      await action();
-      router.refresh();
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  }
-
-  return (
-    <div className="space-y-6">
-      <form
-        aria-label="Create project"
-        className="grid gap-4 rounded-lg border border-line bg-card p-4 sm:grid-cols-5 sm:items-end"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const formElement = event.currentTarget;
-          const form = new FormData(formElement);
-          const defaultAssigneeId = String(form.get("defaultAssigneeId") ?? "");
-          void run(async () => {
-            await api("/projects", {
-              method: "POST",
-              body: {
-                name: String(form.get("name")),
-                clientName: String(form.get("clientName")),
-                teamId: String(form.get("teamId")),
-                defaultAssigneeId: defaultAssigneeId || null,
-              },
-            });
-            formElement.reset();
-          });
-        }}
-      >
-        <Field label="Project name" name="name" required maxLength={100} />
-        <Field label="Client" name="clientName" required maxLength={100} />
-        <SelectField label="Team" name="teamId" required defaultValue="">
-          <option value="" disabled>
-            Choose a team
+    <form aria-label="Invite someone" method="post" onSubmit={onSubmit} className={`${panelClass} space-y-4 p-4`}>
+      <h2 className="text-lg font-bold">Invite someone</h2>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] items-end gap-4">
+        <Field
+          label="Email"
+          name="email"
+          type="email"
+          autoComplete="off"
+          required
+          value={draft.email}
+          onChange={(e) => setDraft({ ...draft, email: e.target.value })}
+        />
+        <SelectField
+          label="Role"
+          name="role"
+          value={draft.role}
+          onChange={(e) => setDraft({ ...draft, role: e.target.value as Role })}
+        >
+          {roles.map((r) => (
+            <option key={r} value={r}>
+              {roleLabels[r]}
+            </option>
+          ))}
+        </SelectField>
+        <SelectField
+          label="Team"
+          name="teamId"
+          required={needsTeam}
+          value={draft.teamId}
+          onChange={(e) => setDraft({ ...draft, teamId: e.target.value })}
+        >
+          <option value="" disabled={needsTeam}>
+            {needsTeam ? "Choose a team" : "No team"}
           </option>
           {teams.map((t) => (
             <option key={t.id} value={t.id}>
@@ -9862,94 +10143,977 @@ export function ProjectsManager({ projects, teams, users }: { projects: Project[
             </option>
           ))}
         </SelectField>
-        <SelectField label="Default assignee" name="defaultAssigneeId" defaultValue="">
-          <option value="">Nobody</option>
-          {users.map((u) => (
-            <option key={u.id} value={u.id}>
-              {u.name}
+        <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+          Send invite
+        </button>
+      </div>
+      {teams.length === 0 && <CreateTeamFirst>before inviting a team lead or member.</CreateTeamFirst>}
+      <ErrorText>{error}</ErrorText>
+    </form>
+  );
+}
+```
+
+`src/app/(app)/admin/users/pending-invites.tsx`:
+
+```tsx
+"use client";
+
+import { ErrorText, panelClass, secondaryButtonClass } from "@/components/ui";
+import { api } from "@/lib/api-client";
+import { type Role, roleLabels } from "@/lib/roles";
+import { useAction } from "../../use-action";
+
+type Invite = {
+  id: string;
+  email: string;
+  role: Role;
+  teamName: string | null;
+  expired: boolean;
+  expires: string;
+};
+
+export function PendingInvites({ invites }: { invites: Invite[] }) {
+  return (
+    <section className="space-y-3">
+      <h2 className="text-lg font-bold">Pending invites</h2>
+      {invites.length === 0 ? (
+        <p className="text-sm text-muted">No pending invites.</p>
+      ) : (
+        <>
+          <ul className={`${panelClass} divide-y divide-line`}>
+            {invites.map((invite) => (
+              <InviteRow key={invite.id} invite={invite} />
+            ))}
+          </ul>
+          <p className="text-sm text-muted">To resend an invite, invite the same email again.</p>
+        </>
+      )}
+    </section>
+  );
+}
+
+function InviteRow({ invite }: { invite: Invite }) {
+  const { run, pending, error } = useAction();
+
+  return (
+    <li className="space-y-2 px-4 py-3 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div className="min-w-0 flex-1 basis-60">
+          <p className="font-semibold wrap-anywhere">{invite.email}</p>
+          <p className="text-muted wrap-anywhere">
+            {invite.teamName ? `${roleLabels[invite.role]} · ${invite.teamName}` : roleLabels[invite.role]}
+          </p>
+        </div>
+        <p className={`tabular-nums ${invite.expired ? "font-semibold text-danger" : "text-muted"}`}>
+          {invite.expired ? "Expired" : "Expires"} {invite.expires}
+        </p>
+        <button
+          type="button"
+          disabled={pending}
+          className={secondaryButtonClass}
+          aria-label={`Revoke invite for ${invite.email}`}
+          onClick={() => run(() => api(`/invites/${invite.id}`, { method: "DELETE" }), `Invite for ${invite.email} revoked`)}
+        >
+          Revoke
+        </button>
+      </div>
+      <ErrorText>{error}</ErrorText>
+    </li>
+  );
+}
+```
+
+`src/app/(app)/admin/users/users-list.tsx`:
+
+```tsx
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { ErrorText, SelectField, buttonClass, panelClass, secondaryButtonClass } from "@/components/ui";
+import { type Confirmation, type UserPatch, userChanges, userConfirmation } from "@/lib/admin-changes";
+import { api } from "@/lib/api-client";
+import { type Role, roleLabels, roleRequiresTeam, roles } from "@/lib/roles";
+import { useAction } from "../../use-action";
+import { CreateTeamFirst } from "../create-team-first";
+import { ConfirmDialog } from "./confirm-dialog";
+
+type User = { id: string; name: string; email: string; role: Role; teamId: string | null; active: boolean };
+type Team = { id: string; name: string };
+
+// Cards when narrow; from @3xl one table-like grid whose rows share the columns.
+const rowClass = "gap-x-4 gap-y-2 px-4 py-3 @3xl:col-span-full @3xl:grid @3xl:grid-cols-subgrid @3xl:items-center";
+
+export function UsersList({ users, teams, currentUserId }: { users: User[]; teams: Team[]; currentUserId: string }) {
+  return (
+    <section className="space-y-3">
+      <h2 className="text-lg font-bold">People</h2>
+      <div className="@container">
+        <div
+          className={`${panelClass} overflow-clip text-sm @3xl:grid @3xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_auto_auto]`}
+        >
+          <div aria-hidden="true" className={`${rowClass} hidden border-be border-line bg-column/60 font-semibold`}>
+            <span>Name</span>
+            <span>Role</span>
+            <span>Team</span>
+            <span>Status</span>
+          </div>
+          <ul className="divide-y divide-line @3xl:col-span-full @3xl:grid @3xl:grid-cols-subgrid">
+            {users.map((user) => (
+              <UserRow key={user.id} user={user} teams={teams} isSelf={user.id === currentUserId} />
+            ))}
+          </ul>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+type Asking = { patch: UserPatch; confirmation: Confirmation; success: string };
+
+function UserRow({ user, teams, isSelf }: { user: User; teams: Team[]; isSelf: boolean }) {
+  const { run, pending, error, clearError } = useAction();
+  // The values the edit started from, so only what the admin changed is sent.
+  const [editing, setEditing] = useState<User | null>(null);
+  const [asking, setAsking] = useState<Asking | null>(null);
+  const editButton = useRef<HTMLButtonElement>(null);
+  const activeButton = useRef<HTMLButtonElement>(null);
+  const focusNext = useRef<"edit" | "active" | null>(null);
+
+  // Back to the button that was used, once it is on screen and enabled again.
+  useEffect(() => {
+    if (editing || asking || pending || !focusNext.current) return;
+    (focusNext.current === "edit" ? editButton : activeButton).current?.focus();
+    focusNext.current = null;
+  }, [editing, asking, pending]);
+
+  function close() {
+    setAsking(null);
+    setEditing(null);
+  }
+
+  function send(patch: UserPatch, success: string) {
+    void run(() => api(`/users/${user.id}`, { method: "PATCH", body: patch }), success, close);
+  }
+
+  /** Sends the patch, after asking if it is hard to take back. */
+  function submit(patch: UserPatch, success: string) {
+    const confirmation = userConfirmation(user, patch);
+    clearError();
+    if (confirmation) setAsking({ patch, confirmation, success });
+    else send(patch, success);
+  }
+
+  function toggleActive() {
+    focusNext.current = "active";
+    if (user.active) return submit({ active: false }, `${user.name} deactivated`);
+    const note = user.role === "admin" ? ". Invites cancelled earlier stay cancelled." : "";
+    submit({ active: true }, `${user.name} reactivated${note}`);
+  }
+
+  const teamName = teams.find((t) => t.id === user.teamId)?.name;
+
+  return (
+    <li className={`${rowClass} ${user.active ? "" : "bg-board/60 text-muted"}`}>
+      {editing ? (
+        <EditUser
+          original={editing}
+          teams={teams}
+          isSelf={isSelf}
+          pending={pending}
+          error={asking ? null : error}
+          onCancel={() => {
+            clearError();
+            setEditing(null);
+          }}
+          onSave={(patch) => {
+            if (patch) submit(patch, `Saved changes to ${user.name}`);
+            else setEditing(null);
+          }}
+        />
+      ) : (
+        <>
+          <div className="min-w-0">
+            <p className="text-base font-semibold wrap-anywhere">
+              {user.name}
+              {isSelf && <span className="ms-2 rounded-md bg-column px-1.5 py-0.5 text-xs">You</span>}
+            </p>
+            <p className="text-muted wrap-anywhere">{user.email}</p>
+          </div>
+          {/* One line on a card; three columns in the grid. */}
+          <div className="mbs-2 flex flex-wrap gap-x-3 gap-y-1 @3xl:contents">
+            <p>{roleLabels[user.role]}</p>
+            <p className="min-w-0 wrap-anywhere">{teamName ?? <span className="text-muted">No team</span>}</p>
+            <p className={user.active ? "" : "font-semibold"}>{user.active ? "Active" : "Deactivated"}</p>
+          </div>
+          <div className="mbs-3 flex flex-wrap gap-2 @3xl:mbs-0 @3xl:justify-end">
+            <button
+              ref={editButton}
+              type="button"
+              disabled={pending}
+              className={secondaryButtonClass}
+              aria-label={`Edit ${user.name}`}
+              onClick={() => {
+                clearError();
+                focusNext.current = "edit";
+                setEditing(user);
+              }}
+            >
+              Edit
+            </button>
+            {!isSelf && (
+              <button
+                ref={activeButton}
+                type="button"
+                disabled={pending}
+                className={`${secondaryButtonClass} min-w-28`}
+                aria-label={`${user.active ? "Deactivate" : "Reactivate"} ${user.name}`}
+                onClick={toggleActive}
+              >
+                {user.active ? "Deactivate" : "Reactivate"}
+              </button>
+            )}
+          </div>
+          {isSelf && (
+            <p className="mbs-2 text-muted @3xl:col-span-full @3xl:mbs-0">
+              You can&apos;t change your own role or deactivate yourself.
+            </p>
+          )}
+          {!asking && error && (
+            <div className="mbs-2 @3xl:col-span-full @3xl:mbs-0">
+              <ErrorText>{error}</ErrorText>
+            </div>
+          )}
+        </>
+      )}
+      {asking && (
+        <ConfirmDialog
+          confirmation={asking.confirmation}
+          pending={pending}
+          error={error}
+          onConfirm={() => send(asking.patch, asking.success)}
+          onCancel={() => {
+            clearError();
+            setAsking(null);
+          }}
+        />
+      )}
+    </li>
+  );
+}
+
+type EditProps = {
+  original: User;
+  teams: Team[];
+  isSelf: boolean;
+  pending: boolean;
+  error: string | null;
+  onSave: (patch: UserPatch | null) => void;
+  onCancel: () => void;
+};
+
+/** Role and team together, because the API refuses a role that needs a team without one. */
+function EditUser({ original, teams, isSelf, pending, error, onSave, onCancel }: EditProps) {
+  const [role, setRole] = useState(original.role);
+  const [teamId, setTeamId] = useState(original.teamId ?? "");
+  const needsTeam = roleRequiresTeam(role);
+
+  return (
+    <form
+      aria-label={`Edit ${original.name}`}
+      method="post"
+      className="space-y-3 @3xl:col-span-full"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSave(userChanges(original, { role, teamId }));
+      }}
+    >
+      <div>
+        <p className="text-base font-semibold wrap-anywhere">{original.name}</p>
+        <p className="text-muted wrap-anywhere">{original.email}</p>
+      </div>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] items-end gap-3">
+        <SelectField
+          label="Role"
+          name="role"
+          value={role}
+          disabled={isSelf}
+          autoFocus={!isSelf}
+          onChange={(e) => setRole(e.target.value as Role)}
+        >
+          {roles.map((r) => (
+            <option key={r} value={r}>
+              {roleLabels[r]}
             </option>
           ))}
         </SelectField>
-        <button type="submit" className={buttonClass}>
-          Create project
-        </button>
-      </form>
-      <ErrorText>{error}</ErrorText>
-      <table className="w-full overflow-hidden rounded-lg border border-line bg-card text-sm">
-        <thead className="bg-board text-left">
-          <tr>
-            <th className="px-4 py-2">Client</th>
-            <th className="px-4 py-2">Project</th>
-            <th className="px-4 py-2">Team</th>
-            <th className="px-4 py-2">Default assignee</th>
-            <th className="px-4 py-2" />
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-line">
-          {projects.map((p) => (
-            <tr key={p.id} className={p.archivedAt ? "text-muted" : ""}>
-              <td className="px-4 py-2">{p.clientName}</td>
-              <td className="px-4 py-2">{p.name}</td>
-              <td className="px-4 py-2">{teamName(p.teamId)}</td>
-              <td className="px-4 py-2">
-                <select
-                  aria-label={`Default assignee for ${p.name}`}
-                  value={p.defaultAssigneeId ?? ""}
-                  onChange={(e) =>
-                    run(() => api(`/projects/${p.id}`, { method: "PATCH", body: { defaultAssigneeId: e.target.value || null } }))
-                  }
-                  className="rounded border border-line-strong px-2 py-1"
-                >
-                  <option value="">Nobody</option>
-                  {users.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.name}
-                    </option>
-                  ))}
-                </select>
-              </td>
-              <td className="px-4 py-2 text-right">
-                <button
-                  type="button"
-                  className={secondaryButtonClass}
-                  onClick={() => run(() => api(`/projects/${p.id}`, { method: "PATCH", body: { archived: !p.archivedAt } }))}
-                >
-                  {p.archivedAt ? "Restore" : "Archive"}
-                </button>
-              </td>
-            </tr>
+        <SelectField
+          label="Team"
+          name="teamId"
+          value={teamId}
+          required={needsTeam}
+          autoFocus={isSelf}
+          onChange={(e) => setTeamId(e.target.value)}
+        >
+          <option value="" disabled={needsTeam}>
+            {needsTeam ? "Choose a team" : "No team"}
+          </option>
+          {teams.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.name}
+            </option>
           ))}
-        </tbody>
-      </table>
+        </SelectField>
+        <div className="flex gap-2">
+          <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+            Save
+          </button>
+          <button type="button" disabled={pending} className={`${secondaryButtonClass} min-h-11`} onClick={onCancel}>
+            Cancel
+          </button>
+        </div>
+      </div>
+      {isSelf && <p className="text-muted">You can&apos;t change your own role or deactivate yourself.</p>}
+      {needsTeam && teams.length === 0 && <CreateTeamFirst>before choosing this role.</CreateTeamFirst>}
+      <ErrorText>{error}</ErrorText>
+    </form>
+  );
+}
+```
+
+`src/app/(app)/admin/users/confirm-dialog.tsx`:
+
+```tsx
+"use client";
+
+import { useId, useLayoutEffect, useRef } from "react";
+import { ErrorText, buttonClass, secondaryButtonClass } from "@/components/ui";
+import type { Confirmation } from "@/lib/admin-changes";
+
+type Props = {
+  confirmation: Confirmation;
+  pending: boolean;
+  error: string | null;
+  onConfirm: () => void;
+  onCancel: () => void;
+};
+
+/** A modal question. It is open for as long as it is rendered. */
+export function ConfirmDialog({ confirmation, pending, error, onConfirm, onCancel }: Props) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const id = useId();
+
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={`${id}-title`}
+      aria-describedby={`${id}-body`}
+      // Escape. Ignored while the change is being sent.
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!pending) onCancel();
+      }}
+      // A browser may close it all the same on a second Escape.
+      onClose={() => {
+        if (!ref.current?.open) onCancel();
+      }}
+      className="m-auto w-[min(100%_-_2rem,28rem)] rounded-2xl border border-line border-bs-4 border-bs-accent bg-card p-5 text-ink shadow-xl shadow-ink/20 backdrop:bg-ink/40"
+    >
+      <div className="space-y-4">
+        <h2 id={`${id}-title`} className="text-lg font-bold wrap-anywhere">
+          {confirmation.title}
+        </h2>
+        <p id={`${id}-body`} className="text-sm">
+          {confirmation.body}
+        </p>
+        <ErrorText>{error}</ErrorText>
+        <div className="flex flex-wrap justify-end gap-2">
+          {/* First, so that it takes the focus. */}
+          <button type="button" disabled={pending} className={`${secondaryButtonClass} min-h-11`} onClick={onCancel}>
+            Cancel
+          </button>
+          <button type="button" disabled={pending} aria-busy={pending} className={buttonClass} onClick={onConfirm}>
+            {confirmation.confirmLabel}
+          </button>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+```
+
+`src/app/(app)/admin/teams/page.tsx`:
+
+```tsx
+import type { Metadata } from "next";
+import { PageHeading } from "@/components/ui";
+import { requireAdmin } from "@/server/auth/guards";
+import { listTeams } from "@/server/teams/service";
+import { TeamsManager } from "./teams-manager";
+
+export const metadata: Metadata = { title: "Teams · Team Board" };
+
+export default async function TeamsPage() {
+  await requireAdmin();
+  const teams = await listTeams();
+  return (
+    <div className="space-y-6">
+      <PageHeading>Teams</PageHeading>
+      <TeamsManager teams={teams.map(({ id, name }) => ({ id, name }))} />
     </div>
   );
 }
 ```
 
-- [ ] **Step 12: Create `src/app/(app)/admin/projects/page.tsx`**
+`src/app/(app)/admin/teams/teams-manager.tsx`:
 
 ```tsx
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { ErrorText, Field, buttonClass, panelClass, secondaryButtonClass } from "@/components/ui";
+import { api } from "@/lib/api-client";
+import { useAction } from "../../use-action";
+
+type Team = { id: string; name: string };
+
+export function TeamsManager({ teams }: { teams: Team[] }) {
+  return (
+    <div className="space-y-6">
+      <CreateTeam />
+      {teams.length === 0 ? (
+        <p className="text-sm text-muted">No teams yet.</p>
+      ) : (
+        <ul className={`${panelClass} divide-y divide-line`}>
+          {teams.map((team) => (
+            <TeamRow key={team.id} team={team} />
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function CreateTeam() {
+  const { run, pending, error } = useAction();
+  const [name, setName] = useState("");
+
+  return (
+    <form
+      aria-label="Create team"
+      method="post"
+      className={`${panelClass} space-y-3 p-4`}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void run(async () => {
+          await api("/teams", { method: "POST", body: { name } });
+          setName("");
+        }, `Team ${name.trim()} created`);
+      }}
+    >
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="min-w-0 flex-1 basis-56">
+          <Field label="New team name" name="name" required value={name} onChange={(e) => setName(e.target.value)} />
+        </div>
+        <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+          Create team
+        </button>
+      </div>
+      <ErrorText>{error}</ErrorText>
+    </form>
+  );
+}
+
+function TeamRow({ team }: { team: Team }) {
+  const { run, pending, error, clearError } = useAction();
+  const [editing, setEditing] = useState<{ from: string; name: string } | null>(null);
+  const renameButton = useRef<HTMLButtonElement>(null);
+  const refocus = useRef(false);
+
+  useEffect(() => {
+    if (editing || pending || !refocus.current) return;
+    renameButton.current?.focus();
+    refocus.current = false;
+  }, [editing, pending]);
+
+  function save(event: React.FormEvent) {
+    event.preventDefault();
+    if (!editing) return;
+    const { from, name } = editing;
+    if (name.trim() === from) return setEditing(null);
+    void run(
+      () => api(`/teams/${team.id}`, { method: "PATCH", body: { name } }),
+      `Team renamed to ${name.trim()}`,
+      () => setEditing(null),
+    );
+  }
+
+  return (
+    <li className="space-y-2 px-4 py-3 text-sm">
+      {editing ? (
+        <form method="post" className="flex flex-wrap items-end gap-3" onSubmit={save}>
+          <div className="min-w-0 flex-1 basis-56">
+            <Field
+              label={`New name for ${editing.from}`}
+              name="name"
+              required
+              autoFocus
+              value={editing.name}
+              onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+            />
+          </div>
+          <div className="flex gap-2">
+            <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+              Save
+            </button>
+            <button
+              type="button"
+              disabled={pending}
+              className={`${secondaryButtonClass} min-h-11`}
+              onClick={() => {
+                clearError();
+                setEditing(null);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      ) : (
+        <div className="flex items-center justify-between gap-3">
+          <span className="min-w-0 text-base font-semibold wrap-anywhere">{team.name}</span>
+          <button
+            ref={renameButton}
+            type="button"
+            disabled={pending}
+            className={secondaryButtonClass}
+            aria-label={`Rename ${team.name}`}
+            onClick={() => {
+              refocus.current = true;
+              setEditing({ from: team.name, name: team.name });
+            }}
+          >
+            Rename
+          </button>
+        </div>
+      )}
+      <ErrorText>{error}</ErrorText>
+    </li>
+  );
+}
+```
+
+`src/app/(app)/admin/projects/page.tsx`:
+
+```tsx
+import type { Metadata } from "next";
+import { PageHeading } from "@/components/ui";
+import { requireAdmin } from "@/server/auth/guards";
 import { listProjects } from "@/server/projects/service";
 import { listTeams } from "@/server/teams/service";
 import { listUsers } from "@/server/users/service";
 import { ProjectsManager } from "./projects-manager";
 
+export const metadata: Metadata = { title: "Projects · Team Board" };
+
 export default async function ProjectsPage() {
+  await requireAdmin();
   const [projects, teams, users] = await Promise.all([
     listProjects({ includeArchived: true }),
     listTeams(),
-    listUsers({ includeInactive: false }),
+    listUsers({ includeInactive: true }),
   ]);
+  // Deactivated people are needed only where they are still someone's default assignee.
+  const assigned = new Set(projects.map((p) => p.defaultAssigneeId));
+
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-semibold">Client projects</h1>
-      <ProjectsManager projects={projects} teams={teams} users={users} />
+      <PageHeading>Projects</PageHeading>
+      <ProjectsManager
+        projects={projects.map((p) => ({
+          id: p.id,
+          name: p.name,
+          clientName: p.clientName,
+          teamId: p.teamId,
+          defaultAssigneeId: p.defaultAssigneeId,
+          archived: p.archivedAt !== null,
+        }))}
+        teams={teams.map(({ id, name }) => ({ id, name }))}
+        people={users
+          .filter((u) => u.active || assigned.has(u.id))
+          .map(({ id, name, active }) => ({ id, name, active }))}
+      />
     </div>
   );
 }
 ```
 
-- [ ] **Step 13: Type-check, lint and try it by hand**
+`src/app/(app)/admin/projects/projects-manager.tsx`:
+
+```tsx
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { ErrorText, Field, SelectField, buttonClass, panelClass, secondaryButtonClass } from "@/components/ui";
+import { type Person, type ProjectDraft, assigneeOptions, projectChanges } from "@/lib/admin-changes";
+import { api } from "@/lib/api-client";
+import { useAction } from "../../use-action";
+import { CreateTeamFirst } from "../create-team-first";
+
+type Project = {
+  id: string;
+  name: string;
+  clientName: string;
+  teamId: string;
+  defaultAssigneeId: string | null;
+  archived: boolean;
+};
+type Team = { id: string; name: string };
+type Choices = { teams: Team[]; people: Person[] };
+
+// Cards when narrow; from @3xl one table-like grid whose rows share the columns.
+const rowClass = "gap-x-4 gap-y-2 px-4 py-3 @3xl:col-span-full @3xl:grid @3xl:grid-cols-subgrid @3xl:items-center";
+
+export function ProjectsManager({ projects, teams, people }: { projects: Project[] } & Choices) {
+  return (
+    <div className="space-y-6">
+      <CreateProject teams={teams} people={people} />
+      {projects.length === 0 ? (
+        <p className="text-sm text-muted">No projects yet.</p>
+      ) : (
+        <div className="@container">
+          <div
+            className={`${panelClass} overflow-clip text-sm @3xl:grid @3xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1.3fr)_auto]`}
+          >
+            <div aria-hidden="true" className={`${rowClass} hidden border-be border-line bg-column/60 font-semibold`}>
+              <span>Project and client</span>
+              <span>Team</span>
+              <span>Default assignee</span>
+            </div>
+            <ul className="divide-y divide-line @3xl:col-span-full @3xl:grid @3xl:grid-cols-subgrid">
+              {projects.map((project) => (
+                <ProjectRow key={project.id} project={project} teams={teams} people={people} />
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const EMPTY: ProjectDraft = { name: "", clientName: "", teamId: "", defaultAssigneeId: "" };
+
+type InputsProps = Choices & {
+  draft: ProjectDraft;
+  onChange: (draft: ProjectDraft) => void;
+  /** The assignee already stored, offered even if deactivated. */
+  currentAssigneeId: string | null;
+  autoFocus?: boolean;
+};
+
+function ProjectInputs({ draft, onChange, teams, people, currentAssigneeId, autoFocus }: InputsProps) {
+  const set = (field: keyof ProjectDraft) => (e: { target: { value: string } }) =>
+    onChange({ ...draft, [field]: e.target.value });
+
+  return (
+    <>
+      <Field label="Project name" name="name" required autoFocus={autoFocus} value={draft.name} onChange={set("name")} />
+      <Field label="Client" name="clientName" required value={draft.clientName} onChange={set("clientName")} />
+      <SelectField label="Team" name="teamId" required value={draft.teamId} onChange={set("teamId")}>
+        <option value="" disabled>
+          Choose a team
+        </option>
+        {teams.map((t) => (
+          <option key={t.id} value={t.id}>
+            {t.name}
+          </option>
+        ))}
+      </SelectField>
+      <SelectField
+        label="Default assignee"
+        name="defaultAssigneeId"
+        value={draft.defaultAssigneeId}
+        onChange={set("defaultAssigneeId")}
+      >
+        <option value="">Nobody</option>
+        {assigneeOptions(people, currentAssigneeId).map((option) => (
+          <option key={option.id} value={option.id}>
+            {option.label}
+          </option>
+        ))}
+      </SelectField>
+    </>
+  );
+}
+
+const inputsGrid = "grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] items-end gap-3";
+
+function CreateProject({ teams, people }: Choices) {
+  const { run, pending, error } = useAction();
+  const [draft, setDraft] = useState(EMPTY);
+
+  return (
+    <form
+      aria-label="Create project"
+      method="post"
+      className={`${panelClass} space-y-4 p-4`}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void run(async () => {
+          await api("/projects", {
+            method: "POST",
+            body: { ...draft, defaultAssigneeId: draft.defaultAssigneeId || null },
+          });
+          setDraft(EMPTY);
+        }, `Project ${draft.name.trim()} created`);
+      }}
+    >
+      <h2 className="text-lg font-bold">New project</h2>
+      <div className={inputsGrid}>
+        <ProjectInputs draft={draft} onChange={setDraft} teams={teams} people={people} currentAssigneeId={null} />
+        <button type="submit" disabled={pending || teams.length === 0} aria-busy={pending} className={buttonClass}>
+          Create project
+        </button>
+      </div>
+      {teams.length === 0 && <CreateTeamFirst>before creating a project.</CreateTeamFirst>}
+      <ErrorText>{error}</ErrorText>
+    </form>
+  );
+}
+
+function ProjectRow({ project, teams, people }: { project: Project } & Choices) {
+  const { run, pending, error, clearError } = useAction();
+  // `from` is what the edit started from, so only what the admin changed is sent.
+  const [editing, setEditing] = useState<{ from: Project; draft: ProjectDraft } | null>(null);
+  const editButton = useRef<HTMLButtonElement>(null);
+  const refocus = useRef(false);
+
+  useEffect(() => {
+    if (editing || pending || !refocus.current) return;
+    editButton.current?.focus();
+    refocus.current = false;
+  }, [editing, pending]);
+
+  const patch = (body: object, success: string, onSuccess?: () => void) =>
+    run(() => api(`/projects/${project.id}`, { method: "PATCH", body }), success, onSuccess);
+
+  function save(event: React.FormEvent) {
+    event.preventDefault();
+    if (!editing) return;
+    const changes = projectChanges(editing.from, editing.draft);
+    if (!changes) return setEditing(null);
+    void patch(changes, `Saved changes to ${editing.draft.name.trim()}`, () => setEditing(null));
+  }
+
+  const teamName = teams.find((t) => t.id === project.teamId)?.name ?? "Unknown team";
+  const assignee = assigneeOptions(people, project.defaultAssigneeId).find((o) => o.id === project.defaultAssigneeId);
+
+  return (
+    <li className={`${rowClass} ${project.archived ? "bg-board/60 text-muted" : ""}`}>
+      {editing ? (
+        <form
+          aria-label={`Edit ${editing.from.name}`}
+          method="post"
+          className="space-y-3 @3xl:col-span-full"
+          onSubmit={save}
+        >
+          <div className={inputsGrid}>
+            <ProjectInputs
+              draft={editing.draft}
+              onChange={(draft) => setEditing({ ...editing, draft })}
+              teams={teams}
+              people={people}
+              currentAssigneeId={editing.from.defaultAssigneeId}
+              autoFocus
+            />
+          </div>
+          <div className="flex gap-2">
+            <button type="submit" disabled={pending} aria-busy={pending} className={buttonClass}>
+              Save
+            </button>
+            <button
+              type="button"
+              disabled={pending}
+              className={`${secondaryButtonClass} min-h-11`}
+              onClick={() => {
+                clearError();
+                setEditing(null);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+          <ErrorText>{error}</ErrorText>
+        </form>
+      ) : (
+        <>
+          <div className="min-w-0">
+            <p className="text-base font-semibold wrap-anywhere">
+              {project.name}
+              {project.archived && <span className="ms-2 rounded-md bg-column px-1.5 py-0.5 text-xs">Archived</span>}
+            </p>
+            <p className="text-muted wrap-anywhere">{project.clientName}</p>
+          </div>
+          <p className="mbs-2 min-w-0 wrap-anywhere @3xl:mbs-0">
+            <span className="text-muted @3xl:sr-only">Team: </span>
+            {teamName}
+          </p>
+          <p className="min-w-0 wrap-anywhere">
+            <span className="text-muted @3xl:sr-only">Default assignee: </span>
+            {assignee?.label ?? <span className="text-muted">Nobody</span>}
+          </p>
+          <div className="mbs-3 flex flex-wrap gap-2 @3xl:mbs-0 @3xl:justify-end">
+            <button
+              ref={editButton}
+              type="button"
+              disabled={pending}
+              className={secondaryButtonClass}
+              aria-label={`Edit ${project.name}`}
+              onClick={() => {
+                clearError();
+                refocus.current = true;
+                setEditing({
+                  from: project,
+                  draft: { ...project, defaultAssigneeId: project.defaultAssigneeId ?? "" },
+                });
+              }}
+            >
+              Edit
+            </button>
+            <button
+              type="button"
+              disabled={pending}
+              className={`${secondaryButtonClass} min-w-20`}
+              aria-label={`${project.archived ? "Restore" : "Archive"} ${project.name}`}
+              onClick={() =>
+                patch({ archived: !project.archived }, `${project.name} ${project.archived ? "restored" : "archived"}`)
+              }
+            >
+              {project.archived ? "Restore" : "Archive"}
+            </button>
+          </div>
+          {error && (
+            <div className="mbs-2 @3xl:col-span-full @3xl:mbs-0">
+              <ErrorText>{error}</ErrorText>
+            </div>
+          )}
+        </>
+      )}
+    </li>
+  );
+}
+```
+
+- [ ] **Step 6: Test the guards**
+
+`tests/integration/page-guards.test.ts`:
+
+```ts
+import { eq } from "drizzle-orm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import ProjectsPage from "@/app/(app)/admin/projects/page";
+import TeamsPage from "@/app/(app)/admin/teams/page";
+import UsersPage from "@/app/(app)/admin/users/page";
+import HomePage from "@/app/(app)/page";
+import { db } from "@/db/client";
+import { invites, user } from "@/db/schema";
+import { requireAdmin, requireUser } from "@/server/auth/guards";
+import { listPendingInvites } from "@/server/invites/service";
+import { listProjects } from "@/server/projects/service";
+import { listTeams } from "@/server/teams/service";
+import { listUsers } from "@/server/users/service";
+import { loginAs } from "./helpers/users";
+
+const request = vi.hoisted(() => ({ headers: new Headers() }));
+vi.mock("next/headers", () => ({ headers: async () => request.headers }));
+
+// The real functions, watched.
+vi.mock("@/server/invites/service", { spy: true });
+vi.mock("@/server/projects/service", { spy: true });
+vi.mock("@/server/teams/service", { spy: true });
+vi.mock("@/server/users/service", { spy: true });
+
+/** What `redirect` throws: the digest holds the target. */
+const redirectTo = (path: string) => ({ digest: expect.stringContaining(`;${path};`) });
+
+beforeEach(() => {
+  request.headers = new Headers();
+});
+
+describe("page guards", () => {
+  it("sends a signed-out visitor to the login page", async () => {
+    await expect(requireUser()).rejects.toMatchObject(redirectTo("/login"));
+    await expect(requireAdmin()).rejects.toMatchObject(redirectTo("/login"));
+  });
+
+  it.each(["team_lead", "member", "front_desk"] as const)("sends a %s from admin pages to home", async (role) => {
+    const { user, headers } = await loginAs(role);
+    request.headers = new Headers(headers);
+    await expect(requireUser()).resolves.toMatchObject({ id: user.id, role });
+    await expect(requireAdmin()).rejects.toMatchObject(redirectTo("/"));
+  });
+
+  it("lets an admin through", async () => {
+    const { user, headers } = await loginAs("admin");
+    request.headers = new Headers(headers);
+    await expect(requireAdmin()).resolves.toMatchObject({ id: user.id });
+  });
+});
+
+describe("signed-in pages", () => {
+  const adminPages = { users: UsersPage, teams: TeamsPage, projects: ProjectsPage };
+  const reads = () => [listUsers, listTeams, listProjects, listPendingInvites];
+
+  beforeEach(() => vi.clearAllMocks());
+
+  it.each(Object.entries({ home: HomePage, ...adminPages }))(
+    "%s sends a signed-out visitor to login before reading anything",
+    async (_name, Page) => {
+      await expect(Page()).rejects.toMatchObject(redirectTo("/login"));
+      for (const read of reads()) expect(read).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(Object.entries(adminPages))("%s sends a member home before reading anything", async (_name, Page) => {
+    const { headers } = await loginAs("member");
+    request.headers = new Headers(headers);
+    vi.clearAllMocks();
+    await expect(Page()).rejects.toMatchObject(redirectTo("/"));
+    for (const read of reads()) expect(read).not.toHaveBeenCalled();
+  });
+
+  it("gives the browser no invite token hash, and shows expiry in the admin's time zone", async () => {
+    const { user: admin, headers } = await loginAs("admin");
+    request.headers = new Headers(headers);
+    await db.update(user).set({ timeZone: "Asia/Kathmandu" }).where(eq(user.id, admin.id));
+    await db.insert(invites).values({
+      email: "new@test.local",
+      role: "front_desk",
+      tokenHash: "hash-that-must-stay-on-the-server",
+      expiresAt: new Date("2027-01-04T20:30:00Z"),
+      invitedBy: admin.id,
+    });
+
+    const payload = JSON.stringify(await UsersPage());
+    expect(payload).toContain("new@test.local");
+    expect(payload).not.toContain("hash-that-must-stay-on-the-server");
+    expect(payload).not.toMatch(/tokenHash|invitedBy|"image"|"timeZone"/);
+    expect(payload).toContain("5 Jan 2027, 02:15 GMT+5:45");
+    expect(payload).toContain(`"currentUserId":"${admin.id}"`);
+  });
+});
+```
+
+Run `pnpm test:integration`. Expected: pass.
+
+- [ ] **Step 7: Type-check, lint and try it by hand**
 
 ```bash
 pnpm typecheck && pnpm lint
@@ -9962,12 +11126,21 @@ Expected: no type or lint errors. In the browser:
 2. Create a team "Development" on the Teams page.
 3. Invite yourself as a member on the Users page.
 4. Open Mailpit at `http://localhost:8025`, follow the invite link in a private window, create the account and land on Home.
+5. As that member, open `/admin/users`: you land on Home.
 
-- [ ] **Step 14: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
-git add "src/app/(app)/"
-git commit -m 'feat(web): app shell, home and admin pages for users, teams, projects'
+git add src/lib/admin-changes.ts src/lib/app-errors.ts tests/unit/lib/admin-changes.test.ts tests/unit/lib/app-errors.test.ts
+git commit -m 'feat(web): add change, confirmation and error rules for admin pages'
+git add src/server/auth/guards.ts vitest.config.mts
+git commit -m 'feat(web): add server guards for signed-in and admin pages'
+git add src/components/ui.tsx
+git commit -m 'refactor(web): share the wordmark, page heading and panel style'
+git add "src/app/(app)/"{layout,page,announcer,app-nav,sign-out-button,session-refresh}.tsx "src/app/(app)/use-action.ts"
+git commit -m 'feat(web): add the signed-in app shell and home page'
+git add "src/app/(app)/admin" tests/integration/page-guards.test.ts
+git commit -m 'feat(web): add admin pages for users, teams and projects'
 ```
 
 ---
@@ -10148,7 +11321,7 @@ test("admin invites a member, who accepts and lands on home", async ({ page, bro
   await form.getByLabel("Role").selectOption("member");
   await form.getByLabel("Team").selectOption({ label: "Development" });
   await form.getByRole("button", { name: "Send invite" }).click();
-  await expect(page.getByText(email)).toBeVisible();
+  await expect(page.getByRole("status")).toHaveText(`Invite sent to ${email}`);
 
   const link = await waitForLink(email, new RegExp(`http://localhost:${E2E_PORT}/invite/[A-Za-z0-9_-]+`));
 
