@@ -41,6 +41,11 @@ test.describe("before the scripts load", () => {
   });
 });
 
+test("a signed-in page renews the session", async ({ page }) => {
+  await logInAs(page, ADMIN);
+  await Promise.all([page.waitForRequest("**/api/auth/get-session", { timeout: 15_000 }), page.reload()]);
+});
+
 test("a used invite link says what to do next", async ({ page }) => {
   await page.goto("/invite/not-a-real-token");
   const create = page.getByRole("button", { name: "Create account" });
