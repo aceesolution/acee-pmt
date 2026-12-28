@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { PATCH } from "@/app/api/v1/projects/[id]/route";
 import { GET, POST } from "@/app/api/v1/projects/route";
 import { db } from "@/db/client";
-import { projects } from "@/db/schema";
+import { projects, user } from "@/db/schema";
 import { updateProject } from "@/server/projects/service";
 import { updateUser } from "@/server/users/service";
 import { insertTeam, waitForBlocked } from "./helpers/db";
@@ -489,4 +489,13 @@ describe.each([
     expect(res.body.error.details.issues).toEqual([{ path: field, message }]);
     expect(await storedValues()).toEqual(unchanged());
   });
+});
+
+it("deleting a user leaves their projects without a default assignee", async () => {
+  const { team, dev } = await setup();
+  const project = await insertProject(team.id, dev.id);
+
+  await db.delete(user).where(eq(user.id, dev.id));
+
+  expect(await readProject(project.id)).toMatchObject({ teamId: team.id, defaultAssigneeId: null });
 });

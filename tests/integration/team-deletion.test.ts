@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { db } from "@/db/client";
-import { invites, teams, user } from "@/db/schema";
+import { invites, projects, teams, user } from "@/db/schema";
 
 async function createTeam(): Promise<string> {
   const [team] = await db.insert(teams).values({ name: "Development" }).returning();
@@ -34,6 +34,15 @@ describe("team deletion", () => {
 
     await expect(deleteTeam(teamId)).rejects.toMatchObject({
       cause: { code: "23503", constraint: "invites_team_id_teams_id_fk" },
+    });
+  });
+
+  it("is refused while a project belongs to the team", async () => {
+    const teamId = await createTeam();
+    await db.insert(projects).values({ name: "Website", clientName: "Acme", teamId });
+
+    await expect(deleteTeam(teamId)).rejects.toMatchObject({
+      cause: { code: "23503", constraint: "projects_team_id_teams_id_fk" },
     });
   });
 });
