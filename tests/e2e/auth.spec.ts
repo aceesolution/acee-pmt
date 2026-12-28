@@ -16,6 +16,19 @@ test("logged-out visitors are sent to the login page", async ({ page }) => {
   await expect(page).toHaveURL(/\/login$/);
 });
 
+test("a used invite link says what to do next", async ({ page }) => {
+  await page.goto("/invite/not-a-real-token");
+  const create = page.getByRole("button", { name: "Create account" });
+  await hydrated(create);
+  await page.getByLabel("Your name").fill("Sita");
+  await page.getByLabel("Password", { exact: true }).fill("a-strong-password");
+  await page.getByLabel("Confirm password").fill("a-strong-password");
+  await create.click();
+  await expect(formError(page)).toHaveText(
+    "This invite link is invalid or has expired. Ask an admin for a new invite.",
+  );
+});
+
 test("admin invites a member, who accepts and lands on home", async ({ page, browser }) => {
   const person = newPerson();
 

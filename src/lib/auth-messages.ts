@@ -47,16 +47,20 @@ export type InviteFailure =
   | { kind: "link" | "form"; message: string }
   | { kind: "field"; field: "name" | "password"; message: string };
 
+const DEAD_INVITE = "This invite link is invalid or has expired. Ask an admin for a new invite.";
+
 /** `link` means this invite can no longer be used from here. */
 export function inviteFailure(err: unknown): InviteFailure {
   const message = errorMessage(err);
   if (!(err instanceof ApiClientError)) return { kind: "form", message };
-  if (err.code === "NOT_FOUND" || err.code === "CONFLICT") return { kind: "link", message };
+  if (err.code === "NOT_FOUND") return { kind: "link", message: DEAD_INVITE };
+  // The email has an account already, so a new invite would not help.
+  if (err.code === "CONFLICT") return { kind: "link", message };
   if (err.code === "VALIDATION_FAILED") {
     const field = (err.details.issues as { path: string }[] | undefined)?.[0]?.path;
     if (field === "name" || field === "password") return { kind: "field", field, message };
     // The token's own message is written for developers.
-    if (field === "token") return { kind: "link", message: "This invite link is invalid or has expired" };
+    if (field === "token") return { kind: "link", message: DEAD_INVITE };
   }
   return { kind: "form", message };
 }

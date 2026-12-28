@@ -82,8 +82,17 @@ describe("inviteFailure", () => {
   const issue = (path: string, message: string) =>
     new ApiClientError("VALIDATION_FAILED", "Some fields are invalid", { issues: [{ path, message }] });
 
-  it.each(["NOT_FOUND", "CONFLICT"])("sends %s to log in with the server's words", (code) => {
-    expect(inviteFailure(new ApiClientError(code, "Said so", {}))).toEqual({ kind: "link", message: "Said so" });
+  const deadLink = {
+    kind: "link",
+    message: "This invite link is invalid or has expired. Ask an admin for a new invite.",
+  };
+
+  it("says what to do about a dead link", () => {
+    expect(inviteFailure(new ApiClientError("NOT_FOUND", "Said so", {}))).toEqual(deadLink);
+  });
+
+  it("sends someone who has an account to log in, with the server's words", () => {
+    expect(inviteFailure(new ApiClientError("CONFLICT", "Said so", {}))).toEqual({ kind: "link", message: "Said so" });
   });
 
   it("puts a field's message on that field", () => {
@@ -96,10 +105,7 @@ describe("inviteFailure", () => {
   });
 
   it("treats a refused token as a dead link", () => {
-    expect(inviteFailure(issue("token", "Too small: expected string"))).toEqual({
-      kind: "link",
-      message: "This invite link is invalid or has expired",
-    });
+    expect(inviteFailure(issue("token", "Too small: expected string"))).toEqual(deadLink);
   });
 
   it("keeps the form for anything else", () => {
