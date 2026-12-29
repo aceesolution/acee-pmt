@@ -21,7 +21,9 @@ type Props = {
 const iconButton = `${secondaryButtonClass} shrink-0 border-transparent bg-transparent px-2`;
 
 export function List({ column, cards, canManage, settings, editing, onEdit }: Props) {
-  const [collapsed, setCollapsed] = useCollapsedList(column.id);
+  const [isCollapsed, setCollapsed] = useCollapsedList(column.id);
+  // Collapsing would throw away what was typed in the settings.
+  const collapsed = isCollapsed && !editing;
   const settingsButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
   const headingId = `list-${column.id}`;
@@ -49,7 +51,10 @@ export function List({ column, cards, canManage, settings, editing, onEdit }: Pr
           aria-label={`Cards in ${column.name}`}
           aria-expanded={!collapsed}
           className={iconButton}
-          onClick={() => setCollapsed(!collapsed)}
+          aria-disabled={editing}
+          onClick={() => {
+            if (!editing) setCollapsed(!collapsed);
+          }}
         >
           <svg viewBox="0 0 20 20" className={`size-4 ${collapsed ? "-rotate-90" : ""}`} aria-hidden="true">
             <path d="M5 7.5l5 5 5-5" strokeWidth="2" strokeLinecap="round" className="fill-none stroke-current" />
@@ -91,7 +96,7 @@ export function List({ column, cards, canManage, settings, editing, onEdit }: Pr
           </button>
         )}
       </div>
-      {editing && !collapsed && <ListSettings column={column} action={settings} onClose={closeSettings} />}
+      {editing && <ListSettings column={column} action={settings} onClose={closeSettings} />}
       {/* On a phone there is no room for the settings and the cards together. */}
       {!collapsed &&
         !editing &&

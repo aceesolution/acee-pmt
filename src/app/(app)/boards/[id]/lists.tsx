@@ -25,9 +25,11 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
     setTimesLost(timesLost + 1);
   }
 
+  useClearOnReturn(canManage, settings.clearError);
+
   // The settings took the focus with them.
   useEffect(() => {
-    if (timesLost > 0) (refused.current ?? scroller.current)?.focus();
+    if (timesLost > 0 && focusIsLost()) (refused.current ?? scroller.current)?.focus();
   }, [timesLost]);
 
   return (
@@ -40,7 +42,7 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
       // Relative, so that the visually hidden text inside scrolls with it and does not widen the page.
       className="relative flex min-h-64 flex-1 items-start gap-3 overflow-x-auto overscroll-x-contain px-4 pbe-4 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink sm:px-6"
     >
-      {editing === null && error && <Refused ref={refused} error={error} />}
+      {editing === null && error && <Refused ref={refused} error={error} onDismiss={settings.clearError} />}
       {columns.map((column) => (
         <List
           key={column.id}
@@ -60,11 +62,34 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
   );
 }
 
+/** The browser moves the focus to the body when the focused element goes away. */
+const focusIsLost = () => document.activeElement === null || document.activeElement === document.body;
+
+/** Once the lists can be changed again, the reason they could not is out of date. */
+function useClearOnReturn(canManage: boolean, clearError: () => void) {
+  const [before, setBefore] = useState(canManage);
+  if (canManage === before) return;
+  setBefore(canManage);
+  if (canManage) clearError();
+}
+
+type RefusedProps = { ref: Ref<HTMLDivElement>; error: string; onDismiss: () => void };
+
 /** Why a change failed, once the form that sent it is gone. */
-function Refused({ ref, error }: { ref: Ref<HTMLDivElement>; error: string }) {
+function Refused({ ref, error, onDismiss }: RefusedProps) {
   return (
-    <div ref={ref} tabIndex={-1} className="w-[min(18rem,82vw)] shrink-0 rounded-lg">
+    <div ref={ref} tabIndex={-1} className="w-[min(18rem,82vw)] shrink-0 space-y-2 rounded-lg">
       <ErrorText>{error}</ErrorText>
+      <button
+        type="button"
+        className={secondaryButtonClass}
+        onClick={(event) => {
+          event.currentTarget.closest<HTMLElement>("[role=group]")?.focus();
+          onDismiss();
+        }}
+      >
+        Dismiss
+      </button>
     </div>
   );
 }
@@ -82,10 +107,11 @@ function AddList({ boardId, count, canManage }: AddListProps) {
 
   // The board was closed, or the right to manage it was taken away. The error stays, to say why.
   if (open && !canManage) setOpen(false);
+  useClearOnReturn(canManage, clearError);
 
   // The form took the focus with it.
   useEffect(() => {
-    if (!canManage && error) refused.current?.focus();
+    if (!canManage && error && focusIsLost()) refused.current?.focus();
   }, [canManage, error]);
 
   // A new list pushes the form to the right, maybe off the screen.
@@ -109,7 +135,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
   }
 
   if (!canManage) {
-    return error && <Refused ref={refused} error={error} />;
+    return error && <Refused ref={refused} error={error} onDismiss={clearError} />;
   }
   if (!open) {
     return (

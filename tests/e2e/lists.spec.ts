@@ -197,3 +197,91 @@ test("settings of a list that someone just archived, or on a closed board, say w
   await expect(formError(page)).toContainText("This board is closed");
   await expect(page.locator(":focus")).toContainText("This board is closed");
 });
+
+test("making a list the Done list keeps what was typed when saving it fails", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  const name = page.getByLabel("List name");
+  await name.fill("Shipped");
+
+  await page.route("**/api/v1/columns/*/make-done", (route) => route.abort());
+  await page.getByRole("button", { name: "Make this the Done list" }).click();
+  await expect(formError(page)).toBeVisible();
+  await page.reload();
+  await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Review", "Done"]);
+  await page.unroute("**/api/v1/columns/*/make-done");
+
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  await name.fill("Shipped");
+  await page.route("**/api/v1/columns/*", (route) => route.abort());
+  await page.getByRole("button", { name: "Make this the Done list" }).click();
+  await expect(formError(page)).toBeVisible();
+  await expect(region(page, "Review").getByText("Done list", { exact: true })).toBeVisible();
+  await expect(name).toHaveValue("Shipped");
+  await page.unroute("**/api/v1/columns/*");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Shipped", "Done"]);
+});
+
+test("a list does not collapse while its settings are open", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  await page.getByLabel("List name").fill("Checking");
+  const toggle = page.getByRole("button", { name: "Cards in Review" });
+  await expect(toggle).toHaveAttribute("aria-disabled", "true");
+  await toggle.click({ force: true });
+  await expect(page.getByLabel("List name")).toHaveValue("Checking");
+});
+
+test("the reason a list change failed goes away when it is dismissed or the board reopens", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const board = `/api/v1${new URL(page.url()).pathname}`;
+  await hydrated(settingsOf(page, "Review"));
+
+  for (const button of ["Dismiss", "Reopen board"]) {
+    await settingsOf(page, "Review").click();
+    await page.getByLabel("List name").fill("Checking");
+    expect((await page.request.patch(board, { data: { closed: true } })).ok()).toBe(true);
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(formError(page)).toContainText("This board is closed");
+    await page.getByRole("button", { name: button }).click();
+    await expect(formError(page)).toHaveCount(0);
+    if (button === "Dismiss") {
+      await expect(page.getByRole("group", { name: "Lists" })).toBeFocused();
+      await page.getByRole("button", { name: "Reopen board" }).click();
+    }
+    await expect(settingsOf(page, "Review")).toBeVisible();
+  }
+});
+
+test("closing the board while a list's settings are open leaves the focus on Reopen board", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  await page.getByRole("button", { name: "Board settings" }).click();
+  await page.getByRole("button", { name: "Close board" }).click();
+  await expect(page.getByLabel("Card limit")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Reopen board" })).toBeFocused();
+});
+
+test("saving a list that someone just archived says where it went", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
+  const review = columns.find((column: { name: string }) => column.name === "Review");
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  await page.getByLabel("List name").fill("Checking");
+  expect((await page.request.patch(`/api/v1/columns/${review.id}`, { data: { archived: true } })).ok()).toBe(true);
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Done"]);
+  await expect(formError(page)).toContainText("archived");
+  await expect(page.locator(":focus")).toContainText("archived");
+});
