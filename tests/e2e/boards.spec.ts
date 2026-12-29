@@ -82,3 +82,58 @@ test("a member cannot create boards, and an unknown board says so", async ({ pag
   await page.getByRole("link", { name: "See all boards" }).click();
   await expect(page).toHaveURL(/\/$/);
 });
+
+test("a lead renames, recolours, closes and reopens a board", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  const [name, newName] = [uniqueName(), uniqueName()];
+  await createBoard(page, name);
+  const settings = page.getByRole("button", { name: "Board settings" });
+  const form = page.getByRole("form", { name: "Board settings" });
+
+  await settings.click();
+  await expect(form.getByLabel("Board name")).toBeFocused();
+  await form.getByLabel("Board name").fill(newName);
+  await form.getByRole("radio", { name: "Purple" }).check();
+  await form.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: newName })).toBeVisible();
+  await expect(settings).toBeFocused();
+  await settings.click();
+  await expect(form.getByRole("radio", { name: "Purple" })).toBeChecked();
+
+  await form.getByRole("button", { name: "Close board" }).click();
+  const reopen = page.getByRole("button", { name: "Reopen board" });
+  await expect(reopen).toBeFocused();
+  await expect(page.getByText("This board is closed")).toBeVisible();
+  await expect(settings).toHaveCount(0);
+  await expect(form).toHaveCount(0);
+
+  await page.getByRole("link", { name: "Team Board" }).click();
+  await expect(page.getByRole("region", { name: "Your team" }).getByRole("link", { name: newName })).toHaveCount(0);
+  await page.getByRole("region", { name: "Closed boards" }).getByRole("link", { name: newName }).click();
+  await reopen.click();
+  await expect(settings).toBeFocused();
+  await expect(page.getByText("This board is closed")).toHaveCount(0);
+});
+
+test("a member can star a board, but not change it", async ({ page, browser }) => {
+  const name = uniqueName();
+  const leadPage = await browser.newPage();
+  await logInAs(leadPage, await createMember("team_lead"));
+  await createBoard(leadPage, name);
+  const url = leadPage.url();
+  await leadPage.close();
+
+  await logInAs(page, await createMember());
+  await page.goto(url);
+  const star = page.getByRole("button", { name: "Star this board" });
+  await hydrated(star);
+  await star.click();
+  await expect(star).toHaveAttribute("aria-pressed", "true");
+  await expect(statusMessage(page, `${name} starred`)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Board settings" })).toHaveCount(0);
+
+  await page.getByRole("link", { name: "Team Board" }).click();
+  await page.getByRole("region", { name: "Starred" }).getByRole("link", { name }).click();
+  await star.click();
+  await expect(star).toHaveAttribute("aria-pressed", "false");
+});

@@ -16,7 +16,7 @@ export const metadata: Metadata = { title: "Home · Team Board" };
 export default async function HomePage() {
   const user = await requireUser();
   assertCan(user, "boards.view");
-  const [teams, boards] = await Promise.all([listTeams(), listBoards(user, { includeClosed: false })]);
+  const [teams, boards] = await Promise.all([listTeams(), listBoards(user, { includeClosed: true })]);
   const teamName = (id: string | null) => teams.find((t) => t.id === id)?.name;
   const team = teamName(user.teamId);
   const manageable = teams.filter((t) => canOnTeam(user, "boards.manage", t.id)).map(({ id, name }) => ({ id, name }));
@@ -35,9 +35,10 @@ export default async function HomePage() {
       {user.role === "admin" && teams.length === 0 && (
         <CreateTeamFirst>before creating a board.</CreateTeamFirst>
       )}
-      {boards.length === 0 && teams.length > 0 && (
+      {teams.length > 0 && boards.every((board) => board.closedAt) && (
         <p className="rounded-xl border border-dashed border-line-strong bg-column/50 px-4 py-10 text-center text-sm text-muted">
-          No boards yet. {manageable.length > 0 ? "Create the first one." : "Your team lead or an admin can create one."}
+          {boards.length > 0 ? "No open boards." : "No boards yet."}{" "}
+          {manageable.length > 0 ? "Create one." : "Your team lead or an admin can create one."}
         </p>
       )}
       {groupBoards(boards, user.teamId).map((group) => (
