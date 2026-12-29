@@ -10,15 +10,24 @@ import type { Column } from "./list";
 
 type Props = { boardId: string; column: Column; action: ReturnType<typeof useAction>; onClose: () => void };
 
+/** What is typed in a field. Until that is a change, the field follows someone else's change to `saved`. */
+function useDraft(saved: string) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [before, setBefore] = useState(saved);
+  if (saved !== before) {
+    setBefore(saved);
+    // Typed, but the same as the old value, or as the new one: saved after all, though its answer got lost.
+    if (draft !== null && [before, saved].includes(draft.trim())) setDraft(null);
+  }
+  return [draft ?? saved, (value: string) => setDraft(value === saved ? null : value)] as const;
+}
+
 export function ListSettings({ boardId, column, action, onClose }: Props) {
   const { run, pending, error } = action;
   const form = useRef<HTMLFormElement>(null);
-  // Null until it differs from the list, so that an untouched field follows someone else's change.
-  const [newName, setName] = useState<string | null>(null);
-  const [newLimit, setLimit] = useState<string | null>(null);
   const oldLimit = column.wipLimit?.toString() ?? "";
-  const name = newName ?? column.name;
-  const limit = newLimit ?? oldLimit;
+  const [name, setName] = useDraft(column.name);
+  const [limit, setLimit] = useDraft(oldLimit);
   const path = `/columns/${column.id}`;
 
   /** Only what was changed here, so that someone else's change to the other field stays. */
@@ -70,7 +79,7 @@ export function ListSettings({ boardId, column, action, onClose }: Props) {
         autoComplete="off"
         readOnly={pending}
         value={name}
-        onChange={(e) => setName(e.target.value === column.name ? null : e.target.value)}
+        onChange={(e) => setName(e.target.value)}
       />
       <Field
         label="Card limit"
@@ -81,7 +90,7 @@ export function ListSettings({ boardId, column, action, onClose }: Props) {
         hint="Shows a warning when the list has more cards. Empty means no limit."
         readOnly={pending}
         value={limit}
-        onChange={(e) => setLimit(e.target.value === oldLimit ? null : e.target.value)}
+        onChange={(e) => setLimit(e.target.value)}
       />
       <ErrorText>{error}</ErrorText>
       <div className="flex flex-wrap gap-2">

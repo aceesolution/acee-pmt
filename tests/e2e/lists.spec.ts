@@ -17,6 +17,13 @@ async function addCards(page: Page, list: string, count: number) {
   await page.reload();
 }
 
+/** Someone else renames a list: the page does not show it yet. */
+async function renameList(page: Page, from: string, to: string) {
+  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
+  const { id } = columns.find((column: { name: string }) => column.name === from);
+  expect((await page.request.patch(`/api/v1/columns/${id}`, { data: { name: to } })).ok()).toBe(true);
+}
+
 /** A new board of a new team lead, with the settings of one of its lists open. */
 async function openSettings(page: Page, list: string) {
   await logInAs(page, await createMember("team_lead"));
@@ -380,6 +387,14 @@ test("the old list name can be saved again after an answer got lost", async ({ p
   await page.unroute("**/api/v1/columns/*");
   // The change was saved after all, and the board shows it.
   await expect(settingsOf(page, "Checking")).toBeVisible();
+  // So it is not a change any more, and someone else's new name replaces it. Nor is a space at the end.
+  await renameList(page, "Checking", "QA");
+  await page.getByRole("button", { name: "Star" }).click();
+  await expect(name).toHaveValue("QA");
+  await name.fill("QA ");
+  await renameList(page, "QA", "Testing");
+  await page.getByRole("button", { name: "Star" }).click();
+  await expect(name).toHaveValue("Testing");
 
   await name.fill("Review");
   await name.press("Enter");
