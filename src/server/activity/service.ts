@@ -7,7 +7,12 @@ export type ActivityType =
   | "board.renamed"
   | "board.background_changed"
   | "board.closed"
-  | "board.reopened";
+  | "board.reopened"
+  | "column.created"
+  | "column.renamed"
+  | "column.limit_changed"
+  | "column.archived"
+  | "column.restored";
 
 /** Call it in the transaction of the change, so that neither is stored without the other. */
 export async function recordActivity(

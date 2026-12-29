@@ -6,6 +6,7 @@ import { boardStars, boards, cards, columns } from "@/db/schema";
 import type { BoardBackground } from "@/lib/board-backgrounds";
 import { type ActivityType, recordActivity } from "@/server/activity/service";
 import { lockActor } from "@/server/auth/lock-actor";
+import { columnColumns } from "@/server/columns/service";
 import { ApiError } from "@/server/http/errors";
 import { type Actor, assertCan, assertCanOnTeam } from "@/server/permissions/permissions";
 import { assertTeamExists } from "@/server/teams/service";
@@ -23,15 +24,6 @@ const boardColumns = {
 const boardWithStar = { ...boardColumns, starred: sql<boolean>`${boardStars.userId} is not null` };
 
 const starOf = (viewer: Actor) => and(eq(boardStars.boardId, boards.id), eq(boardStars.userId, viewer.id));
-
-const columnColumns = {
-  id: columns.id,
-  boardId: columns.boardId,
-  name: columns.name,
-  isDone: columns.isDone,
-  wipLimit: columns.wipLimit,
-  archivedAt: columns.archivedAt,
-};
 
 const cardColumns = {
   id: cards.id,

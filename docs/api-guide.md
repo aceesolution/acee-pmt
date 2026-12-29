@@ -273,6 +273,8 @@ Lengths count like Dart's `String.length`.
 | `GET /api/v1/boards/{id}` | signed in, also for a closed board |
 | `PATCH /api/v1/boards/{id}` | admin; a team lead for their own team |
 | `PUT`, `DELETE /api/v1/boards/{id}/star` | signed in, also for a closed board |
+| `POST /api/v1/boards/{id}/columns` | admin; a team lead for their own team |
+| `PATCH /api/v1/columns/{id}` | admin; a team lead for their own team |
 
 Lists return everything. There are no pages yet. Users, teams, projects and boards are sorted by name without regard to upper and lower case, projects by client name first.
 
@@ -285,7 +287,13 @@ Lists return everything. There are no pages yet. Users, teams, projects and boar
 - `PATCH /api/v1/boards/{id}` takes `name`, `background` and `closed`. Send only what changes.
 - A closed board can be opened and starred, but a change to it answers 409. Reopen it with `closed: false`; other fields may be in the same request.
 
-The calls that change boards, lists and cards are being added during M2. Live events and push notifications come in M4.
+### Lists
+
+- The API calls a list a `column`. A new or restored list goes to the end of the board.
+- `PATCH /api/v1/columns/{id}` takes `name`, `wipLimit` and `archived`. `wipLimit` is 1 to 999, or null for no limit. The API lets a list go over its limit, so only show a warning.
+- Archiving answers 409 for the Done list and for a list that still has active cards. Show the message from the answer.
+
+The other calls that change lists and cards are being added during M2. Live events and push notifications come in M4.
 
 ## Asking for API changes
 

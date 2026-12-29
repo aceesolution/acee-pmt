@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { db, pool } from "@/db/client";
-import { boards, teams } from "@/db/schema";
+import { boards, columns, teams } from "@/db/schema";
 import { TEST_DATABASE_NAME } from "./test-database";
 
 /**
@@ -65,4 +65,10 @@ export async function insertTeam(name: string) {
 export async function insertBoard(teamId: string, createdBy: string, values: Partial<typeof boards.$inferInsert> = {}) {
   const [board] = await db.insert(boards).values({ name: "Website", ...values, teamId, createdBy }).returning();
   return board;
+}
+
+/** A list written straight to the database. */
+export async function insertColumn(boardId: string, name: string, position: string, values: Partial<typeof columns.$inferInsert> = {}) {
+  const [column] = await db.insert(columns).values({ ...values, boardId, name, position }).returning();
+  return column;
 }
