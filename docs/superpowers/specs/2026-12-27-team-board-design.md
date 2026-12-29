@@ -478,6 +478,27 @@ Field `name`, on `POST /api/v1/teams` and `PATCH /api/v1/teams/{id}`. Tests are 
 | A request that changes nothing writes nothing | service | `writes nothing when nothing changes` | |
 | Any role may star any board, also a closed one and also twice | permissions, service | `lets a … star and unstar a closed board of another team, also twice`, for each role | |
 
+### Lists
+
+`POST /api/v1/boards/{id}/columns` and `PATCH /api/v1/columns/{id}`. Tests are in `tests/integration/columns.test.ts`. "Both" means the test runs for creating and for changing.
+
+| Rule | Where enforced | Accepts (test) | Rejects (test) |
+|---|---|---|---|
+| A session is required, `id` is a UUID of an existing board or list | route wrapper, service | `adds it at the end and returns it`, `renames it and sets its limit` | both: `answers no session with 401`, `answers an id that is not a UUID with 422`, `answers an unknown id with 404` |
+| Admins manage every board's lists, team leads their own team's | service (`assertCanOnTeam`) | both: `asks a … for the right team`, for each role | the same test: 403 |
+| Role, team and active state are read again when the change is written | service (`lockActor`) | | both: `is refused when the lead is demoted while the request is in flight` |
+| A closed board's lists do not change; 403 comes before 409 | service (`assertOpen`) | | both: `answers 409 on a closed board, but 403 to someone who may not change it` |
+| `name`: one line, 1–60 characters after trimming. Names may repeat | schema (`singleLineName`) | `works on a board without lists, and accepts 60 characters and a name that is taken` | both: `rejects a blank name with 422`, `rejects 61 characters with 422`, `rejects two lines with 422`; `rejects a null name with 422` |
+| `wipLimit`: whole number 1–999, or null for none | schema, database check | `accepts the limit 1`, `999`, `null` | `rejects a limit of 0 with 422`, `1000`, `1.5`, `a limit that is text` |
+| `archived`: true or false | schema | `archives a list that has only archived cards` | `rejects an archived value that is text with 422`, `rejects a null archived value with 422` |
+| At least one known field when changing | schema | `renames it and sets its limit` | `rejects an empty body with 422`, `rejects only unknown fields with 422` |
+| A list with active cards is not archived | service | `archives a list that has only archived cards` | 409 (`refuses a list with an active card, and leaves out the other changes too`) |
+| The Done list is not archived | service | | 409 (`refuses the Done list`) |
+| A new or restored list goes to the end, and no two lists share a place | service (`lastPosition`, `lockBoard`) | `restores it at the end`, `gives two lists created at once different places`, `renumbers the lists when the keys have grown too long` | |
+| A request that changes nothing writes nothing | service | `writes nothing when nothing changes` | |
+
+An archived list can still be renamed and given a limit.
+
 ### First admin
 
 `pnpm create-admin --email <email> --name <name>`, run on the server. It writes to the database without the API, so it applies these rules itself; a run that breaks one exits with code 1 and creates no user. The account is an active admin with no team. Tests are in `tests/integration/create-admin.test.ts`, which runs the script as a child process.
