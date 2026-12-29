@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from "react";
 
 const CHANGED = "collapsed-list-changed";
+/** Used while storage is blocked or full: then a list stays collapsed until the page is reloaded. */
+const unsaved = new Map<string, boolean>();
 const key = (id: string) => `collapsed-list:${id}`;
 
 function subscribe(onChange: () => void) {
@@ -14,10 +16,12 @@ function subscribe(onChange: () => void) {
 }
 
 function read(id: string): boolean {
+  const kept = unsaved.get(id);
+  if (kept !== undefined) return kept;
   try {
     return localStorage.getItem(key(id)) !== null;
   } catch {
-    return false; // Storage is blocked in this browser.
+    return false;
   }
 }
 
@@ -25,8 +29,9 @@ function write(id: string, collapsed: boolean): void {
   try {
     if (collapsed) localStorage.setItem(key(id), "1");
     else localStorage.removeItem(key(id));
+    unsaved.delete(id);
   } catch {
-    return;
+    unsaved.set(id, collapsed);
   }
   window.dispatchEvent(new Event(CHANGED));
 }

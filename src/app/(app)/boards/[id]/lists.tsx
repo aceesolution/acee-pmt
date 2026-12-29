@@ -25,18 +25,29 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
           cards={cards.filter((card) => card.columnId === column.id)}
         />
       ))}
-      {canManage && <AddList boardId={boardId} count={columns.length} />}
+      <AddList boardId={boardId} count={columns.length} canManage={canManage} />
     </div>
   );
 }
 
-function AddList({ boardId, count }: { boardId: string; count: number }) {
+type AddListProps = { boardId: string; count: number; canManage: boolean };
+
+function AddList({ boardId, count, canManage }: AddListProps) {
   const { run, pending, error, clearError } = useAction();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const form = useRef<HTMLFormElement>(null);
   const openButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
+  const refused = useRef<HTMLDivElement>(null);
+
+  // The board was closed, or the right to manage it was taken away. The error stays, to say why.
+  if (open && !canManage) setOpen(false);
+
+  // The form took the focus with it.
+  useEffect(() => {
+    if (!canManage && error) refused.current?.focus();
+  }, [canManage, error]);
 
   // A new list pushes the form to the right, maybe off the screen.
   // The braces matter: in new browsers it returns a promise, which an effect must not return.
@@ -58,13 +69,25 @@ function AddList({ boardId, count }: { boardId: string; count: number }) {
     setOpen(false);
   }
 
+  if (!canManage) {
+    return (
+      error && (
+        <div ref={refused} tabIndex={-1} className="w-[min(18rem,82vw)] shrink-0 rounded-lg">
+          <ErrorText>{error}</ErrorText>
+        </div>
+      )
+    );
+  }
   if (!open) {
     return (
       <button
         ref={openButton}
         type="button"
         className={`${secondaryButtonClass} min-h-11 shrink-0`}
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          clearError();
+          setOpen(true);
+        }}
       >
         Add a list
       </button>
@@ -83,7 +106,8 @@ function AddList({ boardId, count }: { boardId: string; count: number }) {
         event.preventDefault();
         void run(async () => {
           await api(`/boards/${boardId}/columns`, { method: "POST", body: { name } });
-          setName("");
+          // The next name may already be there.
+          setName((current) => (current === name ? "" : current));
         }, `List ${name.trim()} added`);
       }}
     >
