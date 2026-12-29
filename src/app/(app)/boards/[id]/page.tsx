@@ -10,6 +10,7 @@ import { idSchema } from "@/server/http/id-schema";
 import { assertCan, canOnTeam } from "@/server/permissions/permissions";
 import { listTeams } from "@/server/teams/service";
 import { BoardMenu } from "./board-menu";
+import { Lists } from "./lists";
 
 // Read once per render, for the title and the page.
 const loadBoard = cache(async (rawId: string) => {
@@ -59,59 +60,12 @@ export default async function BoardPage({ params }: PageProps<"/boards/[id]">) {
           canManage={canOnTeam(user, "boards.manage", board.teamId)}
         />
       </div>
-      {columns.length === 0 ? (
-        <p className="px-4 text-sm sm:px-6">This board has no lists.</p>
-      ) : (
-        <div
-          role="group"
-          aria-label="Lists"
-          tabIndex={0}
-          // The smallest height keeps a list usable on a phone held sideways: there the page scrolls too.
-          // Relative, so that the visually hidden text inside scrolls with it and does not widen the page.
-          className="relative flex min-h-64 flex-1 items-start gap-3 overflow-x-auto overscroll-x-contain px-4 pbe-4 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink sm:px-6"
-        >
-          {columns.map((column) => (
-            <List key={column.id} column={column} cards={cards.filter((card) => card.columnId === column.id)} />
-          ))}
-        </div>
-      )}
+      <Lists
+        boardId={board.id}
+        columns={columns.map(({ id, name }) => ({ id, name }))}
+        cards={cards.map(({ id, columnId, title }) => ({ id, columnId, title }))}
+        canManage={!board.closedAt && canOnTeam(user, "lists.manage", board.teamId)}
+      />
     </div>
-  );
-}
-
-type ListProps = { column: { id: string; name: string }; cards: { id: string; title: string }[] };
-
-function List({ column, cards }: ListProps) {
-  return (
-    <section
-      aria-labelledby={`list-${column.id}`}
-      className="flex max-h-full w-[min(18rem,82vw)] shrink-0 flex-col rounded-xl bg-[color-mix(in_oklab,var(--tone)_6%,var(--color-card))]"
-    >
-      <div className="flex items-baseline justify-between gap-3 px-3 py-2.5">
-        <h2 id={`list-${column.id}`} className="min-w-0 text-base font-bold wrap-anywhere">
-          {column.name}
-        </h2>
-        <span className="text-sm text-muted tabular-nums">
-          {cards.length}
-          <span className="sr-only">{cards.length === 1 ? " card" : " cards"}</span>
-        </span>
-      </div>
-      {cards.length === 0 ? (
-        <p className="px-3 pbe-3 text-sm text-muted">No cards yet.</p>
-      ) : (
-        <ul
-          aria-labelledby={`list-${column.id}`}
-          // Safari does not let the keyboard reach a scrolling element by itself.
-          tabIndex={0}
-          className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-y-contain rounded-b-xl px-2 pbe-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink"
-        >
-          {cards.map((card) => (
-            <li key={card.id} className="rounded-lg border border-line bg-card px-3 py-2 text-sm wrap-anywhere">
-              {card.title}
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
   );
 }

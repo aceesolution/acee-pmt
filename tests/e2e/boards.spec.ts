@@ -1,22 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { type Page, expect, test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
+import { createBoard, uniqueName } from "./board-steps";
 import { formError, hydrated, logInAs, statusMessage } from "./pages";
-import { createMember, newPerson } from "./users";
-
-const uniqueName = () => newPerson().name.replace("Member", "Board");
-
-/** Creates a board from the home page, and waits until it is open. */
-async function createBoard(page: Page, name: string) {
-  const open = page.getByRole("button", { name: "Create board" });
-  await hydrated(open);
-  await open.click();
-  const form = page.getByRole("form", { name: "Create board" });
-  await expect(form.getByLabel("Board name")).toBeFocused();
-  await form.getByLabel("Board name").fill(name);
-  await form.getByRole("radio", { name: "Blue" }).check();
-  await form.getByRole("button", { name: "Create board" }).click();
-  await expect(page.getByRole("heading", { level: 1, name })).toBeVisible();
-}
+import { createMember } from "./users";
 
 test("a lead creates a board and sees four lists", async ({ page }) => {
   await logInAs(page, await createMember("team_lead"));
