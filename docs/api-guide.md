@@ -224,11 +224,12 @@ The other `/api/auth` calls have higher limits per IP address. People in one off
 
 ## Field rules
 
-**Names** (user, team, project, client): spaces at both ends are removed. One line, no tabs or other control characters (this includes U+2028, U+2029 and the characters that change the text direction, such as U+202E and U+200F), at least one letter or number. Any language is fine.
+**Names** (user, team, project, client, board): spaces at both ends are removed. One line, no tabs or other control characters (this includes U+2028, U+2029 and the characters that change the text direction, such as U+202E and U+200F), at least one letter or number. Any language is fine.
 
 | Field | Maximum length |
 |---|---|
 | Team `name` | 60 |
+| Board `name` | 60 |
 | User `name` | 80 |
 | Project `name`, `clientName` | 100 |
 
@@ -238,6 +239,7 @@ Lengths count like Dart's `String.length`.
 - **Email:** at most 254 characters in an invite. Capital letters do not matter.
 - **Team:** `team_lead` and `member` need a `teamId`, in an invite and when an admin changes a user's role or team.
 - **`teamId`** must be an existing team.
+- **Board `background`** is a colour name: `green` (default), `blue`, `teal`, `purple`, `pink`, `orange`, `red` or `grey`. Choose the shades yourself.
 - **`defaultAssigneeId`** must be an active user. `null` means nobody. A project keeps its assignee when that user is deactivated, and sending the same id again gives 422. In a `PATCH`, send this field only when the user changes it.
 - **`PATCH` bodies** need at least one known field. Unknown fields are ignored.
 - **`timeZone`** is an IANA name, for example `Asia/Kathmandu`. Offsets such as `+05:45` are refused. The server stores the text as you send it, so use the exact name. `null` in a response means "not set". You cannot send `null`.
@@ -247,7 +249,7 @@ Lengths count like Dart's `String.length`.
 
 `admin`, `team_lead`, `member`, `front_desk`. Hide the actions that a role cannot do. The server still checks every request.
 
-## Endpoints now (M1)
+## Endpoints now
 
 | Method and path | Who |
 |---|---|
@@ -266,10 +268,18 @@ Lengths count like Dart's `String.length`.
 | `POST /api/v1/invites` | admin |
 | `DELETE /api/v1/invites/{id}` | admin |
 | `POST /api/v1/invites/accept` | public |
+| `GET /api/v1/boards` | signed in. `?includeClosed=true` adds closed ones |
+| `POST /api/v1/boards` | admin; a team lead for their own team |
 
-Lists return everything. There are no pages yet. Users, teams and projects are sorted by name without regard to upper and lower case, projects by client name first.
+Lists return everything. There are no pages yet. Users, teams, projects and boards are sorted by name without regard to upper and lower case, projects by client name first.
 
-Boards and cards come in M2 and M3. Live events and push notifications come in M4.
+## Boards
+
+- Everyone sees the boards of every team. Two boards can have the same name.
+- A new board has four lists: To Do, In Progress, Review and Done. One list has `isDone: true`. Use this field and not the name, because lists can be renamed.
+- `starred` is about the signed-in user only.
+
+The calls that change boards, lists and cards are being added during M2. Live events and push notifications come in M4.
 
 ## Asking for API changes
 

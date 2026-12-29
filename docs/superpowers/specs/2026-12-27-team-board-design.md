@@ -445,6 +445,21 @@ Field `name`, on `POST /api/v1/teams` and `PATCH /api/v1/teams/{id}`. Tests are 
 | 60 accept requests per IP per 15 minutes: then 429. Requests that fail validation or are too large do not count (`does not count invalid or oversized requests towards the accept limit`) | route | 60 requests, and another address (`rate-limits invite acceptance by IP`); again 15 minutes after the first ones (`allows new accepts from the address 15 minutes after the first ones`) | the 61st (same test) |
 | Responses hold only the public fields. No response or log holds the token, its hash, the link or the password | service, error logging | `returns exactly the invite fields`, `keeps secrets out of responses and logs` | `logs a database error while inviting without the query values`, `logs a database error while accepting without the query values`, `logs a queue failure without the invite link` |
 
+### Boards
+
+`GET`/`POST /api/v1/boards`. Tests are in `tests/integration/boards.test.ts`. Fields an endpoint does not take are ignored. Two boards may share a name.
+
+| Rule | Where enforced | Accepts (test) | Rejects (test) |
+|---|---|---|---|
+| A session is required | route wrapper | any role (`shows a member the boards of every team, by name without regard to case`) | no session: 401 (`requires a session`, for the list and for create) |
+| Any role sees every board | permissions | `shows a … the boards of every team, by name without regard to case`, for each role | |
+| Admins create boards for any team, team leads for their own | service (`assertCanOnTeam`) | `answers a admin with 201 on their own team and 201 on another`, `answers a team_lead with 201 on their own team and 403 on another` | `answers a member with 403 on their own team and 403 on another`, and the same for front_desk |
+| Role, team and active state are read again when the board is written | service (`lockActor`) | | 403 (`is refused when the lead is moved to another team while the request is in flight`, and the same for "demoted" and "deactivated") |
+| `name`: the team name rules, 1-60 characters after trimming | schema (`singleLineName`) | `accepts surrounding spaces, stored trimmed`, `accepts 60 characters`, `accepts Nepali text` | `rejects a missing name with 422`, `rejects a null name with 422`, `rejects a blank name with 422`, `rejects 61 characters with 422`, `rejects a newline inside the name with 422`, `rejects punctuation only with 422` |
+| `background`: one of eight colours, green when left out | schema | `accepts the colour …` for each, `is green when no colour is sent` | `rejects an unknown colour with 422`, `rejects a null colour with 422` |
+| `teamId`: UUID of an existing team | schema, service | `returns the board and adds the four default lists, with Done marked` | `rejects a missing team with 422`, `rejects a null team with 422`, `rejects a team id that is not a UUID with 422`, `rejects an unknown team with 422` |
+| `includeClosed`: "true" or "false"; closed boards are left out by default | schema | `leaves closed boards out unless asked` | `rejects an includeClosed value other than true or false` |
+
 ### First admin
 
 `pnpm create-admin --email <email> --name <name>`, run on the server. It writes to the database without the API, so it applies these rules itself; a run that breaks one exits with code 1 and creates no user. The account is an active admin with no team. Tests are in `tests/integration/create-admin.test.ts`, which runs the script as a child process.
