@@ -280,6 +280,7 @@ Lengths count like Dart's `String.length`.
 | `POST /api/v1/columns/{id}/cards` | admin and front desk; a team lead or member for their own team |
 | `GET /api/v1/cards/{id}` | signed in, also for an archived card |
 | `PATCH /api/v1/cards/{id}` | admin; a team lead or member for their own team |
+| `PATCH /api/v1/cards/{id}/move` | admin; a team lead or member for their own team |
 
 Lists return everything. There are no pages yet. Users, teams, projects and boards are sorted by name without regard to upper and lower case, projects by client name first.
 
@@ -304,9 +305,10 @@ Lists return everything. There are no pages yet. Users, teams, projects and boar
 
 - `POST /api/v1/columns/{id}/cards` takes `title` and, if there is one, `projectId`. The card goes to the bottom of the list. The project can belong to any team but must not be archived.
 - `PATCH /api/v1/cards/{id}` takes `version` and what changes: `title`, `projectId` (null removes it). Send the `version` you last received. Each change adds 1 to it.
+- `PATCH /api/v1/cards/{id}/move` takes `version`, `columnId` (the list it goes to, also when that is its own list) and `afterCardId` (the card it comes after, or null for the top). It sets `completedAt` in the Done list and clears it elsewhere. A card that is already there keeps its `version`.
 - 409 with `details.card` means that someone else changed the card first. Show that card and let the user try again. Other 409 answers have no `details.card`: the board is closed, or the card or list is archived.
 
-The calls that move and archive cards are being added during M2. Live events and push notifications come in M4.
+The calls that archive cards are being added during M2. Live events and push notifications come in M4.
 
 ## Asking for API changes
 
