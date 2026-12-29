@@ -1,0 +1,123 @@
+import { type Page, expect, test } from "@playwright/test";
+import { createBoard, uniqueName } from "./board-steps";
+import { formError, hydrated, logInAs } from "./pages";
+import { createMember } from "./users";
+
+const region = (page: Page, name: string) => page.getByRole("region", { name, exact: true });
+const addTo = (page: Page, list: string) => page.getByRole("button", { name: `Add a card to ${list}`, exact: true });
+const titleIn = (page: Page, list: string) =>
+  page.getByRole("form", { name: `Add a card to ${list}`, exact: true }).getByLabel("Card title");
+
+/** A new board of a new team lead, open in `page`. */
+async function newBoard(page: Page) {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  await hydrated(addTo(page, "To Do"));
+}
+
+test("cards are added one after another at the end of a list", async ({ page }) => {
+  await newBoard(page);
+  await addTo(page, "To Do").click();
+  const title = titleIn(page, "To Do");
+  await expect(title).toBeFocused();
+  for (const name of ["First", "Second"]) {
+    await title.fill(name);
+    await title.press("Enter");
+    await expect(region(page, "To Do").getByRole("listitem").last()).toHaveText(name);
+    // Stays open for the next card.
+    await expect(title).toHaveValue("");
+    await expect(title).toBeFocused();
+  }
+  await expect(region(page, "To Do").getByRole("listitem")).toHaveText(["First", "Second"]);
+  await title.press("Escape");
+  await expect(addTo(page, "To Do")).toBeFocused();
+});
+
+test("the front desk can add a card to any board", async ({ page, browser }) => {
+  await newBoard(page);
+  const frontDesk = await browser.newPage();
+  await logInAs(frontDesk, await createMember("front_desk"));
+  await frontDesk.goto(page.url());
+  await hydrated(addTo(frontDesk, "Review"));
+  await addTo(frontDesk, "Review").click();
+  await titleIn(frontDesk, "Review").fill("Client cannot log in");
+  await titleIn(frontDesk, "Review").press("Enter");
+  await expect(region(frontDesk, "Review").getByRole("listitem")).toHaveText(["Client cannot log in"]);
+});
+
+test("a lost answer keeps the title and shows whether the card was saved", async ({ page }) => {
+  await newBoard(page);
+  await addTo(page, "To Do").click();
+  await page.route("**/api/v1/columns/*/cards", async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  const title = titleIn(page, "To Do");
+  await title.fill("Only once");
+  await title.press("Enter");
+  await expect(region(page, "To Do").getByRole("alert")).toContainText("may have been saved");
+  await expect(region(page, "To Do").getByRole("listitem")).toHaveText(["Only once"]);
+  await expect(title).toHaveValue("Only once");
+});
+
+test("a closed board has no way to add a card", async ({ page }) => {
+  await newBoard(page);
+  const response = await page.request.patch(`/api/v1${new URL(page.url()).pathname}`, { data: { closed: true } });
+  expect(response.ok()).toBe(true);
+  await page.reload();
+  await expect(page.getByText("This board is closed")).toBeVisible();
+  await expect(addTo(page, "To Do")).toHaveCount(0);
+});
+
+test("a refused title stays in the form, with what is wrong with it", async ({ page }) => {
+  await newBoard(page);
+  await addTo(page, "To Do").click();
+  const title = titleIn(page, "To Do");
+  await title.fill("   ");
+  await title.press("Enter");
+  await expect(region(page, "To Do").getByRole("alert")).toHaveText("Enter a title");
+  await title.fill("x".repeat(201));
+  await title.press("Enter");
+  await expect(region(page, "To Do").getByRole("alert")).toContainText("200 characters or fewer");
+  await expect(title).toHaveValue("x".repeat(201));
+});
+
+test("a new card is scrolled into view, and a typed title survives collapsing the list", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 667 });
+  await newBoard(page);
+  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
+  for (let n = 1; n <= 15; n++) {
+    const data = { title: `Card ${n}` };
+    expect((await page.request.post(`/api/v1/columns/${columns[0].id}/cards`, { data })).ok()).toBe(true);
+  }
+  await page.reload();
+  await hydrated(addTo(page, "To Do"));
+  await addTo(page, "To Do").click();
+  const title = titleIn(page, "To Do");
+  await title.fill("Newest");
+  await title.press("Enter");
+  await expect(region(page, "To Do").getByText("Newest")).toBeInViewport({ ratio: 0.9 });
+  await expect(title).toBeInViewport();
+
+  await title.fill("Half typed");
+  const collapse = page.getByRole("button", { name: "Cards in To Do" });
+  await collapse.click();
+  await expect(title).toBeHidden();
+  await collapse.click();
+  await expect(title).toHaveValue("Half typed");
+});
+
+test("adding a card to a list that someone just archived says why it failed", async ({ page }) => {
+  await newBoard(page);
+  await addTo(page, "Review").click();
+  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
+  const { id } = columns.find((column: { name: string }) => column.name === "Review");
+  expect((await page.request.patch(`/api/v1/columns/${id}`, { data: { archived: true } })).ok()).toBe(true);
+  await titleIn(page, "Review").fill("Too late");
+  await titleIn(page, "Review").press("Enter");
+  await expect(region(page, "Review")).toHaveCount(0);
+  await expect(formError(page)).toContainText("archived");
+  await expect(formError(page)).toBeInViewport();
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(formError(page)).toHaveCount(0);
+});

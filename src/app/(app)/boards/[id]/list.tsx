@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { secondaryButtonClass } from "@/components/ui";
 import { useCollapsedList } from "@/lib/collapsed-list";
 import { focusIsLost } from "@/lib/focus";
 import type { useAction } from "../../use-action";
+import { AddCard, type Adding } from "./add-card";
 import { ListSettings } from "./list-settings";
 
 export type Column = { id: string; name: string; isDone: boolean; wipLimit: number | null };
@@ -15,6 +16,8 @@ type Props = {
   column: Column;
   cards: Card[];
   canManage: boolean;
+  /** Missing for someone who may not add cards. */
+  adding: Adding | null;
   settings: ReturnType<typeof useAction>;
   editing: boolean;
   /** A change is being sent, or another list has its settings open and may hold unsaved text. */
@@ -24,13 +27,15 @@ type Props = {
 
 const iconButton = `${secondaryButtonClass} shrink-0 border-transparent bg-transparent px-2`;
 
-export function List({ boardId, column, cards, canManage, settings, editing, locked, onEdit }: Props) {
+export function List({ boardId, column, cards, canManage, adding, settings, editing, locked, onEdit }: Props) {
   const [isCollapsed, setCollapsed] = useCollapsedList(column.id);
   // Collapsing would throw away what was typed in the settings.
   const collapsed = isCollapsed && !editing;
   const collapseButton = useRef<HTMLButtonElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
+  const cardList = useRef<HTMLUListElement>(null);
+  const [timesAdded, setTimesAdded] = useState(0);
   const headingId = `list-${column.id}`;
   const overLimit = column.wipLimit !== null && cards.length > column.wipLimit;
 
@@ -42,6 +47,11 @@ export function List({ boardId, column, cards, canManage, settings, editing, loc
     // The settings button is missing if the list was collapsed in another tab, or the board was closed.
     (settingsButton.current ?? collapseButton.current)?.focus();
   }, [editing]);
+
+  // A new card is the last one, maybe below what the list shows.
+  useEffect(() => {
+    if (timesAdded > 0) cardList.current?.scrollTo({ top: cardList.current.scrollHeight });
+  }, [timesAdded]);
 
   function closeSettings() {
     refocus.current = true;
@@ -113,6 +123,7 @@ export function List({ boardId, column, cards, canManage, settings, editing, loc
           <p className="px-3 pbe-3 text-sm text-muted">No cards yet.</p>
         ) : (
           <ul
+            ref={cardList}
             aria-labelledby={headingId}
             // Safari does not let the keyboard reach a scrolling element by itself.
             tabIndex={0}
@@ -125,6 +136,15 @@ export function List({ boardId, column, cards, canManage, settings, editing, loc
             ))}
           </ul>
         ))}
+      {adding && (
+        <AddCard
+          boardId={boardId}
+          column={column}
+          adding={adding}
+          hidden={collapsed || editing}
+          onAdded={() => setTimesAdded((times) => times + 1)}
+        />
+      )}
     </section>
   );
 }

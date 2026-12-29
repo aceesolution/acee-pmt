@@ -1,21 +1,26 @@
 "use client";
 
-import { type Ref, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { focusIsLost, isEscape } from "@/lib/focus";
 import { useAction } from "../../use-action";
 import { changeBoard } from "./change-board";
 import { type Card, type Column, List } from "./list";
 
-type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boolean };
+type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boolean; canAdd: boolean };
 
-export function Lists({ boardId, columns, cards, canManage }: Props) {
+export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
   const settings = useAction();
   // The list whose settings are open. Kept here with the error, because the list itself can go away.
   const [editing, setEditing] = useState<string | null>(null);
   const [timesLost, setTimesLost] = useState(0);
   const scroller = useRef<HTMLDivElement>(null);
-  const refused = useRef<HTMLDivElement>(null);
+
+  // Kept here for the same reason: the list that a card was sent to can go away.
+  const addCard = useAction();
+  const [addedTo, setAddedTo] = useState<string | null>(null);
+  const hasForm = addedTo === null || (canAdd && columns.some((column) => column.id === addedTo));
+  const notAdded = useLeftOver(hasForm, addCard);
 
   const editable = canManage && columns.some((column) => column.id === editing);
   const { error, pending } = settings;
@@ -37,14 +42,6 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
     if (timesLost > 0 && focusIsLost()) scroller.current?.focus();
   }, [timesLost]);
 
-  // The reason can come later than that, and is at the start of the lists, maybe off the screen.
-  const reason = editing === null && error;
-  useEffect(() => {
-    if (!reason) return;
-    if (focusIsLost()) refused.current?.focus();
-    else refused.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [reason]);
-
   return (
     <div
       ref={scroller}
@@ -55,7 +52,8 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
       // Relative, so that the visually hidden text inside scrolls with it and does not widen the page.
       className="relative flex min-h-64 flex-1 items-start gap-3 overflow-x-auto overscroll-x-contain px-4 pbe-4 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink sm:px-6"
     >
-      {reason && <Refused ref={refused} error={reason} onDismiss={settings.clearError} />}
+      {editing === null && error && <Refused error={error} onDismiss={settings.clearError} />}
+      {notAdded && <Refused error={notAdded} onDismiss={addCard.clearError} />}
       {columns.map((column) => (
         <List
           key={column.id}
@@ -63,6 +61,7 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
           column={column}
           cards={cards.filter((card) => card.columnId === column.id)}
           canManage={canManage}
+          adding={canAdd ? { action: addCard, columnId: addedTo, setColumnId: setAddedTo } : null}
           settings={settings}
           editing={editing === column.id}
           locked={pending || (editing !== null && editing !== column.id)}
@@ -85,10 +84,27 @@ function useClearOnReturn(canManage: boolean, clearError: () => void) {
   if (canManage) clearError();
 }
 
-type RefusedProps = { ref: Ref<HTMLDivElement>; error: string; onDismiss: () => void };
+/** The reason that a change failed, once the form that sent it is gone. */
+function useLeftOver(hasForm: boolean, { error, pending, clearError }: ReturnType<typeof useAction>) {
+  const [before, setBefore] = useState({ hasForm, pending });
+  if (hasForm !== before.hasForm || pending !== before.pending) {
+    setBefore({ hasForm, pending });
+    // The form is back, or it went away later on, for another reason.
+    if (hasForm ? !before.hasForm : before.hasForm && !pending && !before.pending) clearError();
+  }
+  return hasForm ? null : error;
+}
 
-/** Why a change failed, once the form that sent it is gone. */
-function Refused({ ref, error, onDismiss }: RefusedProps) {
+type RefusedProps = { error: string; onDismiss: () => void };
+
+/** Why a change failed, once the form that sent it is gone. It can come late, and be off the screen. */
+function Refused({ error, onDismiss }: RefusedProps) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (focusIsLost()) ref.current?.focus();
+    else ref.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [error]);
+
   return (
     <div ref={ref} tabIndex={-1} className="w-[min(18rem,82vw)] shrink-0 space-y-2 rounded-lg">
       <ErrorText>{error}</ErrorText>
@@ -115,16 +131,10 @@ function AddList({ boardId, count, canManage }: AddListProps) {
   const form = useRef<HTMLFormElement>(null);
   const openButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
-  const refused = useRef<HTMLDivElement>(null);
 
   // The board was closed, or the right to manage it was taken away. The error stays, to say why.
   if (open && !canManage) setOpen(false);
   useClearOnReturn(canManage, clearError);
-
-  // The form took the focus with it.
-  useEffect(() => {
-    if (!canManage && error && focusIsLost()) refused.current?.focus();
-  }, [canManage, error]);
 
   // A new list pushes the form to the right, maybe off the screen.
   // The braces matter: in new browsers it returns a promise, which an effect must not return.
@@ -151,7 +161,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
   }
 
   if (!canManage) {
-    return error && <Refused ref={refused} error={error} onDismiss={clearError} />;
+    return error && <Refused error={error} onDismiss={clearError} />;
   }
   if (!open) {
     return (
