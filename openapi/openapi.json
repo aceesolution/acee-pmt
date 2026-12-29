@@ -320,6 +320,86 @@
           }
         }
       },
+      "Board": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "teamId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "background": {
+            "type": "string",
+            "enum": [
+              "green",
+              "blue",
+              "teal",
+              "purple",
+              "pink",
+              "orange",
+              "red",
+              "grey"
+            ]
+          },
+          "closedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "starred": {
+            "type": "boolean",
+            "description": "Whether the signed-in user starred it"
+          }
+        },
+        "required": [
+          "id",
+          "teamId",
+          "name",
+          "background",
+          "closedAt",
+          "starred"
+        ]
+      },
+      "CreateBoard": {
+        "type": "object",
+        "properties": {
+          "teamId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "background": {
+            "type": "string",
+            "enum": [
+              "green",
+              "blue",
+              "teal",
+              "purple",
+              "pink",
+              "orange",
+              "red",
+              "grey"
+            ],
+            "default": "green"
+          }
+        },
+        "required": [
+          "teamId",
+          "name"
+        ]
+      },
       "Invite": {
         "type": "object",
         "properties": {
@@ -1387,6 +1467,179 @@
           },
           "404": {
             "description": "Not found (NOT_FOUND)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body over 64 KB (PAYLOAD_TOO_LARGE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (VALIDATION_FAILED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Server error (INTERNAL)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/boards": {
+      "get": {
+        "operationId": "listBoards",
+        "summary": "List the boards of every team, by name",
+        "tags": [
+          "Boards"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            },
+            "required": false,
+            "name": "includeClosed",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Boards",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "boards": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Board"
+                      }
+                    }
+                  },
+                  "required": [
+                    "boards"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not logged in (UNAUTHENTICATED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (VALIDATION_FAILED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Server error (INTERNAL)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createBoard",
+        "summary": "Create a board with the lists To Do, In Progress, Review and Done (admin, or lead of the team)",
+        "tags": [
+          "Boards"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBoard"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "board": {
+                      "$ref": "#/components/schemas/Board"
+                    }
+                  },
+                  "required": [
+                    "board"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not logged in (UNAUTHENTICATED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed, or a cross-site request without a bearer token (FORBIDDEN)",
             "content": {
               "application/json": {
                 "schema": {

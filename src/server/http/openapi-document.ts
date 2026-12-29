@@ -3,6 +3,7 @@ import "@/server/health/openapi";
 import "@/server/teams/openapi";
 import "@/server/users/openapi";
 import "@/server/projects/openapi";
+import "@/server/boards/openapi";
 import "@/server/invites/openapi";
 import { registry } from "./openapi";
 
