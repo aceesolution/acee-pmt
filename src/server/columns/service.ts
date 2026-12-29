@@ -18,7 +18,7 @@ export const columnColumns = {
 };
 
 /** Locks the list's board, then reads the list, so nothing about it can change until the transaction ends. */
-async function lockColumn(tx: Tx, id: string) {
+export async function lockColumn(tx: Tx, id: string) {
   const [found] = await tx.select({ boardId: columns.boardId }).from(columns).where(eq(columns.id, id));
   if (!found) throw new ApiError("NOT_FOUND", "List not found");
   const board = await lockBoard(tx, found.boardId);
@@ -51,7 +51,7 @@ async function lastPosition(tx: Tx, boardId: string): Promise<string> {
   return takePlace(tx, placeAfter(active, active.at(-1)?.id ?? null)!);
 }
 
-function assertActive(column: { archivedAt: Date | null }): void {
+export function assertActive(column: { archivedAt: Date | null }): void {
   if (column.archivedAt) throw new ApiError("CONFLICT", "This list is archived. Restore it first.");
 }
 

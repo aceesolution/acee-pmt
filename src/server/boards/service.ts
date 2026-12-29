@@ -6,6 +6,7 @@ import { boardStars, boards, cards, columns } from "@/db/schema";
 import type { BoardBackground } from "@/lib/board-backgrounds";
 import { type ActivityType, recordActivity } from "@/server/activity/service";
 import { lockActor } from "@/server/auth/lock-actor";
+import { cardColumns } from "@/server/cards/service";
 import { columnColumns } from "@/server/columns/service";
 import { ApiError } from "@/server/http/errors";
 import { type Actor, assertCan, assertCanOnTeam } from "@/server/permissions/permissions";
@@ -24,20 +25,6 @@ const boardColumns = {
 const boardWithStar = { ...boardColumns, starred: sql<boolean>`${boardStars.userId} is not null` };
 
 const starOf = (viewer: Actor) => and(eq(boardStars.boardId, boards.id), eq(boardStars.userId, viewer.id));
-
-const cardColumns = {
-  id: cards.id,
-  boardId: cards.boardId,
-  columnId: cards.columnId,
-  projectId: cards.projectId,
-  title: cards.title,
-  version: cards.version,
-  createdBy: cards.createdBy,
-  completedAt: cards.completedAt,
-  archivedAt: cards.archivedAt,
-  createdAt: cards.createdAt,
-  updatedAt: cards.updatedAt,
-};
 
 const DEFAULT_LISTS = ["To Do", "In Progress", "Review", "Done"];
 
