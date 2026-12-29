@@ -46,6 +46,17 @@ test("a signed-in page renews the session", async ({ page }) => {
   await Promise.all([page.waitForRequest("**/api/auth/get-session", { timeout: 15_000 }), page.reload()]);
 });
 
+test("using a page that stays in front renews the session again", async ({ page }) => {
+  await page.clock.install();
+  const renewed = () => page.waitForResponse("**/api/auth/get-session", { timeout: 15_000 });
+  await Promise.all([renewed(), logInAs(page, ADMIN)]);
+
+  await page.clock.fastForward("06:00");
+  await Promise.all([renewed(), page.keyboard.press("Shift")]);
+  await page.clock.fastForward("06:00");
+  await Promise.all([renewed(), page.mouse.click(5, 5)]);
+});
+
 test("a used invite link says what to do next", async ({ page }) => {
   await page.goto("/invite/not-a-real-token");
   const create = page.getByRole("button", { name: "Create account" });
