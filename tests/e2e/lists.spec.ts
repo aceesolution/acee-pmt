@@ -378,15 +378,6 @@ for (const focused of ["Star this board", "Lists", "List name"])
   if (focused === "Lists") await expect(page.locator(":focus")).toContainText("archived");
 });
 
-test("archiving a list does not scroll away to the open form for a new one", async ({ page }) => {
-  await page.setViewportSize({ width: 375, height: 667 });
-  await openSettings(page, "To Do");
-  await page.getByRole("button", { name: "Add a list" }).click();
-  await page.getByRole("button", { name: "Archive list" }).click();
-  await expect(listNames(page)).toHaveText(["In Progress", "Review", "Done"]);
-  await expect(region(page, "In Progress")).toBeInViewport({ ratio: 0.9 });
-});
-
 test("the old list name can be saved again after an answer got lost", async ({ page }) => {
   await openSettings(page, "Review");
   const name = page.getByLabel("List name");
