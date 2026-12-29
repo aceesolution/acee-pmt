@@ -1,23 +1,19 @@
 import { useSyncExternalStore } from "react";
 
 const CHANGED = "collapsed-list-changed";
-/** Used while storage is blocked or full: then a list stays collapsed until the page is reloaded. */
-const unsaved = new Map<string, boolean>();
+/**
+ * What this tab shows. Storage is only read the first time a list is shown: a list must not collapse
+ * under someone who is typing in it, because it was collapsed in another tab.
+ */
+const shown = new Map<string, boolean>();
 const key = (id: string) => `collapsed-list:${id}`;
 
 function subscribe(onChange: () => void) {
-  // "storage" is only sent to the other tabs.
-  window.addEventListener("storage", onChange);
   window.addEventListener(CHANGED, onChange);
-  return () => {
-    window.removeEventListener("storage", onChange);
-    window.removeEventListener(CHANGED, onChange);
-  };
+  return () => window.removeEventListener(CHANGED, onChange);
 }
 
-function read(id: string): boolean {
-  const kept = unsaved.get(id);
-  if (kept !== undefined) return kept;
+function stored(id: string): boolean {
   try {
     return localStorage.getItem(key(id)) !== null;
   } catch {
@@ -25,13 +21,19 @@ function read(id: string): boolean {
   }
 }
 
+function read(id: string): boolean {
+  const collapsed = shown.get(id) ?? stored(id);
+  shown.set(id, collapsed);
+  return collapsed;
+}
+
 function write(id: string, collapsed: boolean): void {
+  shown.set(id, collapsed);
   try {
     if (collapsed) localStorage.setItem(key(id), "1");
     else localStorage.removeItem(key(id));
-    unsaved.delete(id);
   } catch {
-    unsaved.set(id, collapsed);
+    // Storage is blocked or full: the list stays like this until the page is reloaded.
   }
   window.dispatchEvent(new Event(CHANGED));
 }

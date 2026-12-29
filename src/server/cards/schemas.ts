@@ -4,9 +4,11 @@ import { z } from "@/server/http/zod";
 
 export const cardIdParams = z.object({ id: idSchema });
 
+const title = singleLineName(200, "Enter a title");
+
 export const createCardBody = z
   .object({
-    title: singleLineName(200),
+    title,
     projectId: idSchema.nullable().default(null),
   })
   .openapi("CreateCard");
@@ -16,7 +18,7 @@ const version = z.int().min(1).openapi({ description: "The version of the card t
 export const updateCardBody = z
   .object({
     version,
-    title: singleLineName(200).optional(),
+    title: title.optional(),
     projectId: idSchema.nullable().optional(),
     archived: z.boolean().optional(),
   })

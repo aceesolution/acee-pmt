@@ -1,11 +1,13 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { secondaryButtonClass } from "@/components/ui";
 import { useCollapsedList } from "@/lib/collapsed-list";
 import { focusIsLost } from "@/lib/focus";
 import type { useAction } from "../../use-action";
+import { AddCard } from "./add-card";
 import { ListSettings } from "./list-settings";
+import type { useCardDrafts } from "./use-card-drafts";
 
 export type Column = { id: string; name: string; isDone: boolean; wipLimit: number | null };
 export type Card = { id: string; columnId: string; title: string };
@@ -15,6 +17,8 @@ type Props = {
   column: Column;
   cards: Card[];
   canManage: boolean;
+  /** Missing for someone who may not add cards. */
+  adding: ReturnType<typeof useCardDrafts> | null;
   settings: ReturnType<typeof useAction>;
   editing: boolean;
   /** A change is being sent, or another list has its settings open and may hold unsaved text. */
@@ -24,13 +28,16 @@ type Props = {
 
 const iconButton = `${secondaryButtonClass} shrink-0 border-transparent bg-transparent px-2`;
 
-export function List({ boardId, column, cards, canManage, settings, editing, locked, onEdit }: Props) {
-  const [isCollapsed, setCollapsed] = useCollapsedList(column.id);
-  // Collapsing would throw away what was typed in the settings.
-  const collapsed = isCollapsed && !editing;
+export function List({ boardId, column, cards, canManage, adding, settings, editing, locked, onEdit }: Props) {
+  const [collapsed, setCollapsed] = useCollapsedList(column.id);
+  const sendingCard = adding?.sendingTo === column.id;
+  // Collapsing would throw away what was typed in the settings, or hide why a card is refused.
+  const keptOpen = editing || sendingCard;
   const collapseButton = useRef<HTMLButtonElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
+  const cardList = useRef<HTMLUListElement>(null);
+  const [timesAdded, setTimesAdded] = useState(0);
   const headingId = `list-${column.id}`;
   const overLimit = column.wipLimit !== null && cards.length > column.wipLimit;
 
@@ -39,9 +46,14 @@ export function List({ boardId, column, cards, canManage, settings, editing, loc
     refocus.current = false;
     // Saving takes a moment, and the user may be typing somewhere else by now.
     if (!focusIsLost()) return;
-    // The settings button is missing if the list was collapsed in another tab, or the board was closed.
+    // The settings button is missing if the board was closed.
     (settingsButton.current ?? collapseButton.current)?.focus();
   }, [editing]);
+
+  // A new card is the last one, maybe below what the list shows.
+  useEffect(() => {
+    if (timesAdded > 0) cardList.current?.scrollTo({ top: cardList.current.scrollHeight });
+  }, [timesAdded]);
 
   function closeSettings() {
     refocus.current = true;
@@ -60,9 +72,9 @@ export function List({ boardId, column, cards, canManage, settings, editing, loc
           aria-label={`Cards in ${column.name}`}
           aria-expanded={!collapsed}
           className={iconButton}
-          aria-disabled={editing}
+          aria-disabled={keptOpen}
           onClick={() => {
-            if (!editing) setCollapsed(!collapsed);
+            if (!keptOpen) setCollapsed(!collapsed);
           }}
         >
           <svg viewBox="0 0 20 20" className={`size-4 ${collapsed ? "-rotate-90" : ""}`} aria-hidden="true">
@@ -90,9 +102,9 @@ export function List({ boardId, column, cards, canManage, settings, editing, loc
             aria-label={`Settings for ${column.name}`}
             aria-expanded={editing}
             className={iconButton}
-            aria-disabled={locked}
+            aria-disabled={locked || sendingCard}
             onClick={() => {
-              if (locked) return;
+              if (locked || sendingCard) return;
               if (editing) closeSettings();
               else onEdit(true);
             }}
@@ -113,10 +125,12 @@ export function List({ boardId, column, cards, canManage, settings, editing, loc
           <p className="px-3 pbe-3 text-sm text-muted">No cards yet.</p>
         ) : (
           <ul
+            ref={cardList}
             aria-labelledby={headingId}
             // Safari does not let the keyboard reach a scrolling element by itself.
             tabIndex={0}
-            className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-y-contain rounded-b-xl px-2 pbe-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink"
+            // Shrinks before the card form does.
+            className="min-h-0 flex-1 shrink-[99999] space-y-2 overflow-y-auto overscroll-y-contain rounded-b-xl px-2 pbe-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink"
           >
             {cards.map((card) => (
               <li key={card.id} className="rounded-lg border border-line bg-card px-3 py-2 text-sm wrap-anywhere">
@@ -125,6 +139,9 @@ export function List({ boardId, column, cards, canManage, settings, editing, loc
             ))}
           </ul>
         ))}
+      {adding && !collapsed && !editing && (
+        <AddCard column={column} adding={adding} onAdded={() => setTimesAdded((times) => times + 1)} />
+      )}
     </section>
   );
 }

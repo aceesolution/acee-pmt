@@ -408,7 +408,7 @@ test("the old list name can be saved again after an answer got lost", async ({ p
   await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Review", "Done"]);
 });
 
-test("closing the settings of a list that another tab collapsed keeps the focus on the list", async ({ page }) => {
+test("a list collapsed in another tab stays open here", async ({ page }) => {
   await openSettings(page, "Review");
   const other = await page.context().newPage();
   await other.goto(page.url());
@@ -419,8 +419,8 @@ test("closing the settings of a list that another tab collapsed keeps the focus 
   await other.close();
 
   await page.getByLabel("List name").press("Escape");
-  await expect(settingsOf(page, "Review")).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Cards in Review" })).toBeFocused();
+  await expect(settingsOf(page, "Review")).toBeFocused();
+  await expect(page.getByRole("button", { name: "Cards in Review" })).toHaveAttribute("aria-expanded", "true");
 });
 
 test("Escape that only cancels a suggestion while typing keeps list settings open", async ({ page }) => {

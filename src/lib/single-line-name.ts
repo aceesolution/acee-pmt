@@ -1,14 +1,14 @@
 import { z } from "@/server/http/zod";
 
 /**
- * A one-line display name: trimmed, 1 to `max` characters, no control characters and at least one
+ * A one-line display name, or a title: trimmed, 1 to `max` characters, no control characters and at least one
  * letter or number. Each rule aborts, so a form gets one message at a time. Safe to import in the browser.
  */
-export function singleLineName(max: number) {
+export function singleLineName(max: number, missing = "Enter a name") {
   return z
-    .string({ error: "Enter a name" })
+    .string({ error: missing })
     .trim()
-    .min(1, { error: "Enter a name", abort: true })
+    .min(1, { error: missing, abort: true })
     .max(max, { error: `Use ${max} characters or fewer`, abort: true })
     // PostgreSQL refuses NUL, which would otherwise surface as a 500. The line and paragraph separators
     // also break a line, and bidi controls can make a name read as a different one.
