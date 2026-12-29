@@ -8,34 +8,34 @@ import type { useCardDrafts } from "./use-card-drafts";
 type Props = {
   column: { id: string; name: string };
   adding: ReturnType<typeof useCardDrafts>;
-  /** Hidden and not removed, so that the focus does not jump to the title when it is shown again. */
-  hidden: boolean;
   onAdded: () => void;
 };
 
 /** A button that turns into a form, which stays open for the next card. */
-export function AddCard({ column, adding, hidden, onAdded }: Props) {
+export function AddCard({ column, adding, onAdded }: Props) {
   const draft = adding.drafts[column.id];
   const open = draft !== undefined;
   const sending = adding.sendingTo === column.id;
   const openButton = useRef<HTMLButtonElement>(null);
-  const refocus = useRef(false);
+  const titleInput = useRef<HTMLInputElement>(null);
+  // Only after a click: the form also comes back by itself, when the list is expanded or the board reopened.
+  const moveFocus = useRef(false);
   const label = `Add a card to ${column.name}`;
 
   useEffect(() => {
-    if (open || !refocus.current) return;
-    openButton.current?.focus();
-    refocus.current = false;
+    if (!moveFocus.current) return;
+    moveFocus.current = false;
+    (open ? titleInput : openButton).current?.focus();
   }, [open]);
 
   function close() {
     if (sending) return;
-    refocus.current = true;
+    moveFocus.current = true;
     adding.close(column.id);
   }
 
   return (
-    <div hidden={hidden} className="min-h-0 overflow-y-auto px-2 pbe-2">
+    <div className="min-h-0 overflow-y-auto px-2 pbe-2">
       {draft ? (
         <form
           aria-label={label}
@@ -53,7 +53,7 @@ export function AddCard({ column, adding, hidden, onAdded }: Props) {
             label="Card title"
             name="title"
             required
-            autoFocus
+            ref={titleInput}
             autoComplete="off"
             value={draft.title}
             onChange={(e) => adding.setTitle(column.id, e.target.value)}
@@ -74,7 +74,10 @@ export function AddCard({ column, adding, hidden, onAdded }: Props) {
           type="button"
           aria-label={label}
           className={`${secondaryButtonClass} w-full border-transparent bg-transparent`}
-          onClick={() => adding.open(column)}
+          onClick={() => {
+            moveFocus.current = true;
+            adding.open(column);
+          }}
         >
           Add a card
         </button>

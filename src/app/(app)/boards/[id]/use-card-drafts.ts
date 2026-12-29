@@ -4,7 +4,13 @@ import { useAction } from "../../use-action";
 import { changeBoard } from "./change-board";
 
 /** The open form of one list. It keeps its own error, because it also keeps the title that failed. */
-export type CardDraft = { list: string; title: string; error: string | null };
+export type CardDraft = {
+  list: string;
+  title: string;
+  error: string | null;
+  /** The list does not take cards any more. */
+  gone: boolean;
+};
 type Drafts = Record<string, CardDraft>;
 
 function without(drafts: Drafts, id: string): Drafts {
@@ -24,15 +30,22 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
   const [timesLost, setTimesLost] = useState(0);
   const sendingTo = pending ? sentTo : null;
 
-  const lost = Object.entries(drafts)
-    .map(([id, draft]) => ({ id, ...draft }))
-    // While it is being sent, it is not known yet what became of it.
-    .filter(({ id, error }) => (error || id !== sendingTo) && !(canAdd && columns.some((column) => column.id === id)));
+  const [wasPending, setWasPending] = useState(pending);
+  if (pending !== wasPending) setWasPending(pending);
 
-  const empty = lost.find(({ title, error }) => !title.trim() && !error);
-  if (empty) {
-    setDrafts(without(drafts, empty.id));
-    setTimesLost(timesLost + 1);
+  for (const [id, draft] of Object.entries(drafts)) {
+    const gone = !(canAdd && columns.some((column) => column.id === id));
+    // While it is being sent, it is not known yet what became of it.
+    if (gone === draft.gone || (id === sendingTo && !draft.error)) continue;
+    // Only a card whose sending ends right now can have failed for this reason; an older error is about
+    // something else. Once the list is back, the reason is out of date.
+    const error = gone && id === sentTo && (pending || wasPending) ? draft.error : null;
+    if (gone && !draft.title.trim() && !error) {
+      setDrafts((all) => without(all, id));
+      setTimesLost((times) => times + 1);
+    } else {
+      setDrafts((all) => ({ ...all, [id]: { ...draft, gone, error } }));
+    }
   }
 
   /** Does nothing once the form is closed. */
@@ -65,13 +78,15 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
   return {
     drafts,
     /** Drafts of lists that no longer take cards. */
-    lost,
+    lost: Object.entries(drafts)
+      .filter(([, draft]) => draft.gone)
+      .map(([id, draft]) => ({ id, ...draft })),
     /** How often a form without a title went away: it may have taken the focus with it. */
     timesLost,
     pending,
     sendingTo,
     open: ({ id, name }: { id: string; name: string }) =>
-      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null } })),
+      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null, gone: false } })),
     close: (id: string) => setDrafts((all) => without(all, id)),
     setTitle: (id: string, title: string) => update(id, () => ({ title })),
     send,

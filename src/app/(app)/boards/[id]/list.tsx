@@ -29,12 +29,10 @@ type Props = {
 const iconButton = `${secondaryButtonClass} shrink-0 border-transparent bg-transparent px-2`;
 
 export function List({ boardId, column, cards, canManage, adding, settings, editing, locked, onEdit }: Props) {
-  const [isCollapsed, setCollapsed] = useCollapsedList(column.id);
+  const [collapsed, setCollapsed] = useCollapsedList(column.id);
   const sendingCard = adding?.sendingTo === column.id;
-  // Collapsing would throw away what was typed in the settings, or hide why a card was refused.
-  const keptOpen = editing || sendingCard || Boolean(adding?.drafts[column.id]?.error);
-  // It can also be collapsed in another tab.
-  const collapsed = isCollapsed && !keptOpen;
+  // Collapsing would throw away what was typed in the settings, or hide why a card is refused.
+  const keptOpen = editing || sendingCard;
   const collapseButton = useRef<HTMLButtonElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
@@ -48,7 +46,7 @@ export function List({ boardId, column, cards, canManage, adding, settings, edit
     refocus.current = false;
     // Saving takes a moment, and the user may be typing somewhere else by now.
     if (!focusIsLost()) return;
-    // The settings button is missing if the list was collapsed in another tab, or the board was closed.
+    // The settings button is missing if the board was closed.
     (settingsButton.current ?? collapseButton.current)?.focus();
   }, [editing]);
 
@@ -141,13 +139,8 @@ export function List({ boardId, column, cards, canManage, adding, settings, edit
             ))}
           </ul>
         ))}
-      {adding && (
-        <AddCard
-          column={column}
-          adding={adding}
-          hidden={collapsed || editing}
-          onAdded={() => setTimesAdded((times) => times + 1)}
-        />
+      {adding && !collapsed && !editing && (
+        <AddCard column={column} adding={adding} onAdded={() => setTimesAdded((times) => times + 1)} />
       )}
     </section>
   );

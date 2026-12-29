@@ -141,7 +141,7 @@ test("a list cannot be collapsed while its card is being sent, so a failure is s
   await expect(collapse).toHaveAttribute("aria-disabled", "true");
   await expect(page.getByRole("button", { name: "Settings for To Do" })).toHaveAttribute("aria-disabled", "true");
   await collapse.click({ force: true });
-  // Another tab shares which lists are collapsed.
+  // What is collapsed in another tab does not hide what someone is typing here.
   const otherTab = await page.context().newPage();
   await otherTab.goto(page.url());
   await hydrated(addTo(otherTab, "To Do"));
@@ -151,7 +151,8 @@ test("a list cannot be collapsed while its card is being sent, so a failure is s
   await expect(region(page, "To Do").getByRole("alert")).toBeVisible();
   await expect(titleIn(page, "To Do")).toHaveValue("Not saved");
   await page.getByRole("button", { name: "Cancel" }).click();
-  await expect(collapse).toHaveAttribute("aria-expanded", "false");
+  await expect(addTo(page, "To Do")).toBeFocused();
+  await expect(collapse).toHaveAttribute("aria-expanded", "true");
 });
 
 test("adding a card to one list keeps the warning of another", async ({ page }) => {
@@ -174,13 +175,17 @@ test("a title typed in a list that goes away is shown, and gets the focus", asyn
   await newBoard(page);
   const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
   const { id } = columns.find((column: { name: string }) => column.name === "Review");
+  await addTo(page, "Review").click();
+  // Refused for another reason first, which must not be given as the reason later.
+  await titleIn(page, "Review").fill("x".repeat(201));
+  await titleIn(page, "Review").press("Enter");
+  await expect(region(page, "Review").getByRole("alert")).toContainText("200 characters");
   let send = () => {};
   const held = new Promise<void>((resolve) => (send = resolve));
   await page.route("**/api/v1/columns/*/cards", async (route) => {
     await held;
     await route.continue();
   });
-  await addTo(page, "Review").click();
   await addTo(page, "To Do").click();
   await titleIn(page, "To Do").fill("Refreshes the page");
   await titleIn(page, "To Do").press("Enter");
@@ -192,4 +197,23 @@ test("a title typed in a list that goes away is shown, and gets the focus", asyn
   await expect(page.getByText("Card title: A long title")).toBeInViewport();
   await page.keyboard.press("Tab");
   await expect(page.getByRole("button", { name: "Dismiss" })).toBeFocused();
+});
+
+test("a card refused by a closed board can be sent once the board is open again", async ({ page }) => {
+  await newBoard(page);
+  const board = `/api/v1${new URL(page.url()).pathname}`;
+  const star = page.getByRole("button", { name: "Star this board" });
+  await addTo(page, "To Do").click();
+  await titleIn(page, "To Do").fill("Later");
+  expect((await page.request.patch(board, { data: { closed: true } })).ok()).toBe(true);
+  await titleIn(page, "To Do").press("Enter");
+  await expect(formError(page)).toBeVisible();
+  await expect(page.getByText("Card title: Later")).toBeVisible();
+  expect((await page.request.patch(board, { data: { closed: false } })).ok()).toBe(true);
+  await star.click();
+  await expect(titleIn(page, "To Do")).toHaveValue("Later");
+  await expect(formError(page)).toHaveCount(0);
+  await expect(star).toBeFocused();
+  await titleIn(page, "To Do").press("Enter");
+  await expect(region(page, "To Do").getByRole("listitem")).toHaveText(["Later"]);
 });
