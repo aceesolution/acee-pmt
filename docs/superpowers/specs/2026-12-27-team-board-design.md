@@ -300,7 +300,7 @@ Until Flutter desktop builds exist, staff can install the web app from Chrome or
   - Maximum 25 MB per file; the type is detected from file content.
   - Files are stored outside the public folder and served only to logged-in users.
   - Non-images are served with `Content-Disposition: attachment`; SVG is served as an attachment, never inline.
-- **Email failures:** retried by pg-boss with exponential backoff. An invite is retried until its link expires after 7 days, at most once an hour; a reset email 12 times, in about 50 minutes. If the mail server refuses the recipient for good (a 5xx answer to `RCPT TO`), there are no retries. When the worker gives up it logs `email given up, will not be sent` with the job id, the kind and the error codes, never the address or the link.
+- **Email failures:** retried by pg-boss with exponential backoff. An invite is retried until its link expires after 7 days, at most once an hour; a reset email 12 times, in about 50 minutes. If the mail server says that the address itself is bad (a 5xx answer to `RCPT TO` with the code 5.1.1, 5.1.2, 5.1.3, 5.1.6 or 5.1.10), there are no retries. Every other refusal is retried, because wrong mail settings can cause it, for example `554 5.7.1 Relay access denied`. When the worker gives up it logs `email given up, will not be sent` with the job id, the kind and the error codes, never the address or the link.
 - **Push failures:** retried by pg-boss with exponential backoff (5 attempts), then recorded as failed. Invalid push tokens are deleted.
 - In-app notifications never depend on email or push.
 - **Wrong settings:** the web server checks its environment variables when it starts and exits with a message that names the variable, never its value.

@@ -119,20 +119,26 @@ describe("email worker", () => {
     (["log", "info", "warn", "error"] as const).map((method) => vi.spyOn(console, method).mockImplementation(() => {}));
 
   // SMTP errors can quote the recipient and the message back.
-  const smtpError = (fields: { code: string; command: string; responseCode?: number }) =>
+  const smtpError = (fields: { code: string; command: string; responseCode?: number; response?: string }) =>
     Object.assign(new Error("550 secret.person@x.com rejected ?token=secret-token"), fields);
 
   it.each([
     { name: "a temporary refusal of the recipient", code: "EENVELOPE", command: "RCPT TO", responseCode: 451 },
+    ...[
+      { name: "a refusal to relay", response: "554 5.7.1 <secret.person@x.com>: Relay access denied" },
+      { name: "a missing login", response: "530 5.7.0 Authentication required" },
+      { name: "a refused sender address, reported for the recipient", response: "550 5.1.8 Sender address rejected" },
+      { name: "a permanent refusal without a reason code", response: "550 Rejected" },
+    ].map((c) => ({ ...c, code: "EENVELOPE", command: "RCPT TO", responseCode: Number(c.response.slice(0, 3)) })),
     { name: "a permanent refusal of the sender", code: "EENVELOPE", command: "MAIL FROM", responseCode: 550 },
     { name: "a refused login", code: "EAUTH", command: "AUTH PLAIN", responseCode: 535 },
     { name: "a lost connection", code: "ECONNECTION", command: "CONN", responseCode: undefined },
-  ])("leaves a job to be retried after $name and logs nothing private", async ({ code, command, responseCode }) => {
+  ])("leaves a job to be retried after $name and logs nothing private", async ({ code, command, responseCode, ...rest }) => {
     const logs = silenceLogs();
     await enqueueEmail(message());
     const { id } = await storedJob();
 
-    const send = () => Promise.reject(smtpError({ code, command, responseCode }));
+    const send = () => Promise.reject(smtpError({ code, command, responseCode, ...rest }));
     await startEmailWorker(await getBoss(), { send });
 
     await waitFor(async () => (await storedJob()).state === "retry");
@@ -141,12 +147,16 @@ describe("email worker", () => {
     ]);
   });
 
-  it("does not retry when the server refuses the recipient for good", async () => {
+  it.each([
+    "550 5.1.1 <secret.person@x.com>: User unknown",
+    "550-5.1.1 The email account does not exist.\n550 5.1.1 Check the address.",
+    "550 5.1.10 Recipient not found",
+  ])("does not retry when the server says that the address is bad: %j", async (response) => {
     const logs = silenceLogs();
     await enqueueEmail(message("invite"));
     const { id } = await storedJob();
 
-    const send = () => Promise.reject(smtpError({ code: "EENVELOPE", command: "RCPT TO", responseCode: 550 }));
+    const send = () => Promise.reject(smtpError({ code: "EENVELOPE", command: "RCPT TO", responseCode: 550, response }));
     await startEmailWorker(await getBoss(), { send });
 
     await waitFor(async () => (await storedJob()).state === "failed");
