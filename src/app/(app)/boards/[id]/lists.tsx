@@ -130,8 +130,12 @@ function AddList({ boardId, count, canManage }: AddListProps) {
 
   // A new list pushes the form to the right, maybe off the screen.
   // The braces matter: in new browsers it returns a promise, which an effect must not return.
+  const lastCount = useRef(count);
   useEffect(() => {
-    form.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (count >= lastCount.current) {
+      form.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    lastCount.current = count;
   }, [count, open]);
 
   useEffect(() => {
