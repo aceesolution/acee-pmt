@@ -461,6 +461,23 @@ Field `name`, on `POST /api/v1/teams` and `PATCH /api/v1/teams/{id}`. Tests are 
 | Path `id` is a UUID of an existing board | schema, service | `returns active lists and cards in order, and leaves archived ones out` | `answers an id that is not a UUID with 422`, `answers an unknown id with 404` |
 | `includeClosed`: "true" or "false"; closed boards are left out by default | schema | `leaves closed boards out unless asked` | `rejects an includeClosed value other than true or false` |
 
+### Board settings
+
+`PATCH /api/v1/boards/{id}` and `PUT`/`DELETE /api/v1/boards/{id}/star`. Tests are in `tests/integration/board-settings.test.ts`. The rules for `name`, `background` and the path `id` are those of "Boards".
+
+| Rule | Where enforced | Accepts (test) | Rejects (test) |
+|---|---|---|---|
+| A session is required, `id` is a UUID of an existing board | route wrapper, service | `renames it and returns the board` | `answers no session with 401`, `answers an id that is not a UUID with 422`, `answers an unknown id with 404`, for change, star and unstar |
+| Admins change every board, team leads their own team's | service (`assertCanOnTeam`) | `answers a admin with 200 on their own team and 200 on another`, `answers a team_lead with 200 on their own team and 403 on another` | the same test for member and front_desk: 403 |
+| Role, team and active state are read again when the change is written | service (`lockActor`) | | 403 (`is refused when the lead is demoted while the request is in flight`, `refuses to star when the person is deactivated while the request is in flight`, and the same for "unstar") |
+| At least one known field | schema | `changes the colour` | `rejects an empty body with 422`, `rejects only unknown fields with 422` |
+| `name`, `background`: as when creating | schema | `accepts a name of 60 characters and every colour` | `rejects a null name with 422`, `rejects a blank name with 422`, `rejects 61 characters with 422`, `rejects an unknown colour with 422`, `rejects a null colour with 422` |
+| `closed`: true or false | schema | `closes and reopens it` | `rejects a closed value that is text with 422`, `rejects a null closed value with 422` |
+| A closed board changes only when the same request reopens it | service (`assertOpen`) | `can be renamed and reopened in one request`, `keeps the first date when it is closed again` | 409 (`answers a new name with 409`, `answers a new colour with 409`, `answers a new name with closed: true with 409`) |
+| 403 comes before 409 | service | | `answers someone who may not change it with 403, not 409` |
+| A request that changes nothing writes nothing | service | `writes nothing when nothing changes` | |
+| Any role may star any board, also a closed one and also twice | permissions, service | `lets a … star and unstar a closed board of another team, also twice`, for each role | |
+
 ### First admin
 
 `pnpm create-admin --email <email> --name <name>`, run on the server. It writes to the database without the API, so it applies these rules itself; a run that breaks one exits with code 1 and creates no user. The account is an active admin with no team. Tests are in `tests/integration/create-admin.test.ts`, which runs the script as a child process.

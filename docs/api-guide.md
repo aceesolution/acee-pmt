@@ -271,6 +271,8 @@ Lengths count like Dart's `String.length`.
 | `GET /api/v1/boards` | signed in. `?includeClosed=true` adds closed ones |
 | `POST /api/v1/boards` | admin; a team lead for their own team |
 | `GET /api/v1/boards/{id}` | signed in, also for a closed board |
+| `PATCH /api/v1/boards/{id}` | admin; a team lead for their own team |
+| `PUT`, `DELETE /api/v1/boards/{id}/star` | signed in, also for a closed board |
 
 Lists return everything. There are no pages yet. Users, teams, projects and boards are sorted by name without regard to upper and lower case, projects by client name first.
 
@@ -279,7 +281,9 @@ Lists return everything. There are no pages yet. Users, teams, projects and boar
 - Everyone sees the boards of every team. Two boards can have the same name.
 - A new board has four lists: To Do, In Progress, Review and Done. One list has `isDone: true`. Use this field and not the name, because lists can be renamed.
 - `GET /api/v1/boards/{id}` answers `{ board, columns, cards }`. Archived lists and cards are left out. Both arrays are already in display order, so keep that order and group the cards by `columnId`.
-- `starred` is about the signed-in user only.
+- `starred` is about the signed-in user only. Starring twice, or removing a star that is not there, also answers 204.
+- `PATCH /api/v1/boards/{id}` takes `name`, `background` and `closed`. Send only what changes.
+- A closed board can be opened and starred, but a change to it answers 409. Reopen it with `closed: false`; other fields may be in the same request.
 
 The calls that change boards, lists and cards are being added during M2. Live events and push notifications come in M4.
 
