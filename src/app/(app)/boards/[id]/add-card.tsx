@@ -1,33 +1,23 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { isEscape } from "@/lib/focus";
-import type { useAction } from "../../use-action";
-import { changeBoard } from "./change-board";
-
-export type Adding = {
-  action: ReturnType<typeof useAction>;
-  /** The list that the last card was sent to: an error is about that one. */
-  columnId: string | null;
-  setColumnId: (id: string) => void;
-};
+import type { useCardDrafts } from "./use-card-drafts";
 
 type Props = {
-  boardId: string;
   column: { id: string; name: string };
-  adding: Adding;
-  /** Hidden and not removed, so that what was typed stays. */
+  adding: ReturnType<typeof useCardDrafts>;
+  /** Hidden and not removed, so that the focus does not jump to the title when it is shown again. */
   hidden: boolean;
   onAdded: () => void;
 };
 
 /** A button that turns into a form, which stays open for the next card. */
-export function AddCard({ boardId, column, adding, hidden, onAdded }: Props) {
-  const { run, pending, clearError } = adding.action;
-  const error = adding.columnId === column.id ? adding.action.error : null;
-  const [open, setOpen] = useState(false);
-  const [title, setTitle] = useState("");
+export function AddCard({ column, adding, hidden, onAdded }: Props) {
+  const draft = adding.drafts[column.id];
+  const open = draft !== undefined;
+  const sending = adding.sendingTo === column.id;
   const openButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
   const label = `Add a card to ${column.name}`;
@@ -39,30 +29,14 @@ export function AddCard({ boardId, column, adding, hidden, onAdded }: Props) {
   }, [open]);
 
   function close() {
-    if (pending) return;
-    if (error) clearError();
-    setTitle("");
+    if (sending) return;
     refocus.current = true;
-    setOpen(false);
-  }
-
-  function add() {
-    if (pending) return;
-    adding.setColumnId(column.id);
-    void run(
-      async () => {
-        await changeBoard(boardId, `/columns/${column.id}/cards`, { method: "POST", body: { title } });
-        // The next title may already be there.
-        setTitle((current) => (current === title ? "" : current));
-      },
-      `Card ${title.trim()} added to ${column.name}`,
-      onAdded,
-    );
+    adding.close(column.id);
   }
 
   return (
     <div hidden={hidden} className="min-h-0 overflow-y-auto px-2 pbe-2">
-      {open ? (
+      {draft ? (
         <form
           aria-label={label}
           method="post"
@@ -72,7 +46,7 @@ export function AddCard({ boardId, column, adding, hidden, onAdded }: Props) {
           }}
           onSubmit={(event) => {
             event.preventDefault();
-            add();
+            adding.send(column, onAdded);
           }}
         >
           <Field
@@ -81,15 +55,15 @@ export function AddCard({ boardId, column, adding, hidden, onAdded }: Props) {
             required
             autoFocus
             autoComplete="off"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
+            value={draft.title}
+            onChange={(e) => adding.setTitle(column.id, e.target.value)}
           />
-          <ErrorText>{error}</ErrorText>
+          <ErrorText>{draft.error}</ErrorText>
           <div className="flex flex-wrap gap-2">
-            <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
+            <button type="submit" aria-disabled={adding.pending} aria-busy={sending} className={buttonClass}>
               Add card
             </button>
-            <button type="button" aria-disabled={pending} className={`${secondaryButtonClass} min-h-11`} onClick={close}>
+            <button type="button" aria-disabled={sending} className={`${secondaryButtonClass} min-h-11`} onClick={close}>
               Cancel
             </button>
           </div>
@@ -100,7 +74,7 @@ export function AddCard({ boardId, column, adding, hidden, onAdded }: Props) {
           type="button"
           aria-label={label}
           className={`${secondaryButtonClass} w-full border-transparent bg-transparent`}
-          onClick={() => setOpen(true)}
+          onClick={() => adding.open(column)}
         >
           Add a card
         </button>

@@ -5,8 +5,9 @@ import { secondaryButtonClass } from "@/components/ui";
 import { useCollapsedList } from "@/lib/collapsed-list";
 import { focusIsLost } from "@/lib/focus";
 import type { useAction } from "../../use-action";
-import { AddCard, type Adding } from "./add-card";
+import { AddCard } from "./add-card";
 import { ListSettings } from "./list-settings";
+import type { useCardDrafts } from "./use-card-drafts";
 
 export type Column = { id: string; name: string; isDone: boolean; wipLimit: number | null };
 export type Card = { id: string; columnId: string; title: string };
@@ -17,7 +18,7 @@ type Props = {
   cards: Card[];
   canManage: boolean;
   /** Missing for someone who may not add cards. */
-  adding: Adding | null;
+  adding: ReturnType<typeof useCardDrafts> | null;
   settings: ReturnType<typeof useAction>;
   editing: boolean;
   /** A change is being sent, or another list has its settings open and may hold unsaved text. */
@@ -31,6 +32,8 @@ export function List({ boardId, column, cards, canManage, adding, settings, edit
   const [isCollapsed, setCollapsed] = useCollapsedList(column.id);
   // Collapsing would throw away what was typed in the settings.
   const collapsed = isCollapsed && !editing;
+  // Hiding the form now would hide the reason if the card is refused.
+  const sendingCard = adding?.sendingTo === column.id;
   const collapseButton = useRef<HTMLButtonElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
@@ -70,9 +73,9 @@ export function List({ boardId, column, cards, canManage, adding, settings, edit
           aria-label={`Cards in ${column.name}`}
           aria-expanded={!collapsed}
           className={iconButton}
-          aria-disabled={editing}
+          aria-disabled={editing || sendingCard}
           onClick={() => {
-            if (!editing) setCollapsed(!collapsed);
+            if (!editing && !sendingCard) setCollapsed(!collapsed);
           }}
         >
           <svg viewBox="0 0 20 20" className={`size-4 ${collapsed ? "-rotate-90" : ""}`} aria-hidden="true">
@@ -100,9 +103,9 @@ export function List({ boardId, column, cards, canManage, adding, settings, edit
             aria-label={`Settings for ${column.name}`}
             aria-expanded={editing}
             className={iconButton}
-            aria-disabled={locked}
+            aria-disabled={locked || sendingCard}
             onClick={() => {
-              if (locked) return;
+              if (locked || sendingCard) return;
               if (editing) closeSettings();
               else onEdit(true);
             }}
@@ -138,7 +141,6 @@ export function List({ boardId, column, cards, canManage, adding, settings, edit
         ))}
       {adding && (
         <AddCard
-          boardId={boardId}
           column={column}
           adding={adding}
           hidden={collapsed || editing}

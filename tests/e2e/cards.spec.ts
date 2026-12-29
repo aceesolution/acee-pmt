@@ -121,3 +121,61 @@ test("adding a card to a list that someone just archived says why it failed", as
   await page.getByRole("button", { name: "Dismiss" }).click();
   await expect(formError(page)).toHaveCount(0);
 });
+
+test("a list cannot be collapsed while its card is being sent, so a failure is seen", async ({ page }) => {
+  await newBoard(page);
+  await addTo(page, "To Do").click();
+  let fail = () => {};
+  const held = new Promise<void>((resolve) => (fail = resolve));
+  await page.route("**/api/v1/columns/*/cards", async (route) => {
+    await held;
+    await route.abort();
+  });
+  await titleIn(page, "To Do").fill("Not saved");
+  await titleIn(page, "To Do").press("Enter");
+  const collapse = page.getByRole("button", { name: "Cards in To Do" });
+  await expect(collapse).toHaveAttribute("aria-disabled", "true");
+  await expect(page.getByRole("button", { name: "Settings for To Do" })).toHaveAttribute("aria-disabled", "true");
+  await collapse.click({ force: true });
+  fail();
+  await expect(region(page, "To Do").getByRole("alert")).toBeVisible();
+  await expect(collapse).toHaveAttribute("aria-disabled", "false");
+});
+
+test("adding a card to one list keeps the warning of another", async ({ page }) => {
+  await newBoard(page);
+  await addTo(page, "To Do").click();
+  await page.route("**/api/v1/columns/*/cards", (route) => route.abort(), { times: 1 });
+  await titleIn(page, "To Do").fill("Maybe saved");
+  await titleIn(page, "To Do").press("Enter");
+  await expect(region(page, "To Do").getByRole("alert")).toContainText("may have been saved");
+  await addTo(page, "Review").click();
+  await titleIn(page, "Review").fill("Another");
+  await titleIn(page, "Review").press("Enter");
+  await expect(region(page, "Review").getByRole("listitem")).toHaveText(["Another"]);
+  await expect(region(page, "To Do").getByRole("alert")).toContainText("may have been saved");
+});
+
+test("a title typed in a list that goes away is shown, and gets the focus", async ({ page }) => {
+  await newBoard(page);
+  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
+  const { id } = columns.find((column: { name: string }) => column.name === "Review");
+  let send = () => {};
+  const held = new Promise<void>((resolve) => (send = resolve));
+  await page.route("**/api/v1/columns/*/cards", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await addTo(page, "Review").click();
+  await addTo(page, "To Do").click();
+  await titleIn(page, "To Do").fill("Refreshes the page");
+  await titleIn(page, "To Do").press("Enter");
+  await titleIn(page, "Review").fill("A long title");
+  expect((await page.request.patch(`/api/v1/columns/${id}`, { data: { archived: true } })).ok()).toBe(true);
+  send();
+  await expect(region(page, "Review")).toHaveCount(0);
+  await expect(formError(page)).toHaveText("You can no longer add cards to Review.");
+  await expect(page.getByText("Card title: A long title")).toBeInViewport();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Dismiss" })).toBeFocused();
+});

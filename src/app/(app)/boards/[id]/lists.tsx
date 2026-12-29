@@ -6,6 +6,7 @@ import { focusIsLost, isEscape } from "@/lib/focus";
 import { useAction } from "../../use-action";
 import { changeBoard } from "./change-board";
 import { type Card, type Column, List } from "./list";
+import { useCardDrafts } from "./use-card-drafts";
 
 type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boolean; canAdd: boolean };
 
@@ -16,11 +17,7 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
   const [timesLost, setTimesLost] = useState(0);
   const scroller = useRef<HTMLDivElement>(null);
 
-  // Kept here for the same reason: the list that a card was sent to can go away.
-  const addCard = useAction();
-  const [addedTo, setAddedTo] = useState<string | null>(null);
-  const hasForm = addedTo === null || (canAdd && columns.some((column) => column.id === addedTo));
-  const notAdded = useLeftOver(hasForm, addCard);
+  const adding = useCardDrafts(boardId, columns, canAdd);
 
   const editable = canManage && columns.some((column) => column.id === editing);
   const { error, pending } = settings;
@@ -37,10 +34,11 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
 
   useClearOnReturn(canManage, settings.clearError);
 
-  // The settings took the focus with them.
+  // The settings, or an empty card form, took the focus with them.
+  const formsLost = timesLost + adding.timesLost;
   useEffect(() => {
-    if (timesLost > 0 && focusIsLost()) scroller.current?.focus();
-  }, [timesLost]);
+    if (formsLost > 0 && focusIsLost()) scroller.current?.focus();
+  }, [formsLost]);
 
   return (
     <div
@@ -53,7 +51,14 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
       className="relative flex min-h-64 flex-1 items-start gap-3 overflow-x-auto overscroll-x-contain px-4 pbe-4 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink sm:px-6"
     >
       {editing === null && error && <Refused error={error} onDismiss={settings.clearError} />}
-      {notAdded && <Refused error={notAdded} onDismiss={addCard.clearError} />}
+      {adding.lost.map(({ id, list, title, error }) => (
+        <Refused
+          key={id}
+          error={error ?? `You can no longer add cards to ${list}.`}
+          title={title}
+          onDismiss={() => adding.close(id)}
+        />
+      ))}
       {columns.map((column) => (
         <List
           key={column.id}
@@ -61,7 +66,7 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
           column={column}
           cards={cards.filter((card) => card.columnId === column.id)}
           canManage={canManage}
-          adding={canAdd ? { action: addCard, columnId: addedTo, setColumnId: setAddedTo } : null}
+          adding={canAdd ? adding : null}
           settings={settings}
           editing={editing === column.id}
           locked={pending || (editing !== null && editing !== column.id)}
@@ -84,21 +89,10 @@ function useClearOnReturn(canManage: boolean, clearError: () => void) {
   if (canManage) clearError();
 }
 
-/** The reason that a change failed, once the form that sent it is gone. */
-function useLeftOver(hasForm: boolean, { error, pending, clearError }: ReturnType<typeof useAction>) {
-  const [before, setBefore] = useState({ hasForm, pending });
-  if (hasForm !== before.hasForm || pending !== before.pending) {
-    setBefore({ hasForm, pending });
-    // The form is back, or it went away later on, for another reason.
-    if (hasForm ? !before.hasForm : before.hasForm && !pending && !before.pending) clearError();
-  }
-  return hasForm ? null : error;
-}
-
-type RefusedProps = { error: string; onDismiss: () => void };
+type RefusedProps = { error: string; title?: string; onDismiss: () => void };
 
 /** Why a change failed, once the form that sent it is gone. It can come late, and be off the screen. */
-function Refused({ error, onDismiss }: RefusedProps) {
+function Refused({ error, title, onDismiss }: RefusedProps) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (focusIsLost()) ref.current?.focus();
@@ -108,6 +102,7 @@ function Refused({ error, onDismiss }: RefusedProps) {
   return (
     <div ref={ref} tabIndex={-1} className="w-[min(18rem,82vw)] shrink-0 space-y-2 rounded-lg">
       <ErrorText>{error}</ErrorText>
+      {title && <p className="rounded-lg bg-card px-3 py-2 text-sm wrap-anywhere">Card title: {title}</p>}
       <button
         type="button"
         className={secondaryButtonClass}
