@@ -34,8 +34,18 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
 
   // The settings took the focus with them.
   useEffect(() => {
-    if (timesLost > 0 && focusIsLost()) (refused.current ?? scroller.current)?.focus();
+    if (timesLost > 0 && focusIsLost()) scroller.current?.focus();
   }, [timesLost]);
+
+  // The reason can come later than that, and is at the start of the lists, maybe off the screen.
+  const reason = editing === null && error;
+  useEffect(() => {
+    if (!reason) return;
+    if (focusIsLost()) refused.current?.focus();
+    else if (!scroller.current?.contains(document.activeElement)) {
+      refused.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [reason]);
 
   return (
     <div
@@ -47,7 +57,7 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
       // Relative, so that the visually hidden text inside scrolls with it and does not widen the page.
       className="relative flex min-h-64 flex-1 items-start gap-3 overflow-x-auto overscroll-x-contain px-4 pbe-4 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink sm:px-6"
     >
-      {editing === null && error && <Refused ref={refused} error={error} onDismiss={settings.clearError} />}
+      {reason && <Refused ref={refused} error={reason} onDismiss={settings.clearError} />}
       {columns.map((column) => (
         <List
           key={column.id}

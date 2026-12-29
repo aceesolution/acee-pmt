@@ -17,11 +17,11 @@ async function addCards(page: Page, list: string, count: number) {
   await page.reload();
 }
 
-/** Someone else renames a list: the page does not show it yet. */
-async function renameList(page: Page, from: string, to: string) {
+/** Someone else changes a list: the page does not show it yet. */
+async function changeList(page: Page, name: string, data: object) {
   const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
-  const { id } = columns.find((column: { name: string }) => column.name === from);
-  expect((await page.request.patch(`/api/v1/columns/${id}`, { data: { name: to } })).ok()).toBe(true);
+  const { id } = columns.find((column: { name: string }) => column.name === name);
+  expect((await page.request.patch(`/api/v1/columns/${id}`, { data })).ok()).toBe(true);
 }
 
 /** A new board of a new team lead, with the settings of one of its lists open. */
@@ -249,17 +249,9 @@ test("a list that was added without an answer shows on the board", async ({ page
 });
 
 test("settings of a list that someone just archived, or on a closed board, say why they failed", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
+  await openSettings(page, "Review");
   const board = `/api/v1${new URL(page.url()).pathname}`;
-  const { columns } = await (await page.request.get(board)).json();
-  const change = async (path: string, data: object) =>
-    expect((await page.request.patch(path, { data })).ok()).toBe(true);
-
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
-  const review = columns.find((column: { name: string }) => column.name === "Review");
-  await change(`/api/v1/columns/${review.id}`, { archived: true });
+  await changeList(page, "Review", { archived: true });
   await page.getByRole("button", { name: "Make this the Done list" }).click();
   await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Done"]);
   await expect(formError(page)).toContainText("archived");
@@ -268,7 +260,7 @@ test("settings of a list that someone just archived, or on a closed board, say w
   await settingsOf(page, "To Do").click();
   await expect(formError(page)).toHaveCount(0);
   await page.getByLabel("List name").fill("Next");
-  await change(board, { closed: true });
+  expect((await page.request.patch(board, { data: { closed: true } })).ok()).toBe(true);
   await page.getByRole("button", { name: "Save" }).click();
   await expect(page.getByLabel("List name")).toHaveCount(0);
   await expect(formError(page)).toContainText("This board is closed");
@@ -348,34 +340,32 @@ test("closing the board while a list's settings are open leaves the focus on Reo
   await expect(formError(page)).toHaveCount(0);
 });
 
-test("saving a list that someone just archived says where it went", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
-  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
-  const review = columns.find((column: { name: string }) => column.name === "Review");
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
+for (const focused of ["Star this board", "Lists"]) 
+  test(`saving a list that someone just archived says where it went, from ${focused}`, async ({ page }) => {
+  await openSettings(page, "Review");
   await page.getByLabel("List name").fill("Checking");
-  expect((await page.request.patch(`/api/v1/columns/${review.id}`, { data: { archived: true } })).ok()).toBe(true);
+  await changeList(page, "Review", { archived: true });
   // On a phone the reason is off the screen at first. Safari focuses the lists, not the clicked button.
   await page.setViewportSize({ width: 375, height: 667 });
   await page.route("**/api/v1/columns/*", async (route) => {
-    await page.getByRole("group", { name: "Lists" }).focus();
+    // Another change shows that the list is gone before this one is answered.
+    await page.getByRole("button", { name: "Star" }).click();
+    await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Done"]);
+    const lists = page.getByRole("group", { name: "Lists" });
+    if (focused === "Lists") await lists.focus();
+    await lists.evaluate((strip) => strip.scrollTo({ left: strip.scrollWidth, behavior: "instant" }));
     await route.continue();
   });
   await page.getByRole("button", { name: "Save" }).click();
   await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Done"]);
   await expect(formError(page)).toHaveText("Your change was saved, but this list is archived now.");
   await expect(formError(page)).toBeInViewport();
-  await expect(page.locator(":focus")).toContainText("archived");
+  if (focused === "Lists") await expect(page.locator(":focus")).toContainText("archived");
 });
 
 test("the old list name can be saved again after an answer got lost", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
+  await openSettings(page, "Review");
   const board = `/api/v1${new URL(page.url()).pathname}`;
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
   const name = page.getByLabel("List name");
   await page.route("**/api/v1/columns/*", async (route) => {
     await route.fetch();
@@ -388,11 +378,11 @@ test("the old list name can be saved again after an answer got lost", async ({ p
   // The change was saved after all, and the board shows it.
   await expect(settingsOf(page, "Checking")).toBeVisible();
   // So it is not a change any more, and someone else's new name replaces it. Nor is a space at the end.
-  await renameList(page, "Checking", "QA");
+  await changeList(page, "Checking", { name: "QA" });
   await page.getByRole("button", { name: "Star" }).click();
   await expect(name).toHaveValue("QA");
   await name.fill("QA ");
-  await renameList(page, "QA", "Testing");
+  await changeList(page, "QA", { name: "Testing" });
   await page.getByRole("button", { name: "Star" }).click();
   await expect(name).toHaveValue("Testing");
 
@@ -429,16 +419,13 @@ test("Escape that only cancels a suggestion while typing keeps list settings ope
 });
 
 test("while list settings are being saved they are locked, and another form can be used", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
+  await openSettings(page, "Review");
   let answer = () => {};
   const held = new Promise<void>((resolve) => (answer = resolve));
   await page.route("**/api/v1/columns/*", async (route) => {
     await held;
     await route.continue();
   });
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
   await page.getByLabel("Card limit").fill("5");
   await page.getByLabel("Card limit").press("Enter");
   await expect(page.getByLabel("List name")).not.toBeEditable();
@@ -456,8 +443,6 @@ test("a name that was refused and put back does not undo someone else's new name
   await logInAs(page, await createMember("team_lead"));
   await createBoard(page, uniqueName());
   await addCards(page, "Review", 1);
-  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
-  const review = columns.find((column: { name: string }) => column.name === "Review");
   await hydrated(settingsOf(page, "Review"));
   await settingsOf(page, "Review").click();
   const name = page.getByLabel("List name");
@@ -465,7 +450,7 @@ test("a name that was refused and put back does not undo someone else's new name
   await page.getByRole("button", { name: "Archive list" }).click();
   await expect(formError(page)).toContainText("still has cards");
 
-  expect((await page.request.patch(`/api/v1/columns/${review.id}`, { data: { name: "QA" } })).ok()).toBe(true);
+  await changeList(page, "Review", { name: "QA" });
   await name.fill("Review");
   await page.getByLabel("Card limit").fill("5");
   await page.getByRole("button", { name: "Save" }).click();
@@ -473,13 +458,9 @@ test("a name that was refused and put back does not undo someone else's new name
 });
 
 test("open list settings follow someone else's change to a field that was not touched", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
-  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
-  await hydrated(settingsOf(page, "To Do"));
-  await settingsOf(page, "To Do").click();
+  await openSettings(page, "To Do");
   await page.getByLabel("List name").fill("Next");
-  expect((await page.request.patch(`/api/v1/columns/${columns[0].id}`, { data: { wipLimit: 7 } })).ok()).toBe(true);
+  await changeList(page, "To Do", { wipLimit: 7 });
   await page.getByRole("button", { name: "Make this the Done list" }).click();
   await expect(page.getByLabel("Card limit")).toHaveValue("7");
   await expect(page.getByLabel("List name")).toHaveValue("Next");
