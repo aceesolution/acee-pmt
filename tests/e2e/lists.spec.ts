@@ -328,10 +328,17 @@ test("the reason a list change failed goes away when it is dismissed or the boar
 
 test("closing the board while a list's settings are open leaves the focus on Reopen board", async ({ page }) => {
   await openSettings(page, "Review");
+  await addCards(page, "Review", 1);
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  await page.getByRole("button", { name: "Archive list" }).click();
+  await expect(formError(page)).toContainText("still has cards");
   await page.getByRole("button", { name: "Board settings" }).click();
   await page.getByRole("button", { name: "Close board" }).click();
   await expect(page.getByLabel("Card limit")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Reopen board" })).toBeFocused();
+  // It was about the settings that are gone now, not about closing the board.
+  await expect(formError(page)).toHaveCount(0);
 });
 
 test("saving a list that someone just archived says where it went", async ({ page }) => {

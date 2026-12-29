@@ -18,11 +18,15 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
   const refused = useRef<HTMLDivElement>(null);
 
   const editable = canManage && columns.some((column) => column.id === editing);
-  const { error } = settings;
+  const { error, pending } = settings;
+  const [wasPending, setWasPending] = useState(pending);
+  if (pending !== wasPending) setWasPending(pending);
 
   // The list was archived, here or by someone else, or this person may not change it any more.
   if (editing !== null && !editable) {
     setEditing(null);
+    // Only a change that ends right now can have failed for this reason; an older error is about something else.
+    if (!pending && !wasPending) settings.clearError();
     setTimesLost(timesLost + 1);
   }
 
@@ -53,7 +57,7 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
           canManage={canManage}
           settings={settings}
           editing={editing === column.id}
-          locked={settings.pending || (editing !== null && editing !== column.id)}
+          locked={pending || (editing !== null && editing !== column.id)}
           onEdit={(open) => {
             settings.clearError();
             setEditing(open ? column.id : null);
