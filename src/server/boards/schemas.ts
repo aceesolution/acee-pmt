@@ -57,3 +57,12 @@ export const createBoardBody = z
     background: z.enum(boardBackgrounds).default("green"),
   })
   .openapi("CreateBoard");
+
+export const updateBoardBody = z
+  .object({
+    name: singleLineName(60).optional(),
+    background: z.enum(boardBackgrounds).optional(),
+    closed: z.boolean().optional(),
+  })
+  .refine((v) => Object.keys(v).length > 0, "Send at least one field")
+  .openapi("UpdateBoard");

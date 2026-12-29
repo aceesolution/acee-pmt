@@ -4,11 +4,12 @@ import { byName } from "@/db/by-name";
 import { db } from "@/db/client";
 import { boardStars, boards, cards, columns } from "@/db/schema";
 import type { BoardBackground } from "@/lib/board-backgrounds";
-import { recordActivity } from "@/server/activity/service";
+import { type ActivityType, recordActivity } from "@/server/activity/service";
 import { lockActor } from "@/server/auth/lock-actor";
 import { ApiError } from "@/server/http/errors";
-import { type Actor, assertCanOnTeam } from "@/server/permissions/permissions";
+import { type Actor, assertCan, assertCanOnTeam } from "@/server/permissions/permissions";
 import { assertTeamExists } from "@/server/teams/service";
+import { assertOpen, lockBoard } from "./lock-board";
 
 const boardColumns = {
   id: boards.id,
@@ -114,5 +115,58 @@ export async function createBoard(
       data: { name: board.name },
     });
     return { ...board, starred: false };
+  });
+}
+
+export async function updateBoard(
+  { id: actorId }: Actor,
+  id: string,
+  input: { name?: string; background?: BoardBackground; closed?: boolean },
+) {
+  return db.transaction(async (tx) => {
+    const actor = await lockActor(tx, actorId);
+    const board = await lockBoard(tx, id);
+    assertCanOnTeam(actor, "boards.manage", board.teamId);
+
+    const changes: Partial<typeof boards.$inferInsert> = {};
+    const events: { type: ActivityType; data?: Record<string, unknown> }[] = [];
+    if (input.name !== undefined && input.name !== board.name) {
+      changes.name = input.name;
+      events.push({ type: "board.renamed", data: { from: board.name, to: input.name } });
+    }
+    if (input.background !== undefined && input.background !== board.background) {
+      changes.background = input.background;
+      events.push({ type: "board.background_changed", data: { from: board.background, to: input.background } });
+    }
+    // Closing a closed board is no change, so it keeps its first date.
+    if (input.closed !== undefined && input.closed !== (board.closedAt !== null)) {
+      changes.closedAt = input.closed ? new Date() : null;
+      events.push({ type: input.closed ? "board.closed" : "board.reopened" });
+    }
+
+    if (events.length > 0) {
+      if (input.closed !== false) assertOpen(board);
+      await tx.update(boards).set(changes).where(eq(boards.id, id));
+      for (const event of events) await recordActivity(tx, { boardId: id, actorId: actor.id, ...event });
+    }
+    const [updated] = await tx
+      .select(boardWithStar)
+      .from(boards)
+      .leftJoin(boardStars, starOf(actor))
+      .where(eq(boards.id, id));
+    return updated;
+  });
+}
+
+/** Stars are personal: they need no board lock, write no activity and also work on a closed board. */
+export async function setBoardStar({ id: actorId }: Actor, boardId: string, starred: boolean): Promise<void> {
+  await db.transaction(async (tx) => {
+    const actor = await lockActor(tx, actorId);
+    assertCan(actor, "boards.view");
+    const [board] = await tx.select({ id: boards.id }).from(boards).where(eq(boards.id, boardId));
+    if (!board) throw new ApiError("NOT_FOUND", "Board not found");
+
+    if (starred) await tx.insert(boardStars).values({ userId: actor.id, boardId }).onConflictDoNothing();
+    else await tx.delete(boardStars).where(and(eq(boardStars.userId, actor.id), eq(boardStars.boardId, boardId)));
   });
 }

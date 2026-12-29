@@ -1,7 +1,12 @@
 import type { Tx } from "@/db/client";
 import { activity } from "@/db/schema";
 
-export type ActivityType = "board.created";
+export type ActivityType =
+  | "board.created"
+  | "board.renamed"
+  | "board.background_changed"
+  | "board.closed"
+  | "board.reopened";
 
 /** Call it in the transaction of the change, so that neither is stored without the other. */
 export async function recordActivity(

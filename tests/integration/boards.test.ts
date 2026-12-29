@@ -6,7 +6,7 @@ import { db } from "@/db/client";
 import { activity, boards, boardStars, cards, columns, user } from "@/db/schema";
 import { boardBackgrounds } from "@/lib/board-backgrounds";
 import { roles } from "@/lib/roles";
-import { insertTeam, waitForBlocked } from "./helpers/db";
+import { insertBoard, insertTeam, waitForBlocked } from "./helpers/db";
 import { call } from "./helpers/http";
 import { createUser, loginAs } from "./helpers/users";
 
@@ -22,12 +22,6 @@ async function setup() {
   const admin = await loginAs("admin");
   const team = await insertTeam("Development");
   return { admin, team };
-}
-
-/** A board written straight to the database, without lists. */
-async function insertBoard(teamId: string, createdBy: string, values: Partial<typeof boards.$inferInsert> = {}) {
-  const [board] = await db.insert(boards).values({ name: "Website", ...values, teamId, createdBy }).returning();
-  return board;
 }
 
 async function expectNothingStored() {
