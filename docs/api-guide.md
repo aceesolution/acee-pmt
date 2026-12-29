@@ -275,6 +275,8 @@ Lengths count like Dart's `String.length`.
 | `PUT`, `DELETE /api/v1/boards/{id}/star` | signed in, also for a closed board |
 | `POST /api/v1/boards/{id}/columns` | admin; a team lead for their own team |
 | `PATCH /api/v1/columns/{id}` | admin; a team lead for their own team |
+| `PATCH /api/v1/columns/{id}/move` | admin; a team lead for their own team |
+| `POST /api/v1/columns/{id}/make-done` | admin; a team lead for their own team |
 
 Lists return everything. There are no pages yet. Users, teams, projects and boards are sorted by name without regard to upper and lower case, projects by client name first.
 
@@ -292,8 +294,10 @@ Lists return everything. There are no pages yet. Users, teams, projects and boar
 - The API calls a list a `column`. A new or restored list goes to the end of the board.
 - `PATCH /api/v1/columns/{id}` takes `name`, `wipLimit` and `archived`. `wipLimit` is 1 to 999, or null for no limit. The API lets a list go over its limit, so only show a warning.
 - Archiving answers 409 for the Done list and for a list that still has active cards. Show the message from the answer.
+- To move a list, send `afterColumnId`: the list it comes after, or null for the first place.
+- `POST /api/v1/columns/{id}/make-done` moves the Done marker to this list. Its cards get a `completedAt` date and the cards of the old Done list lose theirs, without a new `version`. Load the board again afterwards.
 
-The other calls that change lists and cards are being added during M2. Live events and push notifications come in M4.
+The calls that change cards are being added during M2. Live events and push notifications come in M4.
 
 ## Asking for API changes
 

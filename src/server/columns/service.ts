@@ -1,4 +1,4 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, ne } from "drizzle-orm";
 import { db, type Tx } from "@/db/client";
 import { cards, columns } from "@/db/schema";
 import { type ActivityType, recordActivity } from "@/server/activity/service";
@@ -26,18 +26,33 @@ async function lockColumn(tx: Tx, id: string) {
   return { board, column };
 }
 
-/** The key for a list placed after the board's last active one. Needs the board lock. */
-async function lastPosition(tx: Tx, boardId: string): Promise<string> {
-  const active = await tx
+type Place = NonNullable<ReturnType<typeof placeAfter>>;
+
+/** The board's active lists in order. Needs the board lock to stay true. */
+async function activeLists(tx: Tx, boardId: string) {
+  return tx
     .select({ id: columns.id, position: columns.position })
     .from(columns)
     .where(and(eq(columns.boardId, boardId), isNull(columns.archivedAt)))
     .orderBy(columns.position, columns.id);
-  const { position, renumbered } = placeAfter(active, active.at(-1)?.id ?? null)!;
+}
+
+/** Stores the new keys of the other lists, if any, and returns the key for the list being placed. */
+async function takePlace(tx: Tx, { position, renumbered }: Place): Promise<string> {
   for (const item of renumbered) {
     await tx.update(columns).set({ position: item.position }).where(eq(columns.id, item.id));
   }
   return position;
+}
+
+/** The key for a list placed after the board's last active one. */
+async function lastPosition(tx: Tx, boardId: string): Promise<string> {
+  const active = await activeLists(tx, boardId);
+  return takePlace(tx, placeAfter(active, active.at(-1)?.id ?? null)!);
+}
+
+function assertActive(column: { archivedAt: Date | null }): void {
+  if (column.archivedAt) throw new ApiError("CONFLICT", "This list is archived. Restore it first.");
 }
 
 async function assertCanArchive(tx: Tx, column: { id: string; isDone: boolean }): Promise<void> {
@@ -107,5 +122,69 @@ export async function updateColumn(
     }
     const [updated] = await tx.select(columnColumns).from(columns).where(eq(columns.id, id));
     return updated;
+  });
+}
+
+export async function moveColumn({ id: actorId }: Actor, id: string, afterColumnId: string | null) {
+  return db.transaction(async (tx) => {
+    const actor = await lockActor(tx, actorId);
+    const { board, column } = await lockColumn(tx, id);
+    assertCanOnTeam(actor, "lists.manage", board.teamId);
+    assertOpen(board);
+    assertActive(column);
+
+    const active = await activeLists(tx, board.id);
+    const index = active.findIndex((item) => item.id === id);
+    const place = placeAfter(active.toSpliced(index, 1), afterColumnId);
+    if (!place) {
+      throw new ApiError("VALIDATION_FAILED", "Some fields are invalid", {
+        issues: [{ path: "afterColumnId", message: "Choose another active list of this board" }],
+      });
+    }
+
+    if ((active[index - 1]?.id ?? null) !== afterColumnId) {
+      const position = await takePlace(tx, place);
+      await tx.update(columns).set({ position }).where(eq(columns.id, id));
+      await recordActivity(tx, {
+        boardId: board.id,
+        actorId: actor.id,
+        type: "column.moved",
+        data: { columnId: id, name: column.name },
+      });
+    }
+    const [moved] = await tx.select(columnColumns).from(columns).where(eq(columns.id, id));
+    return moved;
+  });
+}
+
+/** Moves the board's Done marker to this list. A card is completed exactly while its list is the Done list. */
+export async function makeColumnDone({ id: actorId }: Actor, id: string) {
+  return db.transaction(async (tx) => {
+    const actor = await lockActor(tx, actorId);
+    const { board, column } = await lockColumn(tx, id);
+    assertCanOnTeam(actor, "lists.manage", board.teamId);
+    assertOpen(board);
+    assertActive(column);
+
+    if (!column.isDone) {
+      // The old marker goes first: the database allows one Done list per board.
+      const [old] = await tx
+        .update(columns)
+        .set({ isDone: false })
+        .where(and(eq(columns.boardId, board.id), eq(columns.isDone, true), ne(columns.id, id)))
+        .returning({ id: columns.id, name: columns.name });
+      await tx.update(columns).set({ isDone: true }).where(eq(columns.id, id));
+      // Archived cards too, so that a restored card is right. The version stays: nobody edited the cards.
+      if (old) await tx.update(cards).set({ completedAt: null }).where(eq(cards.columnId, old.id));
+      await tx.update(cards).set({ completedAt: new Date() }).where(eq(cards.columnId, id));
+      await recordActivity(tx, {
+        boardId: board.id,
+        actorId: actor.id,
+        type: "column.made_done",
+        data: { columnId: id, name: column.name, fromColumnId: old?.id ?? null, from: old?.name ?? null },
+      });
+    }
+    const [marked] = await tx.select(columnColumns).from(columns).where(eq(columns.id, id));
+    return marked;
   });
 }

@@ -14,3 +14,9 @@ export const updateColumnBody = z
   })
   .refine((v) => Object.keys(v).length > 0, "Send at least one field")
   .openapi("UpdateColumn");
+
+export const moveColumnBody = z
+  .object({
+    afterColumnId: idSchema.nullable().openapi({ description: "The list it comes after; null puts it first" }),
+  })
+  .openapi("MoveColumn");

@@ -12,7 +12,9 @@ export type ActivityType =
   | "column.renamed"
   | "column.limit_changed"
   | "column.archived"
-  | "column.restored";
+  | "column.restored"
+  | "column.moved"
+  | "column.made_done";
 
 /** Call it in the transaction of the change, so that neither is stored without the other. */
 export async function recordActivity(
