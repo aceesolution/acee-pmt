@@ -17,7 +17,8 @@ export type ActivityType =
   | "column.made_done"
   | "card.created"
   | "card.renamed"
-  | "card.project_changed";
+  | "card.project_changed"
+  | "card.moved";
 
 /** Call it in the transaction of the change, so that neither is stored without the other. */
 export async function recordActivity(

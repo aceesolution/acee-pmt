@@ -538,6 +538,25 @@ An archived list can still be renamed and given a limit.
 | A new card goes to the bottom, and no two cards share a place | service (`lastPosition`, `lockBoard`) | `gives two cards created at once different places`, `keeps the order when the keys have grown too long` | |
 | A request that changes nothing writes nothing | service | `writes nothing when nothing changes, also when the project was archived since` | |
 
+### Moving cards
+
+`PATCH /api/v1/cards/{id}/move`. Tests are in `tests/integration/card-move.test.ts`.
+
+| Rule | Where enforced | Accepts (test) | Rejects (test) |
+|---|---|---|---|
+| A session is required, `id` is a UUID of an existing card | route wrapper, service | `moves it within its list, adds one to the version and records it` | `answers no session with 401`, `answers an id that is not a UUID with 422`, `answers an unknown id with 404` |
+| Admins move cards on every board, leads and members on their own team's | service (`assertCanOnTeam`) | `answers a … on their own team and … on another`, for each role | the same test: 403 |
+| Role, team and active state are read again when the change is written | service (`lockActor`) | | `is refused when the member changes team while the request is in flight` |
+| A closed board's cards do not move; 403 comes before 409 | service (`assertOpen`) | | `answers 409 on a closed board, but 403 to someone who may not change it` |
+| An archived card is not moved | service (`assertNotArchived`) | | `answers 409 for an archived card` |
+| `version`, `columnId` and `afterCardId` are required; `afterCardId` may be null for the top | schema | `moves it to the top and to the bottom` | `rejects a missing or wrong … with 422`, for each |
+| `version` is the current one, checked before the place | service (`assertCurrent`) | `accepts one of two moves of the same card at once` | `answers a stale version with 409 and the current card, before it checks the place` |
+| `columnId` is an active list of the same board | service | `moves it into an empty list` | `rejects a list that is not an active list of the board with 422` |
+| `afterCardId` is another active card of that list | service (`placeAfter`) | `moves it to the top and to the bottom` | `rejects a place that is not another active card of the list with 422` |
+| A card is completed while it is in the Done list | service | `completes it in the Done list and reopens it outside`, `keeps the date when it moves within the Done list` | |
+| No two active cards of a list share a place | service (`lockBoard`) | `gives two cards moved to one place at once different keys`, `keeps the order, and the other cards' versions, when the keys have grown too long` | |
+| A request that changes nothing writes nothing | service | `writes nothing when it is already there` | |
+
 ### First admin
 
 `pnpm create-admin --email <email> --name <name>`, run on the server. It writes to the database without the API, so it applies these rules itself; a run that breaks one exits with code 1 and creates no user. The account is an active admin with no team. Tests are in `tests/integration/create-admin.test.ts`, which runs the script as a child process.

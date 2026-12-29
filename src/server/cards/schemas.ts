@@ -11,11 +11,21 @@ export const createCardBody = z
   })
   .openapi("CreateCard");
 
+const version = z.int().min(1).openapi({ description: "The version of the card that was edited" });
+
 export const updateCardBody = z
   .object({
-    version: z.int().min(1).openapi({ description: "The version of the card that was edited" }),
+    version,
     title: singleLineName(200).optional(),
     projectId: idSchema.nullable().optional(),
   })
   .refine(({ title, projectId }) => title !== undefined || projectId !== undefined, "Send at least one field to change")
   .openapi("UpdateCard");
+
+export const moveCardBody = z
+  .object({
+    version,
+    columnId: idSchema.openapi({ description: "The list it goes to; it may be the list it is in" }),
+    afterCardId: idSchema.nullable().openapi({ description: "The card it comes after; null puts it at the top" }),
+  })
+  .openapi("MoveCard");

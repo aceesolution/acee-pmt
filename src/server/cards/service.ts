@@ -1,6 +1,6 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { db, type Tx } from "@/db/client";
-import { cards, projects } from "@/db/schema";
+import { cards, columns, projects } from "@/db/schema";
 import { type ActivityType, recordActivity } from "@/server/activity/service";
 import { lockActor } from "@/server/auth/lock-actor";
 import { assertOpen, lockBoard } from "@/server/boards/lock-board";
@@ -35,6 +35,21 @@ async function lockCard(tx: Tx, id: string) {
   return { board, card: await findCard(tx, id) };
 }
 
+function invalidField(path: string, message: string): ApiError {
+  return new ApiError("VALIDATION_FAILED", "Some fields are invalid", { issues: [{ path, message }] });
+}
+
+/** Checked before the other rules of a change, so that a client with old data receives the current card. */
+function assertCurrent(card: { version: number }, version: number): void {
+  if (version !== card.version) {
+    throw new ApiError("CONFLICT", "Someone else changed this card. Check it and try again.", { card });
+  }
+}
+
+function assertNotArchived(card: { archivedAt: Date | null }): void {
+  if (card.archivedAt) throw new ApiError("CONFLICT", "This card is archived. Restore it first.");
+}
+
 /** The lock keeps the project from being archived until the card is stored. */
 async function assertActiveProject(tx: Tx, projectId: string): Promise<void> {
   const [project] = await tx
@@ -43,24 +58,31 @@ async function assertActiveProject(tx: Tx, projectId: string): Promise<void> {
     .where(eq(projects.id, projectId))
     .for("share");
   if (!project || project.archivedAt) {
-    throw new ApiError("VALIDATION_FAILED", "Some fields are invalid", {
-      issues: [{ path: "projectId", message: "Choose a project that is not archived" }],
-    });
+    throw invalidField("projectId", "Choose a project that is not archived");
   }
 }
 
-/** The key for a card placed below the list's last active one. Needs the board lock. */
-async function lastPosition(tx: Tx, columnId: string): Promise<string> {
-  const active = await tx
+/** The list's active cards in order. Needs the board lock to stay true. */
+async function activeCards(tx: Tx, columnId: string) {
+  return tx
     .select({ id: cards.id, position: cards.position })
     .from(cards)
     .where(and(eq(cards.columnId, columnId), isNull(cards.archivedAt)))
     .orderBy(cards.position, cards.id);
-  const { position, renumbered } = placeAfter(active, active.at(-1)?.id ?? null)!;
+}
+
+/** Stores the new keys of the other cards, if any, and returns the key for the card being placed. */
+async function takePlace(tx: Tx, { position, renumbered }: NonNullable<ReturnType<typeof placeAfter>>) {
   for (const item of renumbered) {
     await tx.update(cards).set({ position: item.position }).where(eq(cards.id, item.id));
   }
   return position;
+}
+
+/** The key for a card placed below the list's last active one. */
+async function lastPosition(tx: Tx, columnId: string): Promise<string> {
+  const active = await activeCards(tx, columnId);
+  return takePlace(tx, placeAfter(active, active.at(-1)?.id ?? null)!);
 }
 
 export async function getCard(id: string) {
@@ -113,11 +135,8 @@ export async function updateCard(
     const { board, card } = await lockCard(tx, id);
     assertCanOnTeam(actor, "cards.edit", board.teamId);
     assertOpen(board);
-    // Before the other checks, so that a client with old data receives the current card.
-    if (input.version !== card.version) {
-      throw new ApiError("CONFLICT", "Someone else changed this card. Check it and try again.", { card });
-    }
-    if (card.archivedAt) throw new ApiError("CONFLICT", "This card is archived. Restore it first.");
+    assertCurrent(card, input.version);
+    assertNotArchived(card);
 
     const changes: Partial<typeof cards.$inferInsert> = {};
     const events: { type: ActivityType; data: Record<string, unknown> }[] = [];
@@ -141,5 +160,50 @@ export async function updateCard(
       await recordActivity(tx, { boardId: board.id, cardId: id, actorId: actor.id, ...event });
     }
     return updated;
+  });
+}
+
+export async function moveCard(
+  { id: actorId }: Actor,
+  id: string,
+  { version, columnId, afterCardId }: { version: number; columnId: string; afterCardId: string | null },
+) {
+  return db.transaction(async (tx) => {
+    const actor = await lockActor(tx, actorId);
+    const { board, card } = await lockCard(tx, id);
+    assertCanOnTeam(actor, "cards.edit", board.teamId);
+    assertOpen(board);
+    assertCurrent(card, version);
+    assertNotArchived(card);
+
+    const lists = await tx.select().from(columns).where(eq(columns.boardId, board.id));
+    const from = lists.find((list) => list.id === card.columnId)!;
+    const to = lists.find((list) => list.id === columnId && !list.archivedAt);
+    if (!to) throw invalidField("columnId", "Choose an active list of this board");
+
+    const active = await activeCards(tx, to.id);
+    const index = active.findIndex((item) => item.id === id);
+    const place = placeAfter(active.filter((item) => item.id !== id), afterCardId);
+    if (!place) throw invalidField("afterCardId", "Choose another active card of this list");
+    if (index !== -1 && (active[index - 1]?.id ?? null) === afterCardId) return card;
+
+    const [moved] = await tx
+      .update(cards)
+      .set({
+        columnId: to.id,
+        position: await takePlace(tx, place),
+        version: card.version + 1,
+        completedAt: to.isDone ? (card.completedAt ?? new Date()) : null,
+      })
+      .where(eq(cards.id, id))
+      .returning(cardColumns);
+    await recordActivity(tx, {
+      boardId: board.id,
+      cardId: id,
+      actorId: actor.id,
+      type: "card.moved",
+      data: { title: card.title, fromColumnId: from.id, from: from.name, toColumnId: to.id, to: to.name },
+    });
+    return moved;
   });
 }

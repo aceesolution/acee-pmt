@@ -2,7 +2,7 @@ import { cardSchema } from "@/server/boards/schemas";
 import { columnIdParams } from "@/server/columns/schemas";
 import { documentRoute } from "@/server/http/openapi";
 import { z } from "@/server/http/zod";
-import { cardIdParams, createCardBody, updateCardBody } from "./schemas";
+import { cardIdParams, createCardBody, moveCardBody, updateCardBody } from "./schemas";
 
 documentRoute({
   method: "post",
@@ -36,5 +36,17 @@ documentRoute({
   params: cardIdParams,
   body: updateCardBody,
   response: { status: 200, description: "Updated", schema: z.object({ card: cardSchema }) },
+  errors: [401, 403, 404, 409],
+});
+
+documentRoute({
+  method: "patch",
+  path: "/api/v1/cards/{id}/move",
+  operationId: "moveCard",
+  summary: "Move a card within its list or to another list of the board (admin, or lead or member of the team)",
+  tag: "Cards",
+  params: cardIdParams,
+  body: moveCardBody,
+  response: { status: 200, description: "Moved", schema: z.object({ card: cardSchema }) },
   errors: [401, 403, 404, 409],
 });
