@@ -1,9 +1,9 @@
 "use client";
 
-import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { ApiClientError, api } from "@/lib/api-client";
+import { focusIsLost } from "@/lib/focus";
 import type { useAction } from "../../use-action";
 import type { Column } from "./list";
 
@@ -11,21 +11,31 @@ type Props = { column: Column; action: ReturnType<typeof useAction>; onClose: ()
 
 export function ListSettings({ column, action, onClose }: Props) {
   const { run, pending, error } = action;
-  const router = useRouter();
   const form = useRef<HTMLFormElement>(null);
   // What the form opened with: the list itself can change while the form is open.
   const [from] = useState({ name: column.name, limit: column.wipLimit?.toString() ?? "" });
   const [name, setName] = useState(from.name);
   const [limit, setLimit] = useState(from.limit);
+  // An answer can get lost after the change was saved, so what was sent once is sent again.
+  const [sent, setSent] = useState<object>({});
   const path = `/columns/${column.id}`;
 
   /** Only what was changed here, so that someone else's change to the other field stays. */
   const changes = {
-    ...(name.trim() !== from.name && { name }),
-    ...(limit !== from.limit && { wipLimit: limit === "" ? null : Number(limit) }),
+    ...((name.trim() !== from.name || "name" in sent) && { name }),
+    ...((limit !== from.limit || "wipLimit" in sent) && { wipLimit: limit === "" ? null : Number(limit) }),
   };
   const changed = Object.keys(changes).length > 0;
-  const patch = (body: object) => api<{ column: { archivedAt: string | null } }>(path, { method: "PATCH", body });
+
+  // The button that made this the Done list is gone, and it had the focus.
+  useEffect(() => {
+    if (column.isDone && focusIsLost()) form.current?.querySelector("input")?.focus();
+  }, [column.isDone]);
+
+  function patch(body: object) {
+    setSent({ ...sent, ...body });
+    return api<{ column: { archivedAt: string | null } }>(path, { method: "PATCH", body });
+  }
 
   async function save() {
     const saved = await patch(changes);
@@ -35,20 +45,8 @@ export function ListSettings({ column, action, onClose }: Props) {
     }
   }
 
-  async function makeDone() {
-    // First, because it can be refused. The fields are then still unsaved, as the form shows.
-    await api(`${path}/make-done`, { method: "POST" });
-    if (!changed) return;
-    try {
-      await save();
-    } catch (err) {
-      router.refresh(); // It is the Done list now, also when the fields were not saved.
-      throw err;
-    }
-  }
-
-  /** The other buttons save the fields too, so they need the same check as Save. */
-  const isValid = () => form.current?.reportValidity() ?? false;
+  /** Leaves the fields alone: two requests could save one half and fail on the other. */
+  const makeDone = () => api(`${path}/make-done`, { method: "POST" });
 
   return (
     <form
@@ -57,7 +55,7 @@ export function ListSettings({ column, action, onClose }: Props) {
       method="post"
       className="min-h-0 space-y-3 overflow-y-auto rounded-b-xl border-bs border-line bg-card p-3"
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !pending) onClose();
+        if (event.key === "Escape" && !event.nativeEvent.isComposing && !pending) onClose();
       }}
       onSubmit={(event) => {
         event.preventDefault();
@@ -71,6 +69,7 @@ export function ListSettings({ column, action, onClose }: Props) {
         required
         autoFocus
         autoComplete="off"
+        readOnly={pending}
         value={name}
         onChange={(e) => setName(e.target.value)}
       />
@@ -81,6 +80,7 @@ export function ListSettings({ column, action, onClose }: Props) {
         min={1}
         max={999}
         hint="Shows a warning when the list has more cards. Empty means no limit."
+        readOnly={pending}
         value={limit}
         onChange={(e) => setLimit(e.target.value)}
       />
@@ -111,7 +111,7 @@ export function ListSettings({ column, action, onClose }: Props) {
             aria-disabled={pending}
             className={secondaryButtonClass}
             onClick={() => {
-              if (isValid()) void run(makeDone, `${name.trim()} is now the Done list`, onClose);
+              void run(makeDone, `${column.name} is now the Done list`, changed ? undefined : onClose);
             }}
           >
             Make this the Done list
@@ -121,7 +121,9 @@ export function ListSettings({ column, action, onClose }: Props) {
             aria-disabled={pending}
             className={secondaryButtonClass}
             onClick={() => {
-              if (isValid()) void run(() => patch({ ...changes, archived: true }), `${name.trim()} archived`);
+              // Saves the fields too, so they need the same check as Save.
+              if (!form.current?.reportValidity()) return;
+              void run(() => patch({ ...changes, archived: true }), `${name.trim()} archived`);
             }}
           >
             Archive list

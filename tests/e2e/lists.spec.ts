@@ -213,15 +213,14 @@ test("making a list the Done list keeps what was typed when saving it fails", as
   await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Review", "Done"]);
   await page.unroute("**/api/v1/columns/*/make-done");
 
+  // Only the Done list changes. The new name is still unsaved, and the form stays to show that.
   await hydrated(settingsOf(page, "Review"));
   await settingsOf(page, "Review").click();
   await name.fill("Shipped");
-  await page.route("**/api/v1/columns/*", (route) => route.abort());
-  await page.getByRole("button", { name: "Make this the Done list" }).click();
-  await expect(formError(page)).toBeVisible();
+  await page.getByRole("button", { name: "Make this the Done list" }).press("Enter");
   await expect(region(page, "Review").getByText("Done list", { exact: true })).toBeVisible();
   await expect(name).toHaveValue("Shipped");
-  await page.unroute("**/api/v1/columns/*");
+  await expect(name).toBeFocused();
   await page.getByRole("button", { name: "Save" }).click();
   await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Shipped", "Done"]);
 });
@@ -235,6 +234,9 @@ test("a list does not collapse while its settings are open", async ({ page }) =>
   const toggle = page.getByRole("button", { name: "Cards in Review" });
   await expect(toggle).toHaveAttribute("aria-disabled", "true");
   await toggle.click({ force: true });
+  // Opening another list's settings would throw it away too.
+  await expect(settingsOf(page, "To Do")).toHaveAttribute("aria-disabled", "true");
+  await settingsOf(page, "To Do").click({ force: true });
   await expect(page.getByLabel("List name")).toHaveValue("Checking");
 });
 
@@ -284,4 +286,79 @@ test("saving a list that someone just archived says where it went", async ({ pag
   await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Done"]);
   await expect(formError(page)).toContainText("archived");
   await expect(page.locator(":focus")).toContainText("archived");
+});
+
+test("list settings cannot be changed while they are being saved", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  await page.route("**/api/v1/columns/*", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  await page.getByLabel("List name").fill("Checking");
+  await page.getByLabel("List name").press("Enter");
+  await expect(page.getByLabel("List name")).not.toBeEditable();
+  await expect(page.getByLabel("Card limit")).not.toBeEditable();
+  answer();
+  await expect(settingsOf(page, "Checking")).toBeFocused();
+});
+
+test("the old list name can be saved again after an answer got lost", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const board = `/api/v1${new URL(page.url()).pathname}`;
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  const name = page.getByLabel("List name");
+  await page.route("**/api/v1/columns/*", async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  await name.fill("Checking");
+  await name.press("Enter");
+  await expect(formError(page)).toBeVisible();
+  await page.unroute("**/api/v1/columns/*");
+
+  await name.fill("Review");
+  await name.press("Enter");
+  await expect(settingsOf(page, "Review")).toBeFocused();
+  const { columns } = await (await page.request.get(board)).json();
+  expect(columns.map((column: { name: string }) => column.name)).toEqual(["To Do", "In Progress", "Review", "Done"]);
+});
+
+test("closing the settings of a list that another tab collapsed keeps the focus on the list", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  const other = await page.context().newPage();
+  await other.goto(page.url());
+  const collapse = other.getByRole("button", { name: "Cards in Review" });
+  await hydrated(collapse);
+  await collapse.click();
+  await expect(collapse).toHaveAttribute("aria-expanded", "false");
+  await other.close();
+
+  await page.getByLabel("List name").press("Escape");
+  await expect(settingsOf(page, "Review")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Cards in Review" })).toBeFocused();
+});
+
+test("Escape that only cancels a suggestion while typing keeps the form open", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const name = page.getByLabel("List name");
+  for (const open of [settingsOf(page, "Review"), page.getByRole("button", { name: "Add a list" })]) {
+    await hydrated(open);
+    await open.click();
+    await name.fill("Checking");
+    await name.dispatchEvent("keydown", { key: "Escape", isComposing: true });
+    await expect(name).toHaveValue("Checking");
+    await name.press("Escape");
+    await expect(name).toHaveCount(0);
+  }
 });

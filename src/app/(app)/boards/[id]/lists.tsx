@@ -3,6 +3,7 @@
 import { type Ref, useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { api } from "@/lib/api-client";
+import { focusIsLost } from "@/lib/focus";
 import { useAction } from "../../use-action";
 import { type Card, type Column, List } from "./list";
 
@@ -51,6 +52,7 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
           canManage={canManage}
           settings={settings}
           editing={editing === column.id}
+          locked={settings.pending || (editing !== null && editing !== column.id)}
           onEdit={(open) => {
             settings.clearError();
             setEditing(open ? column.id : null);
@@ -61,9 +63,6 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
     </div>
   );
 }
-
-/** The browser moves the focus to the body when the focused element goes away. */
-const focusIsLost = () => document.activeElement === null || document.activeElement === document.body;
 
 /** Once the lists can be changed again, the reason they could not is out of date. */
 function useClearOnReturn(canManage: boolean, clearError: () => void) {
@@ -159,7 +158,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
       method="post"
       className="w-[min(18rem,82vw)] shrink-0 space-y-3 rounded-xl bg-card p-3"
       onKeyDown={(event) => {
-        if (event.key === "Escape") close();
+        if (event.key === "Escape" && !event.nativeEvent.isComposing) close();
       }}
       onSubmit={(event) => {
         event.preventDefault();

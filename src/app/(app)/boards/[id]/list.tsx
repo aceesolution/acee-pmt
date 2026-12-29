@@ -15,15 +15,18 @@ type Props = {
   canManage: boolean;
   settings: ReturnType<typeof useAction>;
   editing: boolean;
+  /** A change is being sent, or another list has its settings open and may hold unsaved text. */
+  locked: boolean;
   onEdit: (open: boolean) => void;
 };
 
 const iconButton = `${secondaryButtonClass} shrink-0 border-transparent bg-transparent px-2`;
 
-export function List({ column, cards, canManage, settings, editing, onEdit }: Props) {
+export function List({ column, cards, canManage, settings, editing, locked, onEdit }: Props) {
   const [isCollapsed, setCollapsed] = useCollapsedList(column.id);
   // Collapsing would throw away what was typed in the settings.
   const collapsed = isCollapsed && !editing;
+  const collapseButton = useRef<HTMLButtonElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
   const headingId = `list-${column.id}`;
@@ -31,7 +34,8 @@ export function List({ column, cards, canManage, settings, editing, onEdit }: Pr
 
   useEffect(() => {
     if (editing || !refocus.current) return;
-    settingsButton.current?.focus();
+    // The settings button is missing if the list was collapsed in another tab, or the board was closed.
+    (settingsButton.current ?? collapseButton.current)?.focus();
     refocus.current = false;
   }, [editing]);
 
@@ -47,6 +51,7 @@ export function List({ column, cards, canManage, settings, editing, onEdit }: Pr
     >
       <div className={`flex items-start gap-1 p-1.5 ${collapsed ? "[writing-mode:vertical-rl]" : ""}`}>
         <button
+          ref={collapseButton}
           type="button"
           aria-label={`Cards in ${column.name}`}
           aria-expanded={!collapsed}
@@ -81,9 +86,9 @@ export function List({ column, cards, canManage, settings, editing, onEdit }: Pr
             aria-label={`Settings for ${column.name}`}
             aria-expanded={editing}
             className={iconButton}
-            aria-disabled={settings.pending}
+            aria-disabled={locked}
             onClick={() => {
-              if (settings.pending) return;
+              if (locked) return;
               if (editing) closeSettings();
               else onEdit(true);
             }}
