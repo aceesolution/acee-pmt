@@ -6,14 +6,16 @@ import { groupBoards } from "@/lib/board-groups";
 import { roleLabels } from "@/lib/roles";
 import { requireUser } from "@/server/auth/guards";
 import { listBoards } from "@/server/boards/service";
-import { canOnTeam } from "@/server/permissions/permissions";
+import { assertCan, canOnTeam } from "@/server/permissions/permissions";
 import { listTeams } from "@/server/teams/service";
+import { CreateTeamFirst } from "./admin/create-team-first";
 import { CreateBoard } from "./create-board";
 
 export const metadata: Metadata = { title: "Home · Team Board" };
 
 export default async function HomePage() {
   const user = await requireUser();
+  assertCan(user, "boards.view");
   const [teams, boards] = await Promise.all([listTeams(), listBoards(user, { includeClosed: false })]);
   const teamName = (id: string | null) => teams.find((t) => t.id === id)?.name;
   const team = teamName(user.teamId);
@@ -30,7 +32,10 @@ export default async function HomePage() {
         </div>
         {manageable.length > 0 && <CreateBoard teams={manageable} />}
       </div>
-      {boards.length === 0 && (
+      {user.role === "admin" && teams.length === 0 && (
+        <CreateTeamFirst>before creating a board.</CreateTeamFirst>
+      )}
+      {boards.length === 0 && teams.length > 0 && (
         <p className="rounded-xl border border-dashed border-line-strong bg-column/50 px-4 py-10 text-center text-sm text-muted">
           No boards yet. {manageable.length > 0 ? "Create the first one." : "Your team lead or an admin can create one."}
         </p>
