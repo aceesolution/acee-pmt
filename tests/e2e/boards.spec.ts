@@ -55,6 +55,13 @@ test("a long list scrolls by itself, not the page", async ({ page }) => {
 
   const last = page.getByRole("region", { name: "To Do" }).getByText("Card 20", { exact: true });
   await expect(last).not.toBeInViewport();
+  // Not every browser lets the keyboard reach a scrolling list by itself.
+  const list = page.getByRole("list", { name: "To Do" });
+  await expect(list).toHaveAttribute("tabindex", "0");
+  await list.press("End");
+  await expect(last).toBeInViewport();
+  await list.press("Home");
+  await expect(last).not.toBeInViewport();
   await last.scrollIntoViewIfNeeded();
   await expect(last).toBeInViewport();
   const overflow = await page.evaluate(() => {

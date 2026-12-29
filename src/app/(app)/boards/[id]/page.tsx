@@ -7,11 +7,13 @@ import { requireUser } from "@/server/auth/guards";
 import { getBoard } from "@/server/boards/service";
 import { ApiError } from "@/server/http/errors";
 import { idSchema } from "@/server/http/id-schema";
+import { assertCan } from "@/server/permissions/permissions";
 import { listTeams } from "@/server/teams/service";
 
 // Read once per render, for the title and the page.
 const loadBoard = cache(async (rawId: string) => {
   const user = await requireUser();
+  assertCan(user, "boards.view");
   const id = idSchema.safeParse(rawId);
   if (!id.success) notFound();
   try {
@@ -84,7 +86,12 @@ function List({ column, cards }: ListProps) {
       {cards.length === 0 ? (
         <p className="px-3 pbe-3 text-sm text-muted">No cards yet.</p>
       ) : (
-        <ul className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-y-contain px-2 pbe-2">
+        <ul
+          aria-labelledby={`list-${column.id}`}
+          // Safari does not let the keyboard reach a scrolling element by itself.
+          tabIndex={0}
+          className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-y-contain rounded-b-xl px-2 pbe-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink"
+        >
           {cards.map((card) => (
             <li key={card.id} className="rounded-lg border border-line bg-card px-3 py-2 text-sm wrap-anywhere">
               {card.title}
