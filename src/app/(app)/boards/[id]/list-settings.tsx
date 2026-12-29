@@ -55,7 +55,7 @@ export function ListSettings({ column, action, onClose }: Props) {
       ref={form}
       aria-label={`Settings for ${from.name}`}
       method="post"
-      className="min-h-0 space-y-3 overflow-y-auto border-y border-line bg-card p-3"
+      className="min-h-0 space-y-3 overflow-y-auto rounded-b-xl border-bs border-line bg-card p-3"
       onKeyDown={(event) => {
         if (event.key === "Escape" && !pending) onClose();
       }}
