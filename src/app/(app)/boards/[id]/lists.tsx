@@ -2,9 +2,9 @@
 
 import { type Ref, useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
-import { api } from "@/lib/api-client";
 import { focusIsLost, isEscape } from "@/lib/focus";
 import { useAction } from "../../use-action";
+import { changeBoard } from "./change-board";
 import { type Card, type Column, List } from "./list";
 
 type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boolean };
@@ -47,6 +47,7 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
       {columns.map((column) => (
         <List
           key={column.id}
+          boardId={boardId}
           column={column}
           cards={cards.filter((card) => card.columnId === column.id)}
           canManage={canManage}
@@ -163,7 +164,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
       onSubmit={(event) => {
         event.preventDefault();
         void run(async () => {
-          await api(`/boards/${boardId}/columns`, { method: "POST", body: { name } });
+          await changeBoard(boardId, `/boards/${boardId}/columns`, { method: "POST", body: { name } });
           // The next name may already be there.
           setName((current) => (current === name ? "" : current));
         }, `List ${name.trim()} added`);

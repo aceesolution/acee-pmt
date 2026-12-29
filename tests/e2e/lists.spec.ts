@@ -17,6 +17,14 @@ async function addCards(page: Page, list: string, count: number) {
   await page.reload();
 }
 
+/** A new board of a new team lead, with the settings of one of its lists open. */
+async function openSettings(page: Page, list: string) {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  await hydrated(settingsOf(page, list));
+  await settingsOf(page, list).click();
+}
+
 test("a lead adds, renames, marks as Done and archives a list", async ({ page }) => {
   await logInAs(page, await createMember("team_lead"));
   await createBoard(page, uniqueName());
@@ -214,10 +222,7 @@ test("settings of a list that someone just archived, or on a closed board, say w
 });
 
 test("making a list the Done list keeps what was typed when saving it fails", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
+  await openSettings(page, "Review");
   const name = page.getByLabel("List name");
   await name.fill("Shipped");
 
@@ -241,10 +246,7 @@ test("making a list the Done list keeps what was typed when saving it fails", as
 });
 
 test("a list does not collapse while its settings are open", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
+  await openSettings(page, "Review");
   await page.getByLabel("List name").fill("Checking");
   const toggle = page.getByRole("button", { name: "Cards in Review" });
   await expect(toggle).toHaveAttribute("aria-disabled", "true");
@@ -278,10 +280,7 @@ test("the reason a list change failed goes away when it is dismissed or the boar
 });
 
 test("closing the board while a list's settings are open leaves the focus on Reopen board", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
+  await openSettings(page, "Review");
   await page.getByRole("button", { name: "Board settings" }).click();
   await page.getByRole("button", { name: "Close board" }).click();
   await expect(page.getByLabel("Card limit")).toHaveCount(0);
@@ -323,7 +322,7 @@ test("the old list name can be saved again after an answer got lost", async ({ p
   });
   await name.fill("Checking");
   await name.press("Enter");
-  await expect(formError(page)).toBeVisible();
+  await expect(formError(page)).toContainText("may have been saved");
   await page.unroute("**/api/v1/columns/*");
   // The change was saved after all, and the board shows it.
   await expect(settingsOf(page, "Checking")).toBeVisible();
@@ -336,10 +335,7 @@ test("the old list name can be saved again after an answer got lost", async ({ p
 });
 
 test("closing the settings of a list that another tab collapsed keeps the focus on the list", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
+  await openSettings(page, "Review");
   const other = await page.context().newPage();
   await other.goto(page.url());
   const collapse = other.getByRole("button", { name: "Cards in Review" });
@@ -354,10 +350,7 @@ test("closing the settings of a list that another tab collapsed keeps the focus 
 });
 
 test("Escape that only cancels a suggestion while typing keeps list settings open", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
+  await openSettings(page, "Review");
   const name = page.getByLabel("List name");
   await name.fill("Checking");
   await name.dispatchEvent("keydown", { key: "Escape", keyCode: 229 });
@@ -424,4 +417,36 @@ test("open list settings follow someone else's change to a field that was not to
   await page.getByLabel("Card limit").fill("");
   await page.getByRole("button", { name: "Save" }).click();
   await expect(region(page, "Next").getByText("0 / 7")).toHaveCount(0);
+});
+
+test("what was typed in list forms stays when the connection is down", async ({ page, context }) => {
+  await openSettings(page, "Review");
+  await page.getByLabel("Card limit").fill("5");
+  await page.getByRole("button", { name: "Add a list" }).click();
+  const add = page.getByRole("form", { name: "Add a list" });
+  await add.getByLabel("List name").fill("Testing");
+  await context.setOffline(true);
+  await add.getByLabel("List name").press("Enter");
+  await page.getByLabel("Card limit").press("Enter");
+  await expect(formError(page)).toHaveCount(2);
+  await context.setOffline(false);
+  await page.getByLabel("Card limit").press("Enter");
+  await expect(region(page, "Review").getByText("0 / 5")).toBeVisible();
+  await expect(add.getByLabel("List name")).toHaveValue("Testing");
+});
+
+test("a list that was added without an answer shows on the board", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  await page.route("**/api/v1/boards/*/columns", async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  const add = page.getByRole("button", { name: "Add a list" });
+  await hydrated(add);
+  await add.click();
+  await page.getByLabel("List name").fill("Testing");
+  await page.getByLabel("List name").press("Enter");
+  await expect(formError(page)).toContainText("may have been saved");
+  await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Review", "Done", "Testing"]);
 });

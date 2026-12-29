@@ -11,6 +11,7 @@ export type Column = { id: string; name: string; isDone: boolean; wipLimit: numb
 export type Card = { id: string; columnId: string; title: string };
 
 type Props = {
+  boardId: string;
   column: Column;
   cards: Card[];
   canManage: boolean;
@@ -23,7 +24,7 @@ type Props = {
 
 const iconButton = `${secondaryButtonClass} shrink-0 border-transparent bg-transparent px-2`;
 
-export function List({ column, cards, canManage, settings, editing, locked, onEdit }: Props) {
+export function List({ boardId, column, cards, canManage, settings, editing, locked, onEdit }: Props) {
   const [isCollapsed, setCollapsed] = useCollapsedList(column.id);
   // Collapsing would throw away what was typed in the settings.
   const collapsed = isCollapsed && !editing;
@@ -104,7 +105,7 @@ export function List({ column, cards, canManage, settings, editing, locked, onEd
           </button>
         )}
       </div>
-      {editing && <ListSettings column={column} action={settings} onClose={closeSettings} />}
+      {editing && <ListSettings boardId={boardId} column={column} action={settings} onClose={closeSettings} />}
       {/* On a phone there is no room for the settings and the cards together. */}
       {!collapsed &&
         !editing &&

@@ -2,14 +2,15 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
-import { ApiClientError, api } from "@/lib/api-client";
+import { ApiClientError } from "@/lib/api-client";
 import { focusIsLost, isEscape } from "@/lib/focus";
 import type { useAction } from "../../use-action";
+import { changeBoard } from "./change-board";
 import type { Column } from "./list";
 
-type Props = { column: Column; action: ReturnType<typeof useAction>; onClose: () => void };
+type Props = { boardId: string; column: Column; action: ReturnType<typeof useAction>; onClose: () => void };
 
-export function ListSettings({ column, action, onClose }: Props) {
+export function ListSettings({ boardId, column, action, onClose }: Props) {
   const { run, pending, error } = action;
   const form = useRef<HTMLFormElement>(null);
   // Null until it differs from the list, so that an untouched field follows someone else's change.
@@ -32,7 +33,8 @@ export function ListSettings({ column, action, onClose }: Props) {
     if (column.isDone && focusIsLost()) form.current?.querySelector("input")?.focus();
   }, [column.isDone]);
 
-  const patch = (body: object) => api<{ column: { archivedAt: string | null } }>(path, { method: "PATCH", body });
+  const patch = (body: object) =>
+    changeBoard<{ column: { archivedAt: string | null } }>(boardId, path, { method: "PATCH", body });
 
   async function save() {
     const saved = await patch(changes);
@@ -43,7 +45,7 @@ export function ListSettings({ column, action, onClose }: Props) {
   }
 
   /** Leaves the fields alone: two requests could save one half and fail on the other. */
-  const makeDone = () => api(`${path}/make-done`, { method: "POST" });
+  const makeDone = () => changeBoard(boardId, `${path}/make-done`, { method: "POST" });
 
   return (
     <form
