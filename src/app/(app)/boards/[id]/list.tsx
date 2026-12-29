@@ -30,10 +30,11 @@ const iconButton = `${secondaryButtonClass} shrink-0 border-transparent bg-trans
 
 export function List({ boardId, column, cards, canManage, adding, settings, editing, locked, onEdit }: Props) {
   const [isCollapsed, setCollapsed] = useCollapsedList(column.id);
-  // Collapsing would throw away what was typed in the settings.
-  const collapsed = isCollapsed && !editing;
-  // Hiding the form now would hide the reason if the card is refused.
   const sendingCard = adding?.sendingTo === column.id;
+  // Collapsing would throw away what was typed in the settings, or hide why a card was refused.
+  const keptOpen = editing || sendingCard || Boolean(adding?.drafts[column.id]?.error);
+  // It can also be collapsed in another tab.
+  const collapsed = isCollapsed && !keptOpen;
   const collapseButton = useRef<HTMLButtonElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
@@ -73,9 +74,9 @@ export function List({ boardId, column, cards, canManage, adding, settings, edit
           aria-label={`Cards in ${column.name}`}
           aria-expanded={!collapsed}
           className={iconButton}
-          aria-disabled={editing || sendingCard}
+          aria-disabled={keptOpen}
           onClick={() => {
-            if (!editing && !sendingCard) setCollapsed(!collapsed);
+            if (!keptOpen) setCollapsed(!collapsed);
           }}
         >
           <svg viewBox="0 0 20 20" className={`size-4 ${collapsed ? "-rotate-90" : ""}`} aria-hidden="true">
@@ -130,7 +131,8 @@ export function List({ boardId, column, cards, canManage, adding, settings, edit
             aria-labelledby={headingId}
             // Safari does not let the keyboard reach a scrolling element by itself.
             tabIndex={0}
-            className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-y-contain rounded-b-xl px-2 pbe-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink"
+            // Shrinks before the card form does.
+            className="min-h-0 flex-1 shrink-[99999] space-y-2 overflow-y-auto overscroll-y-contain rounded-b-xl px-2 pbe-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink"
           >
             {cards.map((card) => (
               <li key={card.id} className="rounded-lg border border-line bg-card px-3 py-2 text-sm wrap-anywhere">

@@ -86,14 +86,18 @@ test("a new card is scrolled into view, and a typed title survives collapsing th
   await page.setViewportSize({ width: 375, height: 667 });
   await newBoard(page);
   const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
-  for (let n = 1; n <= 15; n++) {
+  for (let n = 1; n <= 40; n++) {
     const data = { title: `Card ${n}` };
     expect((await page.request.post(`/api/v1/columns/${columns[0].id}/cards`, { data })).ok()).toBe(true);
   }
   await page.reload();
   await hydrated(addTo(page, "To Do"));
+  // The cards give up the space, not the button or the form.
+  await expect(addTo(page, "To Do")).toBeInViewport({ ratio: 0.95 });
   await addTo(page, "To Do").click();
   const title = titleIn(page, "To Do");
+  await expect(title).toBeInViewport({ ratio: 0.95 });
+  await expect(page.getByRole("button", { name: "Cancel" })).toBeInViewport({ ratio: 0.95 });
   await title.fill("Newest");
   await title.press("Enter");
   await expect(region(page, "To Do").getByText("Newest")).toBeInViewport({ ratio: 0.9 });
@@ -137,9 +141,17 @@ test("a list cannot be collapsed while its card is being sent, so a failure is s
   await expect(collapse).toHaveAttribute("aria-disabled", "true");
   await expect(page.getByRole("button", { name: "Settings for To Do" })).toHaveAttribute("aria-disabled", "true");
   await collapse.click({ force: true });
+  // Another tab shares which lists are collapsed.
+  const otherTab = await page.context().newPage();
+  await otherTab.goto(page.url());
+  await hydrated(addTo(otherTab, "To Do"));
+  await otherTab.getByRole("button", { name: "Cards in To Do" }).click();
+  await expect(addTo(otherTab, "To Do")).toBeHidden();
   fail();
   await expect(region(page, "To Do").getByRole("alert")).toBeVisible();
-  await expect(collapse).toHaveAttribute("aria-disabled", "false");
+  await expect(titleIn(page, "To Do")).toHaveValue("Not saved");
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(collapse).toHaveAttribute("aria-expanded", "false");
 });
 
 test("adding a card to one list keeps the warning of another", async ({ page }) => {
@@ -150,6 +162,8 @@ test("adding a card to one list keeps the warning of another", async ({ page }) 
   await titleIn(page, "To Do").press("Enter");
   await expect(region(page, "To Do").getByRole("alert")).toContainText("may have been saved");
   await addTo(page, "Review").click();
+  const submit = region(page, "Review").getByRole("button", { name: "Add card", exact: true });
+  await expect(submit).toHaveAttribute("aria-disabled", "false");
   await titleIn(page, "Review").fill("Another");
   await titleIn(page, "Review").press("Enter");
   await expect(region(page, "Review").getByRole("listitem")).toHaveText(["Another"]);
