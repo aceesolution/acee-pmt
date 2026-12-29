@@ -8,6 +8,11 @@ describe("database migrations", () => {
     );
     expect(rows.map((r) => r.tablename)).toEqual([
       "accounts",
+      "activity",
+      "board_stars",
+      "boards",
+      "cards",
+      "columns",
       "invites",
       "projects",
       "sessions",
