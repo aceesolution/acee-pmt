@@ -123,3 +123,50 @@ test("Escape that only cancels a suggestion while typing keeps the new list's na
   await name.press("Escape");
   await expect(name).toHaveCount(0);
 });
+
+test("the reason a list was not added goes away when it is dismissed or the board reopens", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const board = `/api/v1${new URL(page.url()).pathname}`;
+  const add = page.getByRole("button", { name: "Add a list" });
+  await hydrated(add);
+
+  for (const button of ["Dismiss", "Reopen board"]) {
+    await add.click();
+    await page.getByLabel("List name").fill("Testing");
+    expect((await page.request.patch(board, { data: { closed: true } })).ok()).toBe(true);
+    await page.getByRole("button", { name: "Add list" }).click();
+    await expect(formError(page)).toContainText("This board is closed");
+    await page.getByRole("button", { name: button }).click();
+    await expect(formError(page)).toHaveCount(0);
+    if (button === "Dismiss") {
+      await expect(page.getByRole("group", { name: "Lists" })).toBeFocused();
+      await page.getByRole("button", { name: "Reopen board" }).click();
+    }
+    await expect(add).toBeVisible();
+  }
+});
+
+test("a list that was added without an answer shows on the board", async ({ page, context }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const add = page.getByRole("button", { name: "Add a list" });
+  await hydrated(add);
+  await add.click();
+  const name = page.getByLabel("List name");
+  await name.fill("Testing");
+  // Without a connection there is nothing to show, and the name stays.
+  await context.setOffline(true);
+  await name.press("Enter");
+  await expect(formError(page)).toContainText("Something went wrong");
+  await context.setOffline(false);
+  await expect(name).toHaveValue("Testing");
+
+  await page.route("**/api/v1/boards/*/columns", async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  await name.press("Enter");
+  await expect(formError(page)).toContainText("may have been saved");
+  await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Review", "Done", "Testing"]);
+});
