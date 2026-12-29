@@ -43,6 +43,7 @@ const BAD_TITLES: [string, unknown][] = [
   ["two lines", "a\nb"],
   ["no letter or number", "!!!"],
   ["not text", 5],
+  ["cut inside an emoji", "Fix login \ud83d"],
 ];
 
 describe("creating a card", () => {
@@ -81,7 +82,7 @@ describe("creating a card", () => {
 
   it("completes a card created in the Done list", async () => {
     const { member, done } = await setup();
-    const res = await create(member.headers, done.id, { title: "a".repeat(200) });
+    const res = await create(member.headers, done.id, { title: "😀".padEnd(200, "a") });
     expect(res.status).toBe(201);
     expect(res.body.card).toMatchObject({ completedAt: expect.any(String), projectId: null });
   });
