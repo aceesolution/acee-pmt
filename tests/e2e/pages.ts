@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import { type Locator, type Page, expect } from "@playwright/test";
 
 /**
@@ -10,8 +11,13 @@ export async function hydrated(element: Locator): Promise<void> {
     .toBe(true);
 }
 
-/** Fills in the login page and sends it. */
+/**
+ * Fills in the login page and sends it. Each time from another address, as Nginx would report it:
+ * together the tests log in more often than the server allows from one.
+ */
 export async function logIn(page: Page, email: string, password: string): Promise<void> {
+  const address = `10.${randomInt(256)}.${randomInt(256)}.${randomInt(1, 255)}`;
+  await page.setExtraHTTPHeaders({ "x-forwarded-for": address });
   await page.goto("/login");
   const button = page.getByRole("button", { name: "Log in" });
   await hydrated(button);
