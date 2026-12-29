@@ -42,9 +42,7 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
   useEffect(() => {
     if (!reason) return;
     if (focusIsLost()) refused.current?.focus();
-    else if (!scroller.current?.contains(document.activeElement)) {
-      refused.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    }
+    else refused.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [reason]);
 
   return (

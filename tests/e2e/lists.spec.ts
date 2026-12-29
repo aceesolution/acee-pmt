@@ -338,7 +338,7 @@ test("closing the board while a list's settings are open leaves the focus on Reo
   await expect(formError(page)).toHaveCount(0);
 });
 
-for (const focused of ["Star this board", "Lists"]) 
+for (const focused of ["Star this board", "Lists", "List name"]) 
   test(`saving a list that someone just archived says where it went, from ${focused}`, async ({ page }) => {
   await openSettings(page, "Review");
   await page.getByLabel("List name").fill("Checking");
@@ -351,6 +351,7 @@ for (const focused of ["Star this board", "Lists"])
     await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Done"]);
     const lists = page.getByRole("group", { name: "Lists" });
     if (focused === "Lists") await lists.focus();
+    if (focused === "List name") await page.getByRole("button", { name: "Add a list" }).click();
     await lists.evaluate((strip) => strip.scrollTo({ left: strip.scrollWidth, behavior: "instant" }));
     await route.continue();
   });
