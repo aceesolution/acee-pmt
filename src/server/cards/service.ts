@@ -128,15 +128,17 @@ export async function createCard(
 export async function updateCard(
   { id: actorId }: Actor,
   id: string,
-  input: { version: number; title?: string; projectId?: string | null },
+  input: { version: number; title?: string; projectId?: string | null; archived?: boolean },
 ) {
   return db.transaction(async (tx) => {
     const actor = await lockActor(tx, actorId);
     const { board, card } = await lockCard(tx, id);
-    assertCanOnTeam(actor, "cards.edit", board.teamId);
+    const edits = input.title !== undefined || input.projectId !== undefined;
+    if (edits) assertCanOnTeam(actor, "cards.edit", board.teamId);
+    if (input.archived !== undefined) assertCanOnTeam(actor, "cards.archive", board.teamId);
     assertOpen(board);
     assertCurrent(card, input.version);
-    assertNotArchived(card);
+    if (edits && input.archived !== false) assertNotArchived(card);
 
     const changes: Partial<typeof cards.$inferInsert> = {};
     const events: { type: ActivityType; data: Record<string, unknown> }[] = [];
@@ -148,6 +150,19 @@ export async function updateCard(
       if (input.projectId) await assertActiveProject(tx, input.projectId);
       changes.projectId = input.projectId;
       events.push({ type: "card.project_changed", data: { from: card.projectId, to: input.projectId } });
+    }
+    // Archiving an archived card is no change, so it keeps its first date.
+    if (input.archived !== undefined && input.archived !== (card.archivedAt !== null)) {
+      if (!input.archived) {
+        const [list] = await tx.select().from(columns).where(eq(columns.id, card.columnId));
+        if (list.archivedAt) throw new ApiError("CONFLICT", "This card's list is archived. Restore the list first.");
+        changes.position = await lastPosition(tx, card.columnId);
+      }
+      changes.archivedAt = input.archived ? new Date() : null;
+      events.push({
+        type: input.archived ? "card.archived" : "card.restored",
+        data: { title: input.title ?? card.title },
+      });
     }
     if (events.length === 0) return card;
 

@@ -31,7 +31,7 @@ documentRoute({
   method: "patch",
   path: "/api/v1/cards/{id}",
   operationId: "updateCard",
-  summary: "Change a card's title or project (admin, or lead or member of the team)",
+  summary: "Change a card's title or project (admin, or lead or member of the team), archive or restore it (admin or lead)",
   tag: "Cards",
   params: cardIdParams,
   body: updateCardBody,

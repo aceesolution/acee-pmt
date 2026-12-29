@@ -18,8 +18,12 @@ export const updateCardBody = z
     version,
     title: singleLineName(200).optional(),
     projectId: idSchema.nullable().optional(),
+    archived: z.boolean().optional(),
   })
-  .refine(({ title, projectId }) => title !== undefined || projectId !== undefined, "Send at least one field to change")
+  .refine(
+    ({ title, projectId, archived }) => title !== undefined || projectId !== undefined || archived !== undefined,
+    "Send at least one field to change",
+  )
   .openapi("UpdateCard");
 
 export const moveCardBody = z
