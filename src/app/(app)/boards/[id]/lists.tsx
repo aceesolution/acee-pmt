@@ -1,10 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { type Ref, useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
-import { api } from "@/lib/api-client";
-import { isEscape } from "@/lib/focus";
+import { focusIsLost, isEscape } from "@/lib/focus";
 import { useAction } from "../../use-action";
+import { changeBoard } from "./change-board";
 import { type Card, type Column, List } from "./list";
 
 type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boolean };
@@ -31,6 +31,35 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
   );
 }
 
+/** Once the lists can be changed again, the reason they could not is out of date. */
+function useClearOnReturn(canManage: boolean, clearError: () => void) {
+  const [before, setBefore] = useState(canManage);
+  if (canManage === before) return;
+  setBefore(canManage);
+  if (canManage) clearError();
+}
+
+type RefusedProps = { ref: Ref<HTMLDivElement>; error: string; onDismiss: () => void };
+
+/** Why a change failed, once the form that sent it is gone. */
+function Refused({ ref, error, onDismiss }: RefusedProps) {
+  return (
+    <div ref={ref} tabIndex={-1} className="w-[min(18rem,82vw)] shrink-0 space-y-2 rounded-lg">
+      <ErrorText>{error}</ErrorText>
+      <button
+        type="button"
+        className={secondaryButtonClass}
+        onClick={(event) => {
+          event.currentTarget.closest<HTMLElement>("[role=group]")?.focus();
+          onDismiss();
+        }}
+      >
+        Dismiss
+      </button>
+    </div>
+  );
+}
+
 type AddListProps = { boardId: string; count: number; canManage: boolean };
 
 function AddList({ boardId, count, canManage }: AddListProps) {
@@ -44,10 +73,11 @@ function AddList({ boardId, count, canManage }: AddListProps) {
 
   // The board was closed, or the right to manage it was taken away. The error stays, to say why.
   if (open && !canManage) setOpen(false);
+  useClearOnReturn(canManage, clearError);
 
   // The form took the focus with it.
   useEffect(() => {
-    if (!canManage && error) refused.current?.focus();
+    if (!canManage && error && focusIsLost()) refused.current?.focus();
   }, [canManage, error]);
 
   // A new list pushes the form to the right, maybe off the screen.
@@ -71,13 +101,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
   }
 
   if (!canManage) {
-    return (
-      error && (
-        <div ref={refused} tabIndex={-1} className="w-[min(18rem,82vw)] shrink-0 rounded-lg">
-          <ErrorText>{error}</ErrorText>
-        </div>
-      )
-    );
+    return error && <Refused ref={refused} error={error} onDismiss={clearError} />;
   }
   if (!open) {
     return (
@@ -106,7 +130,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
       onSubmit={(event) => {
         event.preventDefault();
         void run(async () => {
-          await api(`/boards/${boardId}/columns`, { method: "POST", body: { name } });
+          await changeBoard(boardId, `/boards/${boardId}/columns`, { method: "POST", body: { name } });
           // The next name may already be there.
           setName((current) => (current === name ? "" : current));
         }, `List ${name.trim()} added`);
