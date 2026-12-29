@@ -557,6 +557,24 @@ An archived list can still be renamed and given a limit.
 | No two active cards of a list share a place | service (`lockBoard`) | `gives two cards moved to one place at once different keys`, `keeps the order, and the other cards' versions, when the keys have grown too long` | |
 | A request that changes nothing writes nothing | service | `writes nothing when it is already there` | |
 
+### Archiving cards
+
+`archived` in `PATCH /api/v1/cards/{id}`, and `GET /api/v1/boards/{id}/archived`. Tests are in `tests/integration/card-archive.test.ts`. The rules for the other card fields are under "Cards".
+
+| Rule | Where enforced | Accepts (test) | Rejects (test) |
+|---|---|---|---|
+| `archived` is true or false | schema | `archives it, which takes it off the board`, `restores it at the bottom of its list` | `rejects the archived value … with 422` for text and null |
+| Admins archive and restore on every board, leads on their own team's, members and front desk nowhere. A request that also edits needs both permissions | service (`assertCanOnTeam`) | `answers a … on their own team and … on another`, for each role | the same test: 403 |
+| Role, team and active state are read again when the change is written | service (`lockActor`) | | `is refused when the lead is demoted while the request is in flight` |
+| A closed board's cards do not change; 403 comes before 409 | service (`assertOpen`) | | `answers 409 on a closed board, but 403 to someone who may not archive` |
+| `version` is the current one | service (`assertCurrent`) | `archives it, which takes it off the board` | `answers a stale version with 409 and the current card` |
+| An archived card is edited only by the request that restores it | service (`assertNotArchived`) | `can restore and rename it in one request, and rename and archive it` | `answers 409 to a change of an archived card` |
+| A card is not restored into an archived list | service | `restores it at the bottom of its list` | `answers 409 when its list is archived` |
+| No two active cards of a list share a place | service (`lastPosition`, `lockBoard`) | `gives two cards restored at once different places` | |
+| A restored card keeps its completion date | service | `keeps the completion date of a card restored into Done` | |
+| A request that changes nothing writes nothing | service | `writes nothing when nothing changes, and keeps the first date` | |
+| Any signed-in user reads the archive of any board, also a closed one | route wrapper, service | `lets a … see the archive of another team's closed board`, for each role; `returns archived lists and cards only, newest first` | `answers no session with 401`, `answers an id that is not a UUID with 422`, `answers an unknown id with 404` |
+
 ### First admin
 
 `pnpm create-admin --email <email> --name <name>`, run on the server. It writes to the database without the API, so it applies these rules itself; a run that breaks one exits with code 1 and creates no user. The account is an active admin with no team. Tests are in `tests/integration/create-admin.test.ts`, which runs the script as a child process.

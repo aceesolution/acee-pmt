@@ -271,6 +271,7 @@ Lengths count like Dart's `String.length`.
 | `GET /api/v1/boards` | signed in. `?includeClosed=true` adds closed ones |
 | `POST /api/v1/boards` | admin; a team lead for their own team |
 | `GET /api/v1/boards/{id}` | signed in, also for a closed board |
+| `GET /api/v1/boards/{id}/archived` | signed in, also for a closed board |
 | `PATCH /api/v1/boards/{id}` | admin; a team lead for their own team |
 | `PUT`, `DELETE /api/v1/boards/{id}/star` | signed in, also for a closed board |
 | `POST /api/v1/boards/{id}/columns` | admin; a team lead for their own team |
@@ -279,7 +280,7 @@ Lengths count like Dart's `String.length`.
 | `POST /api/v1/columns/{id}/make-done` | admin; a team lead for their own team |
 | `POST /api/v1/columns/{id}/cards` | admin and front desk; a team lead or member for their own team |
 | `GET /api/v1/cards/{id}` | signed in, also for an archived card |
-| `PATCH /api/v1/cards/{id}` | admin; a team lead or member for their own team |
+| `PATCH /api/v1/cards/{id}` | admin; a team lead or member for their own team. `archived`: admin; a team lead for their own team |
 | `PATCH /api/v1/cards/{id}/move` | admin; a team lead or member for their own team |
 
 Lists return everything. There are no pages yet. Users, teams, projects and boards are sorted by name without regard to upper and lower case, projects by client name first.
@@ -289,6 +290,7 @@ Lists return everything. There are no pages yet. Users, teams, projects and boar
 - Everyone sees the boards of every team. Two boards can have the same name.
 - A new board has four lists: To Do, In Progress, Review and Done. One list has `isDone: true`. Use this field and not the name, because lists can be renamed.
 - `GET /api/v1/boards/{id}` answers `{ board, columns, cards }`. Archived lists and cards are left out. Both arrays are already in display order, so keep that order and group the cards by `columnId`.
+- `GET /api/v1/boards/{id}/archived` answers `{ columns, cards }`: only what is archived, the last archived first. The list of an archived card can be active, and is then not in `columns`.
 - `starred` is about the signed-in user only. Starring twice, or removing a star that is not there, also answers 204.
 - `PATCH /api/v1/boards/{id}` takes `name`, `background` and `closed`. Send only what changes.
 - A closed board can be opened and starred, but a change to it answers 409. Reopen it with `closed: false`; other fields may be in the same request.
@@ -304,11 +306,12 @@ Lists return everything. There are no pages yet. Users, teams, projects and boar
 ### Cards
 
 - `POST /api/v1/columns/{id}/cards` takes `title` and, if there is one, `projectId`. The card goes to the bottom of the list. The project can belong to any team but must not be archived.
-- `PATCH /api/v1/cards/{id}` takes `version` and what changes: `title`, `projectId` (null removes it). Send the `version` you last received. Each change adds 1 to it.
+- `PATCH /api/v1/cards/{id}` takes `version` and what changes: `title`, `projectId` (null removes it), `archived`. Send the `version` you last received. Each change adds 1 to it.
 - `PATCH /api/v1/cards/{id}/move` takes `version`, `columnId` (the list it goes to, also when that is its own list) and `afterCardId` (the card it comes after, or null for the top). It sets `completedAt` in the Done list and clears it elsewhere. A card that is already there keeps its `version`.
+- A restored card goes to the bottom of its list. If that list is archived the answer is 409: restore the list first. An archived card cannot be changed, except in the request that restores it.
 - 409 with `details.card` means that someone else changed the card first. Show that card and let the user try again. Other 409 answers have no `details.card`: the board is closed, or the card or list is archived.
 
-The calls that archive cards are being added during M2. Live events and push notifications come in M4.
+Live events and push notifications come in M4.
 
 ## Asking for API changes
 
