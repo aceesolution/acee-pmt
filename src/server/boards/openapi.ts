@@ -74,3 +74,18 @@ documentRoute({
   response: { status: 204, description: "Not starred" },
   errors: [401, 403, 404],
 });
+
+documentRoute({
+  method: "get",
+  path: "/api/v1/boards/{id}/archived",
+  operationId: "getBoardArchive",
+  summary: "The archived lists and cards of a board, the last archived first",
+  tag: "Boards",
+  params: boardIdParams,
+  response: {
+    status: 200,
+    description: "The archive",
+    schema: z.object({ columns: z.array(columnSchema), cards: z.array(cardSchema) }),
+  },
+  errors: [401, 404],
+});

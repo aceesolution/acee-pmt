@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { generateNKeysBetween } from "fractional-indexing";
 import { byName } from "@/db/by-name";
 import { db } from "@/db/client";
@@ -59,6 +59,30 @@ export async function getBoard(viewer: Actor, id: string) {
           .innerJoin(columns, eq(columns.id, cards.columnId))
           .where(and(activeLists, isNull(cards.archivedAt)))
           .orderBy(columns.position, columns.id, cards.position, cards.id),
+      };
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
+
+/** The board's archived lists and cards, the last archived first. */
+export async function getArchive(id: string) {
+  return db.transaction(
+    async (tx) => {
+      const [board] = await tx.select({ id: boards.id }).from(boards).where(eq(boards.id, id));
+      if (!board) throw new ApiError("NOT_FOUND", "Board not found");
+      return {
+        columns: await tx
+          .select(columnColumns)
+          .from(columns)
+          .where(and(eq(columns.boardId, id), isNotNull(columns.archivedAt)))
+          .orderBy(desc(columns.archivedAt), columns.id),
+        cards: await tx
+          .select(cardColumns)
+          .from(cards)
+          .innerJoin(columns, eq(columns.id, cards.columnId))
+          .where(and(eq(columns.boardId, id), isNotNull(cards.archivedAt)))
+          .orderBy(desc(cards.archivedAt), cards.id),
       };
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },

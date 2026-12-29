@@ -628,6 +628,9 @@
               "null"
             ],
             "format": "uuid"
+          },
+          "archived": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -2323,6 +2326,101 @@
         }
       }
     },
+    "/api/v1/boards/{id}/archived": {
+      "get": {
+        "operationId": "getBoardArchive",
+        "summary": "The archived lists and cards of a board, the last archived first",
+        "tags": [
+          "Boards"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The archive",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "columns": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Column"
+                      }
+                    },
+                    "cards": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Card"
+                      }
+                    }
+                  },
+                  "required": [
+                    "columns",
+                    "cards"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not logged in (UNAUTHENTICATED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (NOT_FOUND)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input (VALIDATION_FAILED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Server error (INTERNAL)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/boards/{id}/columns": {
       "post": {
         "operationId": "createColumn",
@@ -3014,7 +3112,7 @@
       },
       "patch": {
         "operationId": "updateCard",
-        "summary": "Change a card's title or project (admin, or lead or member of the team)",
+        "summary": "Change a card's title or project (admin, or lead or member of the team), archive or restore it (admin or lead)",
         "tags": [
           "Cards"
         ],
