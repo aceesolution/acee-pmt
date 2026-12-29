@@ -3,7 +3,7 @@
 import { type Ref, useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { api } from "@/lib/api-client";
-import { focusIsLost } from "@/lib/focus";
+import { focusIsLost, isEscape } from "@/lib/focus";
 import { useAction } from "../../use-action";
 import { type Card, type Column, List } from "./list";
 
@@ -158,7 +158,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
       method="post"
       className="w-[min(18rem,82vw)] shrink-0 space-y-3 rounded-xl bg-card p-3"
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.nativeEvent.isComposing) close();
+        if (isEscape(event)) close();
       }}
       onSubmit={(event) => {
         event.preventDefault();

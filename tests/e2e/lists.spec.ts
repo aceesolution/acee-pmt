@@ -282,9 +282,16 @@ test("saving a list that someone just archived says where it went", async ({ pag
   await settingsOf(page, "Review").click();
   await page.getByLabel("List name").fill("Checking");
   expect((await page.request.patch(`/api/v1/columns/${review.id}`, { data: { archived: true } })).ok()).toBe(true);
+  // On a phone the reason is off the screen at first. Safari focuses the lists, not the clicked button.
+  await page.setViewportSize({ width: 375, height: 667 });
+  await page.route("**/api/v1/columns/*", async (route) => {
+    await page.getByRole("group", { name: "Lists" }).focus();
+    await route.continue();
+  });
   await page.getByRole("button", { name: "Save" }).click();
   await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Done"]);
-  await expect(formError(page)).toContainText("archived");
+  await expect(formError(page)).toHaveText("Your change was saved, but this list is archived now.");
+  await expect(formError(page)).toBeInViewport();
   await expect(page.locator(":focus")).toContainText("archived");
 });
 
@@ -303,6 +310,8 @@ test("the old list name can be saved again after an answer got lost", async ({ p
   await name.press("Enter");
   await expect(formError(page)).toBeVisible();
   await page.unroute("**/api/v1/columns/*");
+  // The change was saved after all, and the board shows it.
+  await expect(settingsOf(page, "Checking")).toBeVisible();
 
   await name.fill("Review");
   await name.press("Enter");
@@ -338,6 +347,7 @@ test("Escape that only cancels a suggestion while typing keeps the form open", a
     await open.click();
     await name.fill("Checking");
     await name.dispatchEvent("keydown", { key: "Escape", isComposing: true });
+    await name.dispatchEvent("keydown", { key: "Escape", keyCode: 229 }); // Safari
     await expect(name).toHaveValue("Checking");
     await name.press("Escape");
     await expect(name).toHaveCount(0);
@@ -386,4 +396,20 @@ test("a name that was refused and put back does not undo someone else's new name
   await page.getByLabel("Card limit").fill("5");
   await page.getByRole("button", { name: "Save" }).click();
   await expect(region(page, "QA").getByText("1 / 5")).toBeVisible();
+});
+
+test("open list settings follow someone else's change to a field that was not touched", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
+  await hydrated(settingsOf(page, "To Do"));
+  await settingsOf(page, "To Do").click();
+  await page.getByLabel("List name").fill("Next");
+  expect((await page.request.patch(`/api/v1/columns/${columns[0].id}`, { data: { wipLimit: 7 } })).ok()).toBe(true);
+  await page.getByRole("button", { name: "Make this the Done list" }).click();
+  await expect(page.getByLabel("Card limit")).toHaveValue("7");
+  await expect(page.getByLabel("List name")).toHaveValue("Next");
+  await page.getByLabel("Card limit").fill("");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(region(page, "Next").getByText("0 / 7")).toHaveCount(0);
 });

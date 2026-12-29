@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { ApiClientError, api } from "@/lib/api-client";
-import { focusIsLost } from "@/lib/focus";
+import { focusIsLost, isEscape } from "@/lib/focus";
 import type { useAction } from "../../use-action";
 import type { Column } from "./list";
 
@@ -12,18 +12,18 @@ type Props = { column: Column; action: ReturnType<typeof useAction>; onClose: ()
 export function ListSettings({ column, action, onClose }: Props) {
   const { run, pending, error } = action;
   const form = useRef<HTMLFormElement>(null);
-  // What the form opened with: the list itself can change while the form is open.
-  const [from] = useState({ name: column.name, limit: column.wipLimit?.toString() ?? "" });
-  const [name, setName] = useState(from.name);
-  const [limit, setLimit] = useState(from.limit);
-  // An answer can get lost after the change was saved, so what was sent is sent again until it is refused.
-  const [sent, setSent] = useState<object>({});
+  // Null until it differs from the list, so that an untouched field follows someone else's change.
+  const [newName, setName] = useState<string | null>(null);
+  const [newLimit, setLimit] = useState<string | null>(null);
+  const oldLimit = column.wipLimit?.toString() ?? "";
+  const name = newName ?? column.name;
+  const limit = newLimit ?? oldLimit;
   const path = `/columns/${column.id}`;
 
   /** Only what was changed here, so that someone else's change to the other field stays. */
   const changes = {
-    ...((name.trim() !== from.name || "name" in sent) && { name }),
-    ...((limit !== from.limit || "wipLimit" in sent) && { wipLimit: limit === "" ? null : Number(limit) }),
+    ...(name.trim() !== column.name && { name }),
+    ...(limit !== oldLimit && { wipLimit: limit === "" ? null : Number(limit) }),
   };
   const changed = Object.keys(changes).length > 0;
 
@@ -32,21 +32,13 @@ export function ListSettings({ column, action, onClose }: Props) {
     if (column.isDone && focusIsLost()) form.current?.querySelector("input")?.focus();
   }, [column.isDone]);
 
-  async function patch(body: object) {
-    setSent({ ...sent, ...body });
-    try {
-      return await api<{ column: { archivedAt: string | null } }>(path, { method: "PATCH", body });
-    } catch (err) {
-      if (err instanceof ApiClientError && err.code !== "INTERNAL") setSent(sent); // Nothing was saved.
-      throw err;
-    }
-  }
+  const patch = (body: object) => api<{ column: { archivedAt: string | null } }>(path, { method: "PATCH", body });
 
   async function save() {
     const saved = await patch(changes);
     // The API also changes archived lists, but this one is about to disappear from the board.
     if (saved.column.archivedAt) {
-      throw new ApiClientError("CONFLICT", "Your change was saved, but someone else archived this list.", {});
+      throw new ApiClientError("CONFLICT", "Your change was saved, but this list is archived now.", {});
     }
   }
 
@@ -56,11 +48,11 @@ export function ListSettings({ column, action, onClose }: Props) {
   return (
     <form
       ref={form}
-      aria-label={`Settings for ${from.name}`}
+      aria-label={`Settings for ${column.name}`}
       method="post"
       className="min-h-0 space-y-3 overflow-y-auto rounded-b-xl border-bs border-line bg-card p-3"
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.nativeEvent.isComposing && !pending) onClose();
+        if (isEscape(event) && !pending) onClose();
       }}
       onSubmit={(event) => {
         event.preventDefault();
@@ -76,7 +68,7 @@ export function ListSettings({ column, action, onClose }: Props) {
         autoComplete="off"
         readOnly={pending}
         value={name}
-        onChange={(e) => setName(e.target.value)}
+        onChange={(e) => setName(e.target.value === column.name ? null : e.target.value)}
       />
       <Field
         label="Card limit"
@@ -87,7 +79,7 @@ export function ListSettings({ column, action, onClose }: Props) {
         hint="Shows a warning when the list has more cards. Empty means no limit."
         readOnly={pending}
         value={limit}
-        onChange={(e) => setLimit(e.target.value)}
+        onChange={(e) => setLimit(e.target.value === oldLimit ? null : e.target.value)}
       />
       <ErrorText>{error}</ErrorText>
       <div className="flex flex-wrap gap-2">
