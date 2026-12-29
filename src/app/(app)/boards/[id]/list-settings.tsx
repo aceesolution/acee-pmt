@@ -16,7 +16,7 @@ export function ListSettings({ column, action, onClose }: Props) {
   const [from] = useState({ name: column.name, limit: column.wipLimit?.toString() ?? "" });
   const [name, setName] = useState(from.name);
   const [limit, setLimit] = useState(from.limit);
-  // An answer can get lost after the change was saved, so what was sent once is sent again.
+  // An answer can get lost after the change was saved, so what was sent is sent again until it is refused.
   const [sent, setSent] = useState<object>({});
   const path = `/columns/${column.id}`;
 
@@ -32,9 +32,14 @@ export function ListSettings({ column, action, onClose }: Props) {
     if (column.isDone && focusIsLost()) form.current?.querySelector("input")?.focus();
   }, [column.isDone]);
 
-  function patch(body: object) {
+  async function patch(body: object) {
     setSent({ ...sent, ...body });
-    return api<{ column: { archivedAt: string | null } }>(path, { method: "PATCH", body });
+    try {
+      return await api<{ column: { archivedAt: string | null } }>(path, { method: "PATCH", body });
+    } catch (err) {
+      if (err instanceof ApiClientError && err.code !== "INTERNAL") setSent(sent); // Nothing was saved.
+      throw err;
+    }
   }
 
   async function save() {

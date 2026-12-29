@@ -288,25 +288,6 @@ test("saving a list that someone just archived says where it went", async ({ pag
   await expect(page.locator(":focus")).toContainText("archived");
 });
 
-test("list settings cannot be changed while they are being saved", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
-  let answer = () => {};
-  const held = new Promise<void>((resolve) => (answer = resolve));
-  await page.route("**/api/v1/columns/*", async (route) => {
-    await held;
-    await route.continue();
-  });
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
-  await page.getByLabel("List name").fill("Checking");
-  await page.getByLabel("List name").press("Enter");
-  await expect(page.getByLabel("List name")).not.toBeEditable();
-  await expect(page.getByLabel("Card limit")).not.toBeEditable();
-  answer();
-  await expect(settingsOf(page, "Checking")).toBeFocused();
-});
-
 test("the old list name can be saved again after an answer got lost", async ({ page }) => {
   await logInAs(page, await createMember("team_lead"));
   await createBoard(page, uniqueName());
@@ -361,4 +342,48 @@ test("Escape that only cancels a suggestion while typing keeps the form open", a
     await name.press("Escape");
     await expect(name).toHaveCount(0);
   }
+});
+
+test("while list settings are being saved they are locked, and another form can be used", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  await page.route("**/api/v1/columns/*", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  await page.getByLabel("Card limit").fill("5");
+  await page.getByLabel("Card limit").press("Enter");
+  await expect(page.getByLabel("List name")).not.toBeEditable();
+  await expect(page.getByLabel("Card limit")).not.toBeEditable();
+  await page.getByRole("button", { name: "Add a list" }).click();
+  const name = page.getByRole("form", { name: "Add a list" }).getByLabel("List name");
+  await name.fill("Testing");
+  answer();
+  await expect(region(page, "Review").getByText("0 / 5")).toBeVisible();
+  await expect(page.getByLabel("Card limit")).toHaveCount(0);
+  await expect(name).toBeFocused();
+});
+
+test("a name that was refused and put back does not undo someone else's new name", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  await addCards(page, "Review", 1);
+  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
+  const review = columns.find((column: { name: string }) => column.name === "Review");
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
+  const name = page.getByLabel("List name");
+  await name.fill("Checking");
+  await page.getByRole("button", { name: "Archive list" }).click();
+  await expect(formError(page)).toContainText("still has cards");
+
+  expect((await page.request.patch(`/api/v1/columns/${review.id}`, { data: { name: "QA" } })).ok()).toBe(true);
+  await name.fill("Review");
+  await page.getByLabel("Card limit").fill("5");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(region(page, "QA").getByText("1 / 5")).toBeVisible();
 });

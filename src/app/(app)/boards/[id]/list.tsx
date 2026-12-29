@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 import { secondaryButtonClass } from "@/components/ui";
 import { useCollapsedList } from "@/lib/collapsed-list";
+import { focusIsLost } from "@/lib/focus";
 import type { useAction } from "../../use-action";
 import { ListSettings } from "./list-settings";
 
@@ -34,9 +35,11 @@ export function List({ column, cards, canManage, settings, editing, locked, onEd
 
   useEffect(() => {
     if (editing || !refocus.current) return;
+    refocus.current = false;
+    // Saving takes a moment, and the user may be typing somewhere else by now.
+    if (!focusIsLost()) return;
     // The settings button is missing if the list was collapsed in another tab, or the board was closed.
     (settingsButton.current ?? collapseButton.current)?.focus();
-    refocus.current = false;
   }, [editing]);
 
   function closeSettings() {
