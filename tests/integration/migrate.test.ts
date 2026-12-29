@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { Pool } from "pg";
+import { Client } from "pg";
 import { afterEach, describe, expect, it } from "vitest";
 import { pool } from "@/db/client";
 
@@ -31,7 +31,9 @@ describe("scripts/migrate.ts", () => {
       expect(code).toBe(0);
     }
 
-    const migrated = new Pool({ connectionString: url.href });
+    // Not a Pool: its end() returns before the connection is closed, and dropping the database then cuts it off.
+    const migrated = new Client({ connectionString: url.href });
+    await migrated.connect();
     try {
       const { rows } = await migrated.query("select to_regclass('public.teams') as app, to_regclass('pgboss.job') as jobs");
       expect(rows).toEqual([{ app: "teams", jobs: "pgboss.job" }]);
