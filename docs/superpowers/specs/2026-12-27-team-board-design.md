@@ -499,6 +499,24 @@ Field `name`, on `POST /api/v1/teams` and `PATCH /api/v1/teams/{id}`. Tests are 
 
 An archived list can still be renamed and given a limit.
 
+### List order and the Done marker
+
+`PATCH /api/v1/columns/{id}/move` and `POST /api/v1/columns/{id}/make-done`. Tests are in `tests/integration/column-order.test.ts`. "Both" means the test runs for moving and for marking.
+
+| Rule | Where enforced | Accepts (test) | Rejects (test) |
+|---|---|---|---|
+| A session is required, `id` is a UUID of an existing list | route wrapper, service | `moves it to the front` | both: `answers no session with 401`, `answers an id that is not a UUID with 422`, `answers an unknown id with 404` |
+| Admins manage every board's lists, team leads their own team's | service (`assertCanOnTeam`) | both: `answers a … on their own team and … on another`, for each role | the same test: 403 |
+| Role, team and active state are read again when the change is written | service (`lockActor`) | | both: `is refused when the lead is demoted while the request is in flight` |
+| A closed board's lists do not change; 403 comes before 409 | service (`assertOpen`) | | both: `answers 409 on a closed board, but 403 to someone who may not change it` |
+| An archived list is not moved or marked | service (`assertActive`) | | both: `answers 409 for an archived list` |
+| `afterColumnId` is required: a UUID, or null for the first place | schema | `moves it to the front` | `rejects no place with 422`, `rejects a place that is not a UUID with 422` |
+| `afterColumnId` is another active list of the same board | service (`placeAfter`) | `moves it to the middle`, `moves it to the end` | `rejects a place that is not another active list of the board with 422` |
+| No two active lists share a place | service (`lockBoard`) | `gives two lists moved to one place at once different keys` | |
+| A board keeps exactly one Done list | service, unique index | `leaves one Done list after two requests at once` | |
+| Cards are completed while their list is the Done list, archived cards too. Their `version` stays | service | `marks the list, completes its cards and reopens those of the old one, archived ones too` | |
+| A request that changes nothing writes nothing | service | `writes nothing when it is already there`, `writes nothing when the list is already Done` | |
+
 ### First admin
 
 `pnpm create-admin --email <email> --name <name>`, run on the server. It writes to the database without the API, so it applies these rules itself; a run that breaks one exits with code 1 and creates no user. The account is an active admin with no team. Tests are in `tests/integration/create-admin.test.ts`, which runs the script as a child process.
