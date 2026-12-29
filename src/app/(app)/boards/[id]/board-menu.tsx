@@ -7,14 +7,19 @@ import { api } from "@/lib/api-client";
 import type { BoardBackground } from "@/lib/board-backgrounds";
 import { useAction } from "../../use-action";
 
-type Board = { id: string; name: string; background: BoardBackground; closed: boolean; starred: boolean };
+type Settings = { name: string; background: BoardBackground };
+type Board = Settings & { id: string; closed: boolean; starred: boolean };
 
 /** The star is for everyone. `canManage` adds the settings, or on a closed board only reopening. */
 export function BoardMenu({ board, canManage }: { board: Board; canManage: boolean }) {
   const { run, pending, error, clearError } = useAction();
-  const [draft, setDraft] = useState<{ name: string; background: BoardBackground } | null>(null);
+  /** `from` is what the form opened with: the board itself can change while the form is open. */
+  const [draft, setDraft] = useState<(Settings & { from: Settings }) | null>(null);
   const manageButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
+
+  // Someone else closed the board, or took away the right to manage it.
+  if (draft && (board.closed || !canManage)) setDraft(null);
 
   // Whatever closed the form or replaced the button, the focus goes to the button that is there now.
   useEffect(() => {
@@ -24,14 +29,22 @@ export function BoardMenu({ board, canManage }: { board: Board; canManage: boole
   }, [draft, pending, board.closed]);
 
   function update(changes: object, success: string) {
+    refocus.current = true;
     void run(
       () => api(`/boards/${board.id}`, { method: "PATCH", body: changes }),
       success,
-      () => {
-        refocus.current = true;
-        setDraft(null);
-      },
+      () => setDraft(null),
     );
+  }
+
+  /** Only what was changed here, so that someone else's change to the other field stays. */
+  function draftChanges(): Partial<Settings> {
+    if (!draft) return {};
+    const name = draft.name.trim();
+    return {
+      ...(name !== draft.from.name && { name }),
+      ...(draft.background !== draft.from.background && { background: draft.background }),
+    };
   }
 
   function dismiss() {
@@ -42,22 +55,18 @@ export function BoardMenu({ board, canManage }: { board: Board; canManage: boole
 
   function save(event: React.FormEvent) {
     event.preventDefault();
-    if (!draft) return;
-    const name = draft.name.trim();
-    // Only what was changed here, so that someone else's change to the other field stays.
-    const changes = {
-      ...(name !== board.name && { name }),
-      ...(draft.background !== board.background && { background: draft.background }),
-    };
+    const changes = draftChanges();
     if (Object.keys(changes).length === 0) return dismiss();
     update(changes, "Board settings saved");
   }
 
-  const toggleStar = () =>
-    run(
+  function toggleStar() {
+    refocus.current = false;
+    void run(
       () => api(`/boards/${board.id}/star`, { method: board.starred ? "DELETE" : "PUT" }),
       board.starred ? `${board.name} is no longer starred` : `${board.name} starred`,
     );
+  }
 
   return (
     <>
@@ -103,7 +112,8 @@ export function BoardMenu({ board, canManage }: { board: Board; canManage: boole
                 if (pending) return;
                 if (draft) return dismiss();
                 clearError();
-                setDraft({ name: board.name, background: board.background });
+                const { name, background } = board;
+                setDraft({ name, background, from: { name, background } });
               }}
             >
               Board settings
@@ -146,7 +156,7 @@ export function BoardMenu({ board, canManage }: { board: Board; canManage: boole
                 aria-disabled={pending}
                 aria-describedby="close-board-hint"
                 className={`${secondaryButtonClass} ms-auto min-h-11`}
-                onClick={() => update({ closed: true }, `${board.name} closed`)}
+                onClick={() => update({ ...draftChanges(), closed: true }, "Board closed")}
               >
                 Close board
               </button>
