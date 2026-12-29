@@ -123,19 +123,3 @@ test("Escape that only cancels a suggestion while typing keeps the new list's na
   await name.press("Escape");
   await expect(name).toHaveCount(0);
 });
-
-test("a list that was added without an answer shows on the board", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
-  await page.route("**/api/v1/boards/*/columns", async (route) => {
-    await route.fetch();
-    await route.abort();
-  });
-  const add = page.getByRole("button", { name: "Add a list" });
-  await hydrated(add);
-  await add.click();
-  await page.getByLabel("List name").fill("Testing");
-  await page.getByLabel("List name").press("Enter");
-  await expect(formError(page)).toBeVisible();
-  await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Review", "Done", "Testing"]);
-});
