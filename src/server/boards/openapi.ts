@@ -1,6 +1,6 @@
 import { documentRoute } from "@/server/http/openapi";
 import { z } from "@/server/http/zod";
-import { boardSchema, createBoardBody, listBoardsQuery } from "./schemas";
+import { boardIdParams, boardSchema, cardSchema, columnSchema, createBoardBody, listBoardsQuery } from "./schemas";
 
 documentRoute({
   method: "get",
@@ -22,4 +22,19 @@ documentRoute({
   body: createBoardBody,
   response: { status: 201, description: "Created", schema: z.object({ board: boardSchema }) },
   errors: [401, 403],
+});
+
+documentRoute({
+  method: "get",
+  path: "/api/v1/boards/{id}",
+  operationId: "getBoard",
+  summary: "Open a board with its active lists and cards, both in display order",
+  tag: "Boards",
+  params: boardIdParams,
+  response: {
+    status: 200,
+    description: "The board",
+    schema: z.object({ board: boardSchema, columns: z.array(columnSchema), cards: z.array(cardSchema) }),
+  },
+  errors: [401, 404],
 });

@@ -14,6 +14,35 @@ export const boardSchema = z
   })
   .openapi("Board");
 
+export const columnSchema = z
+  .object({
+    id: z.uuid(),
+    boardId: z.uuid(),
+    name: z.string(),
+    isDone: z.boolean(),
+    wipLimit: z.int().min(1).max(999).nullable(),
+    archivedAt: z.iso.datetime().nullable(),
+  })
+  .openapi("Column");
+
+export const cardSchema = z
+  .object({
+    id: z.uuid(),
+    boardId: z.uuid(),
+    columnId: z.uuid(),
+    projectId: z.uuid().nullable(),
+    title: z.string(),
+    version: z.int(),
+    createdBy: z.uuid(),
+    completedAt: z.iso.datetime().nullable(),
+    archivedAt: z.iso.datetime().nullable(),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+  })
+  .openapi("Card");
+
+export const boardIdParams = z.object({ id: idSchema });
+
 export const listBoardsQuery = z.object({
   includeClosed: z
     .enum(["true", "false"])
