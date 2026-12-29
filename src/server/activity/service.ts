@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import type { Tx } from "@/db/client";
 import { activity } from "@/db/schema";
 
@@ -13,5 +14,6 @@ export async function recordActivity(
   tx: Tx,
   entry: { boardId: string; cardId?: string; actorId: string; type: ActivityType; data?: Record<string, unknown> },
 ): Promise<void> {
-  await tx.insert(activity).values(entry);
+  // now() is the start of the transaction, so it is the same for every row that one request writes.
+  await tx.insert(activity).values({ ...entry, createdAt: sql`clock_timestamp()` });
 }

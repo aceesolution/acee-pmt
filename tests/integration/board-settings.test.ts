@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { countDistinct, eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { GET, PATCH } from "@/app/api/v1/boards/[id]/route";
 import { DELETE, PUT } from "@/app/api/v1/boards/[id]/star/route";
@@ -28,7 +28,7 @@ async function setup(values?: Partial<typeof boards.$inferInsert>) {
 }
 
 const stored = async (id: string) => (await db.select().from(boards).where(eq(boards.id, id)))[0];
-const history = () => db.select({ type: activity.type, data: activity.data }).from(activity).orderBy(activity.type);
+const history = () => db.select({ type: activity.type, data: activity.data }).from(activity).orderBy(activity.createdAt);
 
 describe("changing a board", () => {
   it("renames it and returns the board", async () => {
@@ -65,6 +65,14 @@ describe("changing a board", () => {
     const reopened = await update(lead.headers, board.id, { closed: false });
     expect(reopened.body.board.closedAt).toBeNull();
     expect((await history()).map((a) => a.type)).toEqual(["board.closed", "board.reopened"]);
+  });
+
+  it("keeps the order of several changes in one request", async () => {
+    const { lead, board } = await setup();
+    await update(lead.headers, board.id, { name: "Shop", background: "red", closed: true });
+    expect((await history()).map((a) => a.type)).toEqual(["board.renamed", "board.background_changed", "board.closed"]);
+    // Equal times would come back in any order. Counted by the database, because a Date drops microseconds.
+    expect(await db.select({ times: countDistinct(activity.createdAt) }).from(activity)).toEqual([{ times: 3 }]);
   });
 
   it("writes nothing when nothing changes", async () => {
