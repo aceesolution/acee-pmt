@@ -25,9 +25,10 @@ async function changeList(page: Page, name: string, data: object) {
 }
 
 /** A new board of a new team lead, with the settings of one of its lists open. */
-async function openSettings(page: Page, list: string) {
+async function openSettings(page: Page, list: string, cards = 0) {
   await logInAs(page, await createMember("team_lead"));
   await createBoard(page, uniqueName());
+  if (cards > 0) await addCards(page, list, cards);
   await hydrated(settingsOf(page, list));
   await settingsOf(page, list).click();
 }
@@ -326,10 +327,7 @@ test("the reason a list change failed goes away when it is dismissed or the boar
 });
 
 test("closing the board while a list's settings are open leaves the focus on Reopen board", async ({ page }) => {
-  await openSettings(page, "Review");
-  await addCards(page, "Review", 1);
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
+  await openSettings(page, "Review", 1);
   await page.getByRole("button", { name: "Archive list" }).click();
   await expect(formError(page)).toContainText("still has cards");
   await page.getByRole("button", { name: "Board settings" }).click();
@@ -374,7 +372,6 @@ test("archiving a list does not scroll away to the open form for a new one", asy
 
 test("the old list name can be saved again after an answer got lost", async ({ page }) => {
   await openSettings(page, "Review");
-  const board = `/api/v1${new URL(page.url()).pathname}`;
   const name = page.getByLabel("List name");
   await page.route("**/api/v1/columns/*", async (route) => {
     await route.fetch();
@@ -398,8 +395,7 @@ test("the old list name can be saved again after an answer got lost", async ({ p
   await name.fill("Review");
   await name.press("Enter");
   await expect(settingsOf(page, "Review")).toBeFocused();
-  const { columns } = await (await page.request.get(board)).json();
-  expect(columns.map((column: { name: string }) => column.name)).toEqual(["To Do", "In Progress", "Review", "Done"]);
+  await expect(listNames(page)).toHaveText(["To Do", "In Progress", "Review", "Done"]);
 });
 
 test("closing the settings of a list that another tab collapsed keeps the focus on the list", async ({ page }) => {
@@ -449,11 +445,7 @@ test("while list settings are being saved they are locked, and another form can 
 });
 
 test("a name that was refused and put back does not undo someone else's new name", async ({ page }) => {
-  await logInAs(page, await createMember("team_lead"));
-  await createBoard(page, uniqueName());
-  await addCards(page, "Review", 1);
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
+  await openSettings(page, "Review", 1);
   const name = page.getByLabel("List name");
   await name.fill("Checking");
   await page.getByRole("button", { name: "Archive list" }).click();
