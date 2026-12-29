@@ -1,8 +1,9 @@
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
+import { GET as GET_ONE } from "@/app/api/v1/boards/[id]/route";
 import { GET, POST } from "@/app/api/v1/boards/route";
 import { db } from "@/db/client";
-import { activity, boards, boardStars, columns, user } from "@/db/schema";
+import { activity, boards, boardStars, cards, columns, user } from "@/db/schema";
 import { boardBackgrounds } from "@/lib/board-backgrounds";
 import { roles } from "@/lib/roles";
 import { insertTeam, waitForBlocked } from "./helpers/db";
@@ -15,6 +16,7 @@ type Headers = Record<string, string>;
 
 const create = (headers: Headers, body: unknown) => call(POST, { method: "POST", headers, body });
 const list = (headers: Headers, query = "") => call(GET, { headers, path: `/api/v1/boards${query}` });
+const read = (headers: Headers, id: string) => call(GET_ONE, { headers, params: { id } });
 
 async function setup() {
   const admin = await loginAs("admin");
@@ -49,9 +51,18 @@ describe("creating a board", () => {
       starred: false,
     });
 
-    const lists = await db.select().from(columns).orderBy(columns.position);
-    expect(lists.map(({ boardId, name, isDone }) => ({ boardId, name, isDone }))).toEqual(
-      ["To Do", "In Progress", "Review", "Done"].map((name) => ({ boardId: board.id, name, isDone: name === "Done" })),
+    const opened = await read(admin.headers, board.id);
+    expect(opened.body.board).toEqual(board);
+    expect(opened.body.cards).toEqual([]);
+    expect(opened.body.columns).toEqual(
+      ["To Do", "In Progress", "Review", "Done"].map((name) => ({
+        id: expect.any(String),
+        boardId: board.id,
+        name,
+        isDone: name === "Done",
+        wipLimit: null,
+        archivedAt: null,
+      })),
     );
   });
 
@@ -206,5 +217,74 @@ describe("listing boards", () => {
 
     expect((await list(other.headers)).body.boards).toMatchObject([{ id: board.id, starred: true }]);
     expect((await list(admin.headers)).body.boards).toMatchObject([{ id: board.id, starred: false }]);
+    expect((await read(other.headers, board.id)).body.board.starred).toBe(true);
+    expect((await read(admin.headers, board.id)).body.board.starred).toBe(false);
+  });
+});
+
+describe("opening a board", () => {
+  it("returns active lists and cards in order, and leaves archived ones out", async () => {
+    const { admin, team } = await setup();
+    const board = await insertBoard(team.id, admin.user.id);
+    const archivedAt = new Date();
+    const [second, first, archivedList] = await db
+      .insert(columns)
+      .values([
+        { boardId: board.id, name: "Second", position: "a1" },
+        { boardId: board.id, name: "First", position: "a0" },
+        { boardId: board.id, name: "Archived", position: "a2", archivedAt },
+      ])
+      .returning();
+    const card = { boardId: board.id, createdBy: admin.user.id };
+    await db.insert(cards).values([
+      { ...card, columnId: second.id, title: "C", position: "a0" },
+      { ...card, columnId: first.id, title: "B", position: "a1" },
+      { ...card, columnId: first.id, title: "A", position: "Zz" },
+      { ...card, columnId: first.id, title: "Archived", position: "a2", archivedAt },
+      { ...card, columnId: archivedList.id, title: "In an archived list", position: "a0", archivedAt },
+    ]);
+
+    const { body } = await read(admin.headers, board.id);
+    expect(body.columns.map((c: { name: string }) => c.name)).toEqual(["First", "Second"]);
+    expect(body.cards.map((c: { title: string }) => c.title)).toEqual(["A", "B", "C"]);
+    expect(body.cards[0]).toEqual({
+      id: expect.any(String),
+      boardId: board.id,
+      columnId: first.id,
+      projectId: null,
+      title: "A",
+      version: 1,
+      createdBy: admin.user.id,
+      completedAt: null,
+      archivedAt: null,
+      createdAt: expect.any(String),
+      updatedAt: expect.any(String),
+    });
+  });
+
+  it("leaves out the lists and cards of other boards", async () => {
+    const { admin, team } = await setup();
+    const board = await insertBoard(team.id, admin.user.id);
+    await create(admin.headers, { teamId: team.id, name: "Other" });
+    expect((await read(admin.headers, board.id)).body.columns).toEqual([]);
+  });
+
+  it.each(roles)("lets a %s open a closed board of another team", async (role) => {
+    const team = await insertTeam("Development");
+    const otherTeam = await insertTeam("Media");
+    const viewer = await loginAs(role, { teamId: team.id });
+    const board = await insertBoard(otherTeam.id, viewer.user.id, { closedAt: new Date() });
+    const res = await read(viewer.headers, board.id);
+    expect(res.status).toBe(200);
+    expect(res.body.board.closedAt).toEqual(expect.any(String));
+  });
+
+  it.each([
+    ["no session", 401, UNKNOWN_ID, false],
+    ["an id that is not a UUID", 422, "website", true],
+    ["an unknown id", 404, UNKNOWN_ID, true],
+  ])("answers %s with %i", async (_label, status, id, signedIn) => {
+    const { admin } = await setup();
+    expect((await read(signedIn ? admin.headers : {}, id)).status).toBe(status);
   });
 });
