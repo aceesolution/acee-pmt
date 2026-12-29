@@ -11,9 +11,10 @@ export default async function AppLayout({ children }: LayoutProps<"/">) {
   const user = await requireUser();
 
   return (
-    <div className="min-h-dvh">
+    // A page with a data-wide element gets the full width, and exactly the height of the screen.
+    <div className="group/app flex min-h-dvh flex-col has-data-wide:h-dvh">
       <header className="border-be border-line bg-card">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-6 px-4 sm:px-6">
+        <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-6 px-4 group-has-data-wide/app:max-w-none sm:px-6">
           <AppNav isAdmin={user.role === "admin"} />
           <div className="ms-auto flex min-w-0 flex-1 items-center justify-end gap-3 py-2 text-sm">
             <span className="min-w-0 text-end wrap-anywhere">{user.name}</span>
@@ -22,7 +23,9 @@ export default async function AppLayout({ children }: LayoutProps<"/">) {
         </div>
       </header>
       <Announcer>
-        <main className="mx-auto max-w-5xl px-4 pbs-6 pbe-24 sm:px-6">{children}</main>
+        <main className="mx-auto w-full max-w-5xl px-4 pbs-6 pbe-24 has-data-wide:flex has-data-wide:min-h-0 has-data-wide:max-w-none has-data-wide:flex-1 has-data-wide:flex-col has-data-wide:p-0 sm:px-6">
+          {children}
+        </main>
       </Announcer>
       <SessionRefresh />
     </div>
