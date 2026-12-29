@@ -225,6 +225,22 @@ test("the reason a list was not added goes away when it is dismissed or the boar
   }
 });
 
+test("a list that goes away does not scroll the board to the open form for a new one", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 667 });
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const { columns } = await (await page.request.get(`/api/v1${new URL(page.url()).pathname}`)).json();
+  await page.getByRole("button", { name: "Add a list" }).click();
+  await expect(page.getByLabel("List name")).toBeInViewport();
+  await page.getByRole("group", { name: "Lists" }).evaluate((strip) => strip.scrollTo({ left: 0, behavior: "instant" }));
+
+  // Someone else archives a list, and another change shows that.
+  expect((await page.request.patch(`/api/v1/columns/${columns[0].id}`, { data: { archived: true } })).ok()).toBe(true);
+  await page.getByRole("button", { name: "Star" }).click();
+  await expect(listNames(page)).toHaveText(["In Progress", "Review", "Done"]);
+  await expect(page.getByRole("region", { name: "In Progress" })).toBeInViewport({ ratio: 0.9 });
+});
+
 test("a list that was added without an answer shows on the board", async ({ page, context }) => {
   await logInAs(page, await createMember("team_lead"));
   await createBoard(page, uniqueName());
