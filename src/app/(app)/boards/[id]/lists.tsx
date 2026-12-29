@@ -10,8 +10,44 @@ import { type Card, type Column, List } from "./list";
 type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boolean };
 
 export function Lists({ boardId, columns, cards, canManage }: Props) {
+  const settings = useAction();
+  // The list whose settings are open. Kept here with the error, because the list itself can go away.
+  const [editing, setEditing] = useState<string | null>(null);
+  const [timesLost, setTimesLost] = useState(0);
+  const scroller = useRef<HTMLDivElement>(null);
+  const refused = useRef<HTMLDivElement>(null);
+
+  const editable = canManage && columns.some((column) => column.id === editing);
+  const { error, pending } = settings;
+  const [wasPending, setWasPending] = useState(pending);
+  if (pending !== wasPending) setWasPending(pending);
+
+  // The list was archived, here or by someone else, or this person may not change it any more.
+  if (editing !== null && !editable) {
+    setEditing(null);
+    // Only a change that ends right now can have failed for this reason; an older error is about something else.
+    if (!pending && !wasPending) settings.clearError();
+    setTimesLost(timesLost + 1);
+  }
+
+  useClearOnReturn(canManage, settings.clearError);
+
+  // The settings took the focus with them.
+  useEffect(() => {
+    if (timesLost > 0 && focusIsLost()) scroller.current?.focus();
+  }, [timesLost]);
+
+  // The reason can come later than that, and is at the start of the lists, maybe off the screen.
+  const reason = editing === null && error;
+  useEffect(() => {
+    if (!reason) return;
+    if (focusIsLost()) refused.current?.focus();
+    else refused.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [reason]);
+
   return (
     <div
+      ref={scroller}
       role="group"
       aria-label="Lists"
       tabIndex={0}
@@ -19,11 +55,21 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
       // Relative, so that the visually hidden text inside scrolls with it and does not widen the page.
       className="relative flex min-h-64 flex-1 items-start gap-3 overflow-x-auto overscroll-x-contain px-4 pbe-4 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink sm:px-6"
     >
+      {reason && <Refused ref={refused} error={reason} onDismiss={settings.clearError} />}
       {columns.map((column) => (
         <List
           key={column.id}
+          boardId={boardId}
           column={column}
           cards={cards.filter((card) => card.columnId === column.id)}
+          canManage={canManage}
+          settings={settings}
+          editing={editing === column.id}
+          locked={pending || (editing !== null && editing !== column.id)}
+          onEdit={(open) => {
+            settings.clearError();
+            setEditing(open ? column.id : null);
+          }}
         />
       ))}
       <AddList boardId={boardId} count={columns.length} canManage={canManage} />
