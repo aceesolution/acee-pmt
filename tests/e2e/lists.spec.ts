@@ -108,3 +108,18 @@ test("a list collapses even when the browser blocks storage", async ({ page }) =
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
 });
+
+test("Escape that only cancels a suggestion while typing keeps the new list's name", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const add = page.getByRole("button", { name: "Add a list" });
+  await hydrated(add);
+  await add.click();
+  const name = page.getByLabel("List name");
+  await name.fill("Testing");
+  await name.dispatchEvent("keydown", { key: "Escape", isComposing: true });
+  await name.dispatchEvent("keydown", { key: "Escape", keyCode: 229 }); // Safari
+  await expect(name).toHaveValue("Testing");
+  await name.press("Escape");
+  await expect(name).toHaveCount(0);
+});
