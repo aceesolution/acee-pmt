@@ -465,9 +465,19 @@ test("open list settings follow someone else's change to a field that was not to
   await page.getByRole("button", { name: "Make this the Done list" }).click();
   await expect(page.getByLabel("Card limit")).toHaveValue("7");
   await expect(page.getByLabel("List name")).toHaveValue("Next");
+  // Another way to write the same number is not a change, whether the page shows the new one yet or not.
+  await page.getByLabel("Card limit").fill("07");
+  await changeList(page, "To Do", { wipLimit: 8 });
+  await page.getByRole("button", { name: "Star" }).click();
+  await expect(page.getByLabel("Card limit")).toHaveValue("8");
+  await page.getByLabel("Card limit").fill("08");
+  await changeList(page, "To Do", { wipLimit: 9 });
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(region(page, "Next").getByText("0 / 9")).toBeVisible();
+  await settingsOf(page, "Next").click();
   await page.getByLabel("Card limit").fill("");
   await page.getByRole("button", { name: "Save" }).click();
-  await expect(region(page, "Next").getByText("0 / 7")).toHaveCount(0);
+  await expect(region(page, "Next").getByText("0 / 9")).toHaveCount(0);
 });
 
 test("what was typed in list forms stays when the connection is down", async ({ page, context }) => {
