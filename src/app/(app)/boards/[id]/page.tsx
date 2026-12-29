@@ -62,7 +62,7 @@ export default async function BoardPage({ params }: PageProps<"/boards/[id]">) {
       </div>
       <Lists
         boardId={board.id}
-        columns={columns.map(({ id, name }) => ({ id, name }))}
+        columns={columns.map(({ id, name, isDone, wipLimit }) => ({ id, name, isDone, wipLimit }))}
         cards={cards.map(({ id, columnId, title }) => ({ id, columnId, title }))}
         canManage={!board.closedAt && canOnTeam(user, "lists.manage", board.teamId)}
       />

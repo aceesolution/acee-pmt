@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { type Ref, useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { api } from "@/lib/api-client";
 import { useAction } from "../../use-action";
@@ -9,8 +9,30 @@ import { type Card, type Column, List } from "./list";
 type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boolean };
 
 export function Lists({ boardId, columns, cards, canManage }: Props) {
+  const settings = useAction();
+  // The list whose settings are open. Kept here with the error, because the list itself can go away.
+  const [editing, setEditing] = useState<string | null>(null);
+  const [timesLost, setTimesLost] = useState(0);
+  const scroller = useRef<HTMLDivElement>(null);
+  const refused = useRef<HTMLDivElement>(null);
+
+  const editable = canManage && columns.some((column) => column.id === editing);
+  const { error } = settings;
+
+  // The list was archived, here or by someone else, or this person may not change it any more.
+  if (editing !== null && !editable) {
+    setEditing(null);
+    setTimesLost(timesLost + 1);
+  }
+
+  // The settings took the focus with them.
+  useEffect(() => {
+    if (timesLost > 0) (refused.current ?? scroller.current)?.focus();
+  }, [timesLost]);
+
   return (
     <div
+      ref={scroller}
       role="group"
       aria-label="Lists"
       tabIndex={0}
@@ -18,14 +40,31 @@ export function Lists({ boardId, columns, cards, canManage }: Props) {
       // Relative, so that the visually hidden text inside scrolls with it and does not widen the page.
       className="relative flex min-h-64 flex-1 items-start gap-3 overflow-x-auto overscroll-x-contain px-4 pbe-4 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink sm:px-6"
     >
+      {editing === null && error && <Refused ref={refused} error={error} />}
       {columns.map((column) => (
         <List
           key={column.id}
           column={column}
           cards={cards.filter((card) => card.columnId === column.id)}
+          canManage={canManage}
+          settings={settings}
+          editing={editing === column.id}
+          onEdit={(open) => {
+            settings.clearError();
+            setEditing(open ? column.id : null);
+          }}
         />
       ))}
       <AddList boardId={boardId} count={columns.length} canManage={canManage} />
+    </div>
+  );
+}
+
+/** Why a change failed, once the form that sent it is gone. */
+function Refused({ ref, error }: { ref: Ref<HTMLDivElement>; error: string }) {
+  return (
+    <div ref={ref} tabIndex={-1} className="w-[min(18rem,82vw)] shrink-0 rounded-lg">
+      <ErrorText>{error}</ErrorText>
     </div>
   );
 }
@@ -70,13 +109,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
   }
 
   if (!canManage) {
-    return (
-      error && (
-        <div ref={refused} tabIndex={-1} className="w-[min(18rem,82vw)] shrink-0 rounded-lg">
-          <ErrorText>{error}</ErrorText>
-        </div>
-      )
-    );
+    return error && <Refused ref={refused} error={error} />;
   }
   if (!open) {
     return (
