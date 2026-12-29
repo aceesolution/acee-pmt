@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type Page, expect, test } from "@playwright/test";
-import { hydrated, logInAs, statusMessage } from "./pages";
+import { formError, hydrated, logInAs, statusMessage } from "./pages";
 import { createMember, newPerson } from "./users";
 
 const uniqueName = () => newPerson().name.replace("Member", "Board");
@@ -81,4 +81,103 @@ test("a member cannot create boards, and an unknown board says so", async ({ pag
   }
   await page.getByRole("link", { name: "See all boards" }).click();
   await expect(page).toHaveURL(/\/$/);
+});
+
+test("a lead renames, recolours, closes and reopens a board", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  const [name, newName] = [uniqueName(), uniqueName()];
+  await createBoard(page, name);
+  const settings = page.getByRole("button", { name: "Board settings" });
+  const form = page.getByRole("form", { name: "Board settings" });
+
+  await settings.click();
+  await expect(form.getByLabel("Board name")).toBeFocused();
+  await form.getByLabel("Board name").fill(newName);
+  await form.getByRole("radio", { name: "Purple" }).check();
+  await form.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: newName })).toBeVisible();
+  await expect(settings).toBeFocused();
+  await settings.click();
+  await expect(form.getByRole("radio", { name: "Purple" })).toBeChecked();
+
+  await form.getByRole("button", { name: "Close board" }).click();
+  const reopen = page.getByRole("button", { name: "Reopen board" });
+  await expect(reopen).toBeFocused();
+  await expect(page.getByText("This board is closed")).toBeVisible();
+  await expect(settings).toHaveCount(0);
+  await expect(form).toHaveCount(0);
+
+  await page.getByRole("link", { name: "Team Board" }).click();
+  await expect(page.getByRole("region", { name: "Your team" }).getByRole("link", { name: newName })).toHaveCount(0);
+  await page.getByRole("region", { name: "Closed boards" }).getByRole("link", { name: newName }).click();
+  await reopen.click();
+  await expect(settings).toBeFocused();
+  await expect(page.getByText("This board is closed")).toHaveCount(0);
+});
+
+test("a member can star a board, but not change it", async ({ page, browser }) => {
+  const name = uniqueName();
+  const leadPage = await browser.newPage();
+  await logInAs(leadPage, await createMember("team_lead"));
+  await createBoard(leadPage, name);
+  const url = leadPage.url();
+  await leadPage.close();
+
+  await logInAs(page, await createMember());
+  await page.goto(url);
+  const star = page.getByRole("button", { name: "Star this board" });
+  await hydrated(star);
+  await star.click();
+  await expect(star).toHaveAttribute("aria-pressed", "true");
+  await expect(statusMessage(page, `${name} starred`)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Board settings" })).toHaveCount(0);
+
+  await page.getByRole("link", { name: "Team Board" }).click();
+  await page.getByRole("region", { name: "Starred" }).getByRole("link", { name }).click();
+  await star.click();
+  await expect(star).toHaveAttribute("aria-pressed", "false");
+});
+
+test("board settings keep up with changes someone else makes", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  const [name, theirName, lastName] = [uniqueName(), uniqueName(), uniqueName()];
+  await createBoard(page, name);
+  // Changes the board without this page knowing, like another person would.
+  const changeElsewhere = async (data: object) => {
+    const response = await page.request.patch(`/api/v1${new URL(page.url()).pathname}`, { data });
+    expect(response.status()).toBe(200);
+  };
+  const settings = page.getByRole("button", { name: "Board settings" });
+  const form = page.getByRole("form", { name: "Board settings" });
+  const heading = page.getByRole("heading", { level: 1 });
+  const reopen = page.getByRole("button", { name: "Reopen board" });
+
+  // Saving only a colour keeps a name that changed while the form was open.
+  await settings.click();
+  await changeElsewhere({ name: theirName });
+  await page.getByRole("button", { name: "Star this board" }).click();
+  await expect(heading).toHaveText(theirName);
+  await form.getByRole("radio", { name: "Purple" }).check();
+  await form.getByRole("button", { name: "Save" }).click();
+  await expect(settings).toBeFocused();
+  await expect(heading).toHaveText(theirName);
+
+  // A save that is refused because the board was closed shows that it is closed.
+  await settings.click();
+  await changeElsewhere({ closed: true });
+  await form.getByLabel("Board name").fill(name);
+  await form.getByRole("button", { name: "Save" }).click();
+  await expect(reopen).toBeFocused();
+  await expect(form).toHaveCount(0);
+  await expect(formError(page)).toContainText("closed");
+  await reopen.click();
+  await expect(settings).toBeFocused();
+  await expect(form).toHaveCount(0);
+
+  // Closing the board keeps what was typed.
+  await settings.click();
+  await form.getByLabel("Board name").fill(lastName);
+  await form.getByRole("button", { name: "Close board" }).click();
+  await expect(reopen).toBeFocused();
+  await expect(heading).toHaveText(lastName);
 });

@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { groupBoards } from "@/lib/board-groups";
 
-const board = (id: string, teamId: string, starred = false) => ({ id, teamId, starred });
+const board = (id: string, teamId: string, starred = false, closedAt: Date | null = null) => ({
+  id,
+  teamId,
+  starred,
+  closedAt,
+});
 
 describe("groupBoards", () => {
   it("puts starred boards first, then the own team, then the others, each board once", () => {
@@ -10,6 +15,14 @@ describe("groupBoards", () => {
       ["Starred", ["star-other", "star-own"]],
       ["Your team", ["own"]],
       ["Other teams", ["other"]],
+    ]);
+  });
+
+  it("lists closed boards last and nowhere else, also starred ones", () => {
+    const boards = [board("closed", "t1", true, new Date()), board("own", "t1")];
+    expect(groupBoards(boards, "t1").map((g) => [g.title, g.boards.map((b) => b.id)])).toEqual([
+      ["Your team", ["own"]],
+      ["Closed boards", ["closed"]],
     ]);
   });
 

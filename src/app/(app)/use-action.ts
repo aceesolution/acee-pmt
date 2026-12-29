@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useRef, useState, useTransition } from "react";
 import { type ActionFailure, actionFailure } from "@/lib/app-errors";
+import { ApiClientError } from "@/lib/api-client";
 import { useAnnounce } from "./announcer";
 
 /**
@@ -40,6 +41,8 @@ export function useAction() {
         return;
       }
       setError(failure);
+      // The change did not fit what is there now, so this page may be showing old values.
+      if (err instanceof ApiClientError && err.code === "CONFLICT") startRefresh(() => router.refresh());
       busy.current = false;
       setSending(false);
       return;

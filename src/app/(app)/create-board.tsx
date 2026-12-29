@@ -2,10 +2,10 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
-import { boardTone } from "@/components/board-tone";
+import { ColourPicker } from "@/components/colour-picker";
 import { ErrorText, Field, SelectField, buttonClass, panelClass, secondaryButtonClass } from "@/components/ui";
 import { api } from "@/lib/api-client";
-import { type BoardBackground, boardBackgrounds } from "@/lib/board-backgrounds";
+import type { BoardBackground } from "@/lib/board-backgrounds";
 import { useAction } from "./use-action";
 
 type Team = { id: string; name: string };
@@ -94,24 +94,7 @@ function CreateBoardForm({ teams, onCancel }: { teams: Team[]; onCancel: () => v
           </div>
         )}
       </div>
-      <fieldset className="space-y-1.5">
-        <legend className="text-sm font-semibold">Colour</legend>
-        <div className="flex flex-wrap gap-2">
-          {boardBackgrounds.map((colour) => (
-            <input
-              key={colour}
-              type="radio"
-              name="background"
-              value={colour}
-              aria-label={colour[0].toUpperCase() + colour.slice(1)}
-              checked={background === colour}
-              onChange={() => setBackground(colour)}
-              // The dot in the middle shows the choice, so it does not depend on the colour or the ring.
-              className={`${boardTone[colour]} grid size-11 cursor-pointer appearance-none place-items-center rounded-lg bg-(--tone) before:size-3.5 before:rounded-full before:bg-card before:opacity-0 checked:before:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink active:opacity-80 forced-colors:appearance-auto`}
-            />
-          ))}
-        </div>
-      </fieldset>
+      <ColourPicker value={background} onChange={setBackground} />
       <ErrorText>{error}</ErrorText>
       <div className="flex gap-2">
         <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
