@@ -64,7 +64,7 @@ Flutter web is not supported: the server sends no CORS headers.
 | 429 | none | Too many attempts |
 | 500 | do not rely on it | Server error |
 
-**For every 401 at sign-in, show the same message: "Wrong email or password".** Do not depend on `FAILED_TO_CREATE_SESSION`. It may change.
+**For every 401 at sign-in, show the same message: "Email or password is incorrect."** Do not depend on `FAILED_TO_CREATE_SESSION`. It may change.
 
 Errors under `/api/auth` look like `{ "message": "...", "code": "..." }`. `code` can be missing. This is not the `/api/v1` format. Only 413 and 500 use the `/api/v1` format there.
 
@@ -239,7 +239,7 @@ Lengths count like Dart's `String.length`.
 - **Email:** at most 254 characters in an invite. Capital letters do not matter.
 - **Team:** `team_lead` and `member` need a `teamId`, in an invite and when an admin changes a user's role or team.
 - **`teamId`** must be an existing team.
-- **Board `background`** is a colour name: `green` (default), `blue`, `teal`, `purple`, `pink`, `orange`, `red` or `grey`. Choose the shades yourself.
+- **Board `background`** is a colour name: `green` (default), `blue`, `teal`, `purple`, `pink`, `orange`, `red` or `grey`. The shades are in the [design guide](design-guide.md).
 - **`defaultAssigneeId`** must be an active user. `null` means nobody. A project keeps its assignee when that user is deactivated, and sending the same id again gives 422. In a `PATCH`, send this field only when the user changes it.
 - **`PATCH` bodies** need at least one known field. Unknown fields are ignored.
 - **`timeZone`** is an IANA name, for example `Asia/Kathmandu`. Offsets such as `+05:45` are refused. The server stores the text as you send it, so use the exact name. `null` in a response means "not set". You cannot send `null`.

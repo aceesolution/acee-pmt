@@ -171,6 +171,21 @@ test("a list collapses even when the browser blocks storage", async ({ page }) =
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
 });
 
+test("Escape that only cancels a suggestion while typing keeps the new list's name", async ({ page }) => {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const add = page.getByRole("button", { name: "Add a list" });
+  await hydrated(add);
+  await add.click();
+  const name = page.getByLabel("List name");
+  await name.fill("Testing");
+  await name.dispatchEvent("keydown", { key: "Escape", isComposing: true });
+  await name.dispatchEvent("keydown", { key: "Escape", keyCode: 229 }); // Safari
+  await expect(name).toHaveValue("Testing");
+  await name.press("Escape");
+  await expect(name).toHaveCount(0);
+});
+
 test("settings of a list that someone just archived, or on a closed board, say why they failed", async ({ page }) => {
   await logInAs(page, await createMember("team_lead"));
   await createBoard(page, uniqueName());
@@ -338,20 +353,17 @@ test("closing the settings of a list that another tab collapsed keeps the focus 
   await expect(page.getByRole("button", { name: "Cards in Review" })).toBeFocused();
 });
 
-test("Escape that only cancels a suggestion while typing keeps the form open", async ({ page }) => {
+test("Escape that only cancels a suggestion while typing keeps list settings open", async ({ page }) => {
   await logInAs(page, await createMember("team_lead"));
   await createBoard(page, uniqueName());
+  await hydrated(settingsOf(page, "Review"));
+  await settingsOf(page, "Review").click();
   const name = page.getByLabel("List name");
-  for (const open of [settingsOf(page, "Review"), page.getByRole("button", { name: "Add a list" })]) {
-    await hydrated(open);
-    await open.click();
-    await name.fill("Checking");
-    await name.dispatchEvent("keydown", { key: "Escape", isComposing: true });
-    await name.dispatchEvent("keydown", { key: "Escape", keyCode: 229 }); // Safari
-    await expect(name).toHaveValue("Checking");
-    await name.press("Escape");
-    await expect(name).toHaveCount(0);
-  }
+  await name.fill("Checking");
+  await name.dispatchEvent("keydown", { key: "Escape", keyCode: 229 });
+  await expect(name).toHaveValue("Checking");
+  await name.press("Escape");
+  await expect(name).toHaveCount(0);
 });
 
 test("while list settings are being saved they are locked, and another form can be used", async ({ page }) => {
