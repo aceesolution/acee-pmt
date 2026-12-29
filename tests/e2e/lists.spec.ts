@@ -346,6 +346,8 @@ test("closing the board while a list's settings are open leaves the focus on Reo
   await openSettings(page, "Review", 1);
   await page.getByRole("button", { name: "Archive list" }).click();
   await expect(formError(page)).toContainText("still has cards");
+  // Until the page has caught up with that, the reason could also be about what the refresh shows.
+  await expect(page.getByRole("button", { name: "Archive list" })).toHaveAttribute("aria-disabled", "false");
   await page.getByRole("button", { name: "Board settings" }).click();
   await page.getByRole("button", { name: "Close board" }).click();
   await expect(page.getByLabel("Card limit")).toHaveCount(0);
