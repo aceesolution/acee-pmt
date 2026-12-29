@@ -277,6 +277,9 @@ Lengths count like Dart's `String.length`.
 | `PATCH /api/v1/columns/{id}` | admin; a team lead for their own team |
 | `PATCH /api/v1/columns/{id}/move` | admin; a team lead for their own team |
 | `POST /api/v1/columns/{id}/make-done` | admin; a team lead for their own team |
+| `POST /api/v1/columns/{id}/cards` | admin and front desk; a team lead or member for their own team |
+| `GET /api/v1/cards/{id}` | signed in, also for an archived card |
+| `PATCH /api/v1/cards/{id}` | admin; a team lead or member for their own team |
 
 Lists return everything. There are no pages yet. Users, teams, projects and boards are sorted by name without regard to upper and lower case, projects by client name first.
 
@@ -297,7 +300,13 @@ Lists return everything. There are no pages yet. Users, teams, projects and boar
 - To move a list, send `afterColumnId`: the list it comes after, or null for the first place.
 - `POST /api/v1/columns/{id}/make-done` moves the Done marker to this list. Its cards get a `completedAt` date and the cards of the old Done list lose theirs, without a new `version`. Load the board again afterwards.
 
-The calls that change cards are being added during M2. Live events and push notifications come in M4.
+### Cards
+
+- `POST /api/v1/columns/{id}/cards` takes `title` and, if there is one, `projectId`. The card goes to the bottom of the list. The project can belong to any team but must not be archived.
+- `PATCH /api/v1/cards/{id}` takes `version` and what changes: `title`, `projectId` (null removes it). Send the `version` you last received. Each change adds 1 to it.
+- 409 with `details.card` means that someone else changed the card first. Show that card and let the user try again. Other 409 answers have no `details.card`: the board is closed, or the card or list is archived.
+
+The calls that move and archive cards are being added during M2. Live events and push notifications come in M4.
 
 ## Asking for API changes
 

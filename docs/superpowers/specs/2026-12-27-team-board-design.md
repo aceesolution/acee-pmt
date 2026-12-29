@@ -517,6 +517,27 @@ An archived list can still be renamed and given a limit.
 | Cards are completed while their list is the Done list, archived cards too. Their `version` stays | service | `marks the list, completes its cards and reopens those of the old one, archived ones too` | |
 | A request that changes nothing writes nothing | service | `writes nothing when it is already there`, `writes nothing when the list is already Done` | |
 
+### Cards
+
+`POST /api/v1/columns/{id}/cards`, `GET` and `PATCH /api/v1/cards/{id}`. Tests are in `tests/integration/cards.test.ts`. "Both" means the test runs for creating and for editing.
+
+| Rule | Where enforced | Accepts (test) | Rejects (test) |
+|---|---|---|---|
+| A session is required, `id` is a UUID of an existing list or card | route wrapper, service | `adds it at the bottom of the list and records it` | creating, editing and reading: `answers no session with 401`, `answers an id that is not a UUID with 422`, `answers an unknown id with 404` |
+| Any role reads every card, also an archived one | permissions | `lets a … read any team's card`, for each role; `answers 409 for an archived card, which can still be read` | |
+| Admins create and edit on every board, leads and members on their own team's. Front desk creates on every board and edits none | service (`assertCanOnTeam`) | both: `allows a … what the role may do`, for each role | the same test: 403 |
+| Role, team and active state are read again when the change is written | service (`lockActor`) | | both: `is refused when the member changes team while the request is in flight` |
+| A closed board's cards do not change; 403 comes before 409 | service (`assertOpen`) | | both: `answers 409 on a closed board, but 403 to someone who may not change it` |
+| No card is created in an archived list, and an archived card is not edited | service | | `answers 409 for an archived list`, `answers 409 for an archived card, which can still be read` |
+| `title`: one line, 1–200 characters after trimming | schema (`singleLineName`) | `completes a card created in the Done list` (200 characters) | both: `rejects a title that is … with 422` for empty, only spaces, 201 characters, two lines, no letter or number, not text, cut inside an emoji |
+| `projectId`: null, or a project of any team that is not archived. Checked only when it changes | service (`assertActiveProject`) | both: `accepts an active project of another team, not an unknown or archived one`; `writes nothing when nothing changes, also when the project was archived since` | the same test, and `is refused when the project is archived while the request is in flight` |
+| `version`: whole number from 1, required when editing | schema | `changes title and project, adds one to the version and records both` | `rejects no version with 422`, `rejects version 0 with 422`, `rejects a version that is text with 422` |
+| `version` is the current one. The answer to a stale one holds the current card and comes before the project check | service | `accepts one of two edits made at once` | `answers a stale version with 409 and the current card, before it checks the project` |
+| At least one field to change | schema | `changes title and project, adds one to the version and records both` | `rejects nothing to change with 422` |
+| A card is completed when it is created in the Done list | service | `completes a card created in the Done list` | |
+| A new card goes to the bottom, and no two cards share a place | service (`lastPosition`, `lockBoard`) | `gives two cards created at once different places`, `keeps the order when the keys have grown too long` | |
+| A request that changes nothing writes nothing | service | `writes nothing when nothing changes, also when the project was archived since` | |
+
 ### First admin
 
 `pnpm create-admin --email <email> --name <name>`, run on the server. It writes to the database without the API, so it applies these rules itself; a run that breaks one exits with code 1 and creates no user. The account is an active admin with no team. Tests are in `tests/integration/create-admin.test.ts`, which runs the script as a child process.

@@ -5,6 +5,7 @@ import "@/server/users/openapi";
 import "@/server/projects/openapi";
 import "@/server/boards/openapi";
 import "@/server/columns/openapi";
+import "@/server/cards/openapi";
 import "@/server/invites/openapi";
 import { registry } from "./openapi";
 

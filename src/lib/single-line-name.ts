@@ -16,6 +16,8 @@ export function singleLineName(max: number) {
       error: "Remove line breaks, tabs and other control characters",
       abort: true,
     })
+    // Half of a cut emoji. PostgreSQL refuses it in JSON, so writing the activity would fail.
+    .refine((name) => !/\p{Cs}/u.test(name), { error: "Remove the broken character", abort: true })
     // Not a ban on invisible characters: Nepali text and emoji need zero-width joiners.
     .refine((name) => /[\p{L}\p{N}]/u.test(name), { error: "Include at least one letter or number" });
 }
