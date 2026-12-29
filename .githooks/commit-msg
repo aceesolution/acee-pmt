@@ -1,0 +1,23 @@
+#!/bin/sh
+# Refuses a commit message that is not one Conventional Commits line. `pnpm install` turns this on.
+set -eu
+
+# git writes the message of a merge.
+if git rev-parse --quiet --verify MERGE_HEAD >/dev/null; then exit 0; fi
+
+# Without the comments, and the diff of `commit --verbose`, that git adds in the editor.
+message="$(sed '/^# -* >8 -*$/,$d' "$1" | git stripspace --strip-comments)"
+pattern='^(feat|fix|chore|docs|revert|refactor|test)(\([a-z0-9._/-]+\))?!?: [^ ](.*[^. ])?$'
+
+refuse() {
+  cat >&2 <<END
+Commit refused: $1
+Write one line, such as: feat(boards): add a card
+Types: feat fix chore docs revert refactor test
+END
+  exit 1
+}
+
+[ "$(printf '%s\n' "$message" | wc -l)" -eq 1 ] || refuse "the message has more than one line."
+printf '%s\n' "$message" | grep -Eq "$pattern" || refuse "the message is not in the form 'type(scope): summary', without a period at the end."
+[ "$(printf '%s' "$message" | wc -m)" -le 72 ] || refuse "the message is longer than 72 characters."

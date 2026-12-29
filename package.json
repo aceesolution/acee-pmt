@@ -1,0 +1,56 @@
+{
+  "name": "team-board",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "prepare": "git config core.hooksPath .githooks || true",
+    "dev": "next dev",
+    "build": "next build",
+    "lint": "eslint",
+    "typecheck": "next typegen && tsc --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "test:e2e": "playwright test",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "worker": "tsx src/worker/index.ts",
+    "create-admin": "tsx scripts/create-admin.ts",
+    "openapi:generate": "tsx scripts/generate-openapi.ts"
+  },
+  "dependencies": {
+    "@asteasolutions/zod-to-openapi": "9",
+    "@better-auth/drizzle-adapter": "1.7",
+    "better-auth": "1.7",
+    "dotenv": "^18.0.10",
+    "drizzle-orm": "0.45",
+    "next": "16.5.3",
+    "nodemailer": "11",
+    "pg": "8",
+    "pg-boss": "12",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4"
+  },
+  "devDependencies": {
+    "@playwright/test": "1",
+    "@tailwindcss/turbopack": "4.3.3",
+    "@testcontainers/postgresql": "12",
+    "@types/node": "^24.19.5",
+    "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "drizzle-kit": "0.31",
+    "eslint": "^10",
+    "eslint-config-next": "16.5.3",
+    "tailwindcss": "4.3.3",
+    "tsx": "4",
+    "typescript": "^5",
+    "vitest": "5"
+  },
+  "packageManager": "pnpm@9.15.0"
+}
