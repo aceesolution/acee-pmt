@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
+import { OfflineNotice } from "@/components/offline-notice";
 import { requireUser } from "@/server/auth/guards";
 import { Announcer } from "./announcer";
 import { AppNav } from "./app-nav";
-import { OfflineNotice } from "./offline-notice";
 import { SessionRefresh } from "./session-refresh";
 import { SignOutButton } from "./sign-out-button";
 
