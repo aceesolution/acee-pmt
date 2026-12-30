@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { requireUser } from "@/server/auth/guards";
 import { Announcer } from "./announcer";
 import { AppNav } from "./app-nav";
+import { OfflineNotice } from "./offline-notice";
 import { SessionRefresh } from "./session-refresh";
 import { SignOutButton } from "./sign-out-button";
 
@@ -22,6 +23,7 @@ export default async function AppLayout({ children }: LayoutProps<"/">) {
           </div>
         </div>
       </header>
+      <OfflineNotice />
       <Announcer>
         <main className="mx-auto w-full max-w-5xl px-4 pbs-6 pbe-24 has-data-wide:flex has-data-wide:min-h-0 has-data-wide:max-w-none has-data-wide:flex-1 has-data-wide:flex-col has-data-wide:p-0 sm:px-6">
           {children}

@@ -57,6 +57,26 @@ test("a card opens over its board, and closing it goes back to the same place", 
   await expect(page).toHaveURL(board);
 });
 
+test("a card tapped without a connection opens once it is back, and the board stays", async ({ page, context }) => {
+  const { board } = await boardWithCard(page, "Fix the login");
+  await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
+  const draft = page.getByRole("form", { name: "Add a card to Review" }).getByLabel("Card title");
+  await draft.fill("Half typed");
+  const offline = page.getByRole("status").filter({ hasText: "You are offline" });
+
+  await context.setOffline(true);
+  await cardLink(page, "Fix the login").click();
+  await expect(offline).toBeVisible();
+  await expect(draft).toHaveValue("Half typed");
+  await expect(page).toHaveURL(board);
+
+  await context.setOffline(false);
+  await expect(popUp(page).getByRole("heading", { name: "Fix the login" })).toBeVisible();
+  await expect(offline).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(draft).toHaveValue("Half typed");
+});
+
 test("the address of a card opens it as a page, with a way to its board", async ({ page }) => {
   const { board, cardUrl } = await boardWithCard(page, "Shared by link");
   await page.goto(cardUrl);
