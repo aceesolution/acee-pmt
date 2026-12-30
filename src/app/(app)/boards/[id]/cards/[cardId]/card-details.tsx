@@ -17,7 +17,7 @@ type Props = {
 };
 
 export function CardDetails({ view, action, onSaved }: Props) {
-  const { board, list, archived, canEdit, card } = view;
+  const { board, list, archived } = view;
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted wrap-anywhere">
@@ -25,17 +25,7 @@ export function CardDetails({ view, action, onSaved }: Props) {
         {archived && <strong> · This card is archived</strong>}
         {board.closed && <strong> · This board is closed</strong>}
       </p>
-      {canEdit ? (
-        <CardForm view={view} action={action} onSaved={onSaved} />
-      ) : (
-        <>
-          <p className="text-sm wrap-anywhere">
-            <span className="font-semibold">Project:</span> {projectLabel(view, card.projectId)}
-          </p>
-          {/* The board was closed while this was being saved, for example. */}
-          <ErrorText>{action.error}</ErrorText>
-        </>
-      )}
+      <CardForm view={view} action={action} onSaved={onSaved} />
     </div>
   );
 }
@@ -48,8 +38,9 @@ export function CardPanel({ view }: { view: CardView }) {
 const projectLabel = ({ projects }: CardView, id: string | null) =>
   projects.find((project) => project.id === id)?.label ?? "No project";
 
+/** Read-only for who may not change the card. That can begin while it is open, so what was typed is kept. */
 function CardForm({ view, action, onSaved }: Props) {
-  const { board, card, projects } = view;
+  const { board, card, projects, canEdit } = view;
   const { run, pending, error } = action;
   const [title, setTitle, titleChanged] = useDraft(card.title, (text) => text.trim());
   const savedProject = card.projectId ?? "";
@@ -83,6 +74,19 @@ function CardForm({ view, action, onSaved }: Props) {
       if (gone.current) announce(`“${card.title}”: ${errorMessage(err)}`, true);
       throw err;
     }
+  }
+
+  if (!canEdit) {
+    return (
+      <div className="space-y-4 text-sm wrap-anywhere">
+        <p>
+          <span className="font-semibold">Project:</span> {projectLabel(view, card.projectId)}
+        </p>
+        <ErrorText>{error}</ErrorText>
+        {titleChanged && <p>Title not saved: {title}</p>}
+        {projectChanged && <p>Project not saved: {projectLabel(view, projectId || null)}</p>}
+      </div>
+    );
   }
 
   return (

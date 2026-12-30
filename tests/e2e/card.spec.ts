@@ -300,3 +300,15 @@ test("a wrong card address says so", async ({ page }) => {
     await expect(page.getByRole("heading", { level: 1, name: "Card not found" })).toBeVisible();
   }
 });
+
+test("what was typed stays readable when the card can no longer be changed", async ({ page }) => {
+  const { card } = await boardWithCard(page, "Before");
+  await cardLink(page, "Before").click();
+  await popUp(page).getByLabel("Card title").fill("A long new title");
+  const archive = { version: card.version, archived: true };
+  expect((await page.request.patch(`/api/v1/cards/${card.id}`, { data: archive })).ok()).toBe(true);
+  await popUp(page).getByLabel("Card title").press("Enter");
+  await expect(popUp(page).getByRole("textbox")).toHaveCount(0);
+  await expect(popUp(page)).toContainText("Someone else changed this card");
+  await expect(popUp(page)).toContainText("Title not saved: A long new title");
+});
