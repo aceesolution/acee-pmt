@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { useRouter } from "next/navigation";
+import { useLayoutEffect, useRef, useState, useTransition } from "react";
+import { GENERIC_ERROR } from "@/lib/api-client";
 import { actionFailure } from "@/lib/app-errors";
 import { useTyped } from "@/lib/typed";
 import { useAction } from "../../use-action";
@@ -33,14 +35,27 @@ const afterLoad = (drafts: Drafts): Drafts =>
  * types in it. One card is sent at a time.
  */
 export function useCardDrafts(boardId: string, columns: { id: string; name: string }[], canAdd: boolean) {
+  const router = useRouter();
   const action = useAction();
+  const [refreshing, startRefresh] = useTransition();
   const [drafts, setDrafts] = useTyped<Drafts>(`cards:${boardId}`, {}, afterLoad);
   const [sentTo, setSentTo] = useState<string | null>(null);
   const [timesLost, setTimesLost] = useState(0);
   const onItsWay = Object.keys(drafts).find((id) => drafts[id].sending);
   if (onItsWay !== undefined && onItsWay !== sentTo) setSentTo(onItsWay);
-  const pending = action.pending || onItsWay !== undefined;
-  const sendingTo = onItsWay ?? (action.pending ? sentTo : null);
+  const pending = action.pending || refreshing || onItsWay !== undefined;
+  const sendingTo = onItsWay ?? (pending ? sentTo : null);
+
+  // Sent before a visit to another page: `action` knows nothing of it, so this board has to be
+  // loaded again here. Not when the server cannot be reached, because that would lose the page.
+  const sentBefore = useRef<string>(undefined);
+  const awaited = action.pending ? undefined : onItsWay;
+  const unreachable = drafts[awaited ?? sentTo ?? ""]?.error === GENERIC_ERROR;
+  useLayoutEffect(() => {
+    const answered = sentBefore.current !== undefined && awaited === undefined;
+    sentBefore.current = awaited;
+    if (answered && !unreachable) startRefresh(() => router.refresh());
+  }, [awaited, unreachable, router]);
 
   const [wasPending, setWasPending] = useState(pending);
   if (pending !== wasPending) setWasPending(pending);
@@ -67,7 +82,9 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
 
   function send({ id, name }: { id: string; name: string }, onAdded: () => void) {
     if (pending) return;
-    const { title } = drafts[id];
+    const { title, sent } = drafts[id];
+    // An earlier try may have saved it, whatever becomes of this one.
+    const unsure = sent === title;
     update(id, () => ({ error: null, sent: title, sending: true }));
     void action.run(
       async () => {
@@ -75,9 +92,9 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
           await changeBoard(boardId, `/columns/${id}/cards`, { method: "POST", body: { title } });
         } catch (err) {
           const failure = actionFailure(err);
-          update(id, ({ sent }) => ({
+          update(id, () => ({
             error: failure.kind === "message" ? failure.message : null,
-            sent: isUnanswered(err) ? sent : null,
+            sent: unsure || isUnanswered(err) ? title : null,
             sending: false,
           }));
           throw err;
