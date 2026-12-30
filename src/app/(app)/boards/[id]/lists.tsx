@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { focusIsLost, isEscape } from "@/lib/focus";
-import { forgetTyped, useTyped } from "@/lib/typed";
+import { useTyped } from "@/lib/typed";
 import { useAction } from "../../use-action";
 import { MAYBE_SAVED, changeBoard, isUnanswered } from "./change-board";
 import { type Card, type Column, List } from "./list";
@@ -14,9 +14,7 @@ type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boo
 export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
   const settings = useAction();
   // The list whose settings are open. Kept here with the error, because the list itself can go away.
-  const [editing, setEditing, restored] = useTyped<string | null>(`list-settings:${boardId}:open`, null);
-  /** Only a form that was opened here takes the focus, not one that comes back by itself. */
-  const [clicked, setClicked] = useState(false);
+  const [editing, setEditing] = useState<string | null>(null);
   const [timesLost, setTimesLost] = useState(0);
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -34,11 +32,6 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
     if (!pending && !wasPending) settings.clearError();
     setTimesLost(timesLost + 1);
   }
-
-  // A form that could not come back after a page load leaves its fields behind.
-  useEffect(() => {
-    if (restored && editing === null) forgetTyped(`list-settings:${boardId}:`);
-  }, [boardId, editing, restored]);
 
   useClearOnReturn(canManage, settings.clearError);
 
@@ -77,11 +70,9 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
           adding={canAdd ? adding : null}
           settings={settings}
           editing={editing === column.id}
-          focusSettings={clicked}
           locked={pending || (editing !== null && editing !== column.id)}
           onEdit={(open) => {
             settings.clearError();
-            setClicked(true);
             setEditing(open ? column.id : null);
           }}
         />
@@ -135,6 +126,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
   const [name, setName] = useTyped(`list:${boardId}:name`, "");
   /** The name that was sent, until the server answers. The page can load again before that. */
   const [sent, setSent] = useTyped<string | null>(`list:${boardId}:sent`, null);
+  /** A form that comes back by itself does not take the focus. */
   const [clicked, setClicked] = useState(false);
   const form = useRef<HTMLFormElement>(null);
   const openButton = useRef<HTMLButtonElement>(null);

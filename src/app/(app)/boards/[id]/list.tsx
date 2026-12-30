@@ -21,8 +21,6 @@ type Props = {
   adding: ReturnType<typeof useCardDrafts> | null;
   settings: ReturnType<typeof useAction>;
   editing: boolean;
-  /** Whether the settings take the focus when they open. */
-  focusSettings: boolean;
   /** A change is being sent, or another list has its settings open and may hold unsaved text. */
   locked: boolean;
   onEdit: (open: boolean) => void;
@@ -30,8 +28,7 @@ type Props = {
 
 const iconButton = `${secondaryButtonClass} shrink-0 border-transparent bg-transparent px-2`;
 
-export function List(props: Props) {
-  const { boardId, column, cards, canManage, adding, settings, editing, focusSettings, locked, onEdit } = props;
+export function List({ boardId, column, cards, canManage, adding, settings, editing, locked, onEdit }: Props) {
   const [collapsed, setCollapsed] = useCollapsedList(column.id);
   const sendingCard = adding?.sendingTo === column.id;
   // Collapsing would throw away what was typed in the settings, or hide why a card is refused.
@@ -120,15 +117,7 @@ export function List(props: Props) {
           </button>
         )}
       </div>
-      {editing && (
-        <ListSettings
-          boardId={boardId}
-          column={column}
-          action={settings}
-          autoFocus={focusSettings}
-          onClose={closeSettings}
-        />
-      )}
+      {editing && <ListSettings boardId={boardId} column={column} action={settings} onClose={closeSettings} />}
       {/* On a phone there is no room for the settings and the cards together. */}
       {!collapsed &&
         !editing &&

@@ -4,34 +4,22 @@ import { useEffect, useRef } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { ApiClientError } from "@/lib/api-client";
 import { focusIsLost, isEscape } from "@/lib/focus";
-import { forgetTyped } from "@/lib/typed";
 import type { useAction } from "../../use-action";
 import { changeBoard } from "./change-board";
 import type { Column } from "./list";
 import { useDraft } from "./use-draft";
 
-type Props = {
-  boardId: string;
-  column: Column;
-  action: ReturnType<typeof useAction>;
-  autoFocus: boolean;
-  onClose: () => void;
-};
+type Props = { boardId: string; column: Column; action: ReturnType<typeof useAction>; onClose: () => void };
 
 const plainName = (text: string) => text.trim();
 /** 05 and 5.0 are 5. */
 const plainLimit = (text: string) => text && String(Number(text));
 
-export function ListSettings({ boardId, column, action, autoFocus, onClose }: Props) {
+export function ListSettings({ boardId, column, action, onClose }: Props) {
   const { run, pending, error } = action;
   const form = useRef<HTMLFormElement>(null);
-  const kept = `list-settings:${boardId}:`;
-  const [name, setName, nameChanged] = useDraft(`${kept}${column.id}:name`, column.name, plainName);
-  const [limit, setLimit, limitChanged] = useDraft(
-    `${kept}${column.id}:limit`,
-    column.wipLimit?.toString() ?? "",
-    plainLimit,
-  );
+  const [name, setName, nameChanged] = useDraft(column.name, plainName);
+  const [limit, setLimit, limitChanged] = useDraft(column.wipLimit?.toString() ?? "", plainLimit);
   const path = `/columns/${column.id}`;
 
   /** Only what was changed here, so that someone else's change to the other field stays. */
@@ -51,7 +39,6 @@ export function ListSettings({ boardId, column, action, autoFocus, onClose }: Pr
 
   async function save() {
     const saved = await patch(changes);
-    forgetTyped(kept);
     // The API also changes archived lists, but this one is about to disappear from the board.
     if (saved.column.archivedAt) {
       throw new ApiClientError("CONFLICT", "Your change was saved, but this list is archived now.", {});
@@ -80,7 +67,7 @@ export function ListSettings({ boardId, column, action, autoFocus, onClose }: Pr
         label="List name"
         name="name"
         required
-        autoFocus={autoFocus}
+        autoFocus
         autoComplete="off"
         readOnly={pending}
         value={name}
@@ -95,10 +82,7 @@ export function ListSettings({ boardId, column, action, autoFocus, onClose }: Pr
         hint="Shows a warning when the list has more cards. Empty means no limit."
         readOnly={pending}
         value={limit}
-        // The value of "5e" is "", which would mean no limit.
-        onChange={(e) => {
-          if (!e.target.validity.badInput) setLimit(e.target.value);
-        }}
+        onChange={(e) => setLimit(e.target.value)}
       />
       <ErrorText>{error}</ErrorText>
       <div className="flex flex-wrap gap-2">

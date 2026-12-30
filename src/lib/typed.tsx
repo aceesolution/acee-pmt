@@ -48,9 +48,6 @@ function forget(matches: (key: string) => boolean): void {
   }
 }
 
-/** Forgets what `useTyped` keeps under the keys that start with this. It does not change the page. */
-export const forgetTyped = (start: string) => forget((key) => key.startsWith(start));
-
 function stop(): void {
   loggedOut = true;
   forget(() => true);
@@ -91,8 +88,7 @@ export function TypedBy({ user, children }: { user: string; children: React.Reac
  * State that stays in this tab until it is set back, even when the component goes away: someone can
  * be sent to the login page, or Next.js can load a whole new page when a link or a refresh fails.
  * `toKeep` leaves out what is only true now; define it outside the component. Use another name when
- * the shape of the value changes: a new version of the app reads what the old one kept. The third
- * value tells whether that has been read.
+ * the shape of the value changes: a new version of the app reads what the old one kept.
  */
 export function useTyped<T>(name: string, initial: T, toKeep: (state: T) => T = all) {
   const key = `${name}|${useContext(Typist)}`;
@@ -132,5 +128,5 @@ export function useTyped<T>(name: string, initial: T, toKeep: (state: T) => T = 
     write(key, JSON.stringify(toKeep(update instanceof Function ? update(before) : update)));
   }
 
-  return [state, set, restored] as const;
+  return [state, set] as const;
 }

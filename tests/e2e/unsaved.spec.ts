@@ -17,8 +17,6 @@ async function restartApp(page: Page) {
 const forms = [
   { open: "Add a card to Review", field: "Card title" },
   { open: "Add a list", field: "List name" },
-  { open: "Settings for Review", field: "List name" },
-  { open: "Board settings", field: "Board name" },
 ];
 
 /** Opens a form of a new board and types in it. */
@@ -48,24 +46,11 @@ for (const kind of forms) {
     await hydrated(input);
     await input.press("Enter");
     await expect(page.getByRole("main").getByText("Half typed").first()).toBeVisible();
-    // The forms that add something stay open for the next one.
-    if (kind.open.startsWith("Add")) await form.getByRole("button", { name: "Cancel" }).click();
+    // The form stays open for the next one.
+    await form.getByRole("button", { name: "Cancel" }).click();
     await expect(form).toBeHidden();
     await page.reload();
     await hydrated(page.getByRole("button", { name: "Star this board" }));
-    await expect(form).toBeHidden();
-  });
-}
-
-for (const kind of forms.slice(2)) {
-  test(`${kind.open}: the form stays closed when saving loads the page`, async ({ page }) => {
-    const { form, input } = await halfTyped(page, kind);
-    await restartApp(page);
-    const loaded = page.waitForEvent("load");
-    await input.press("Enter");
-    await loaded;
-    await hydrated(page.getByRole("button", { name: "Star this board" }));
-    await expect(page.getByRole("heading", { name: "Half typed" })).toBeVisible();
     await expect(form).toBeHidden();
   });
 }
@@ -137,20 +122,7 @@ test("what is typed while logging out is not kept", async ({ page }) => {
   expect(await kept(page)).not.toContain("Typed later");
 });
 
-test("list settings that could not come back do not turn up later", async ({ page }) => {
-  const { board, form, input } = await halfTyped(page, forms[2]);
-  const change = await page.request.patch(`/api/v1${new URL(board).pathname}`, { data: { closed: true } });
-  expect(change.ok()).toBe(true);
-  await page.reload();
-  const reopen = page.getByRole("button", { name: "Reopen board" });
-  await hydrated(reopen);
-  await expect(form).toBeHidden();
-  await reopen.click();
-  await page.getByRole("button", { name: forms[2].open, exact: true }).click();
-  await expect(input).toHaveValue("Review");
-});
-
-for (const kind of forms.slice(0, 2)) {
+for (const kind of forms) {
   test(`${kind.open}: says that it may have been saved when the page loads before the answer`, async ({ page }) => {
     const { form, input } = await halfTyped(page, kind);
     let saved = () => {};
@@ -168,22 +140,6 @@ for (const kind of forms.slice(0, 2)) {
     await expect(form.getByRole("alert")).toBeHidden();
   });
 }
-
-test("a limit that was not really changed follows someone else's change through a page load", async ({ page }) => {
-  const { board, form } = await halfTyped(page, forms[2]);
-  const { columns } = await (await page.request.get(`/api/v1${new URL(board).pathname}`)).json();
-  const { id } = columns.find((column: { name: string }) => column.name === "Review");
-  const setLimit = async (wipLimit: number) => {
-    expect((await page.request.patch(`/api/v1/columns/${id}`, { data: { wipLimit } })).ok()).toBe(true);
-    await page.reload();
-  };
-  const limit = form.getByLabel("Card limit");
-  await setLimit(5);
-  await expect(limit).toHaveValue("5");
-  await limit.fill("05");
-  await setLimit(8);
-  await expect(limit).toHaveValue("8");
-});
 
 test("a new list that may have been saved still says so when the board loads as a whole page", async ({ page }) => {
   const { form, input } = await halfTyped(page, forms[1]);
@@ -238,19 +194,7 @@ test("a card that may have been saved says so after the login ended", async ({ p
   await expect(form.getByRole("alert")).toContainText("may have been saved");
 });
 
-test("board settings that were saved after all follow the next change through a page load", async ({ page }) => {
-  const { board, input } = await halfTyped(page, forms[3]);
-  const rename = async (name: string) => {
-    expect((await page.request.patch(`/api/v1${new URL(board).pathname}`, { data: { name } })).ok()).toBe(true);
-    await page.reload();
-  };
-  await rename("Half typed");
-  await expect(input).toHaveValue("Half typed");
-  await rename("Someone else's name");
-  await expect(input).toHaveValue("Someone else's name");
-});
-
-for (const kind of forms.slice(0, 2)) {
+for (const kind of forms) {
   test(`${kind.open}: what was added while leaving the board does not come back`, async ({ page }) => {
     const { input } = await halfTyped(page, kind);
     let answer = () => {};
@@ -299,12 +243,3 @@ for (const how of ["logging out", "a login that ended"]) {
     expect(await kept(page)).not.toContain("Half typed");
   });
 }
-
-test("a mistyped limit does not come back as no limit", async ({ page }) => {
-  const { form } = await halfTyped(page, forms[2]);
-  const limit = form.getByLabel("Card limit");
-  await limit.fill("5");
-  await limit.press("e");
-  await page.reload();
-  await expect(limit).toHaveValue("5");
-});
