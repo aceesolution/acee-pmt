@@ -1,31 +1,19 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { ApiClientError } from "@/lib/api-client";
 import { focusIsLost, isEscape } from "@/lib/focus";
 import type { useAction } from "../../use-action";
 import { changeBoard } from "./change-board";
 import type { Column } from "./list";
+import { useDraft } from "./use-draft";
 
 type Props = { boardId: string; column: Column; action: ReturnType<typeof useAction>; onClose: () => void };
 
 const plainName = (text: string) => text.trim();
 /** 05 and 5.0 are 5. */
 const plainLimit = (text: string) => text && String(Number(text));
-
-/** What is typed in a field. Until that is a change, the field follows someone else's change to `saved`. */
-function useDraft(saved: string, plain: (text: string) => string) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const [before, setBefore] = useState(saved);
-  if (saved !== before) {
-    setBefore(saved);
-    // Typed, but the same as the old value, or as the new one: saved after all, though its answer got lost.
-    if (draft !== null && [before, saved].includes(plain(draft))) setDraft(null);
-  }
-  const set = (value: string) => setDraft(value === saved ? null : value);
-  return [draft ?? saved, set, draft !== null && plain(draft) !== saved] as const;
-}
 
 export function ListSettings({ boardId, column, action, onClose }: Props) {
   const { run, pending, error } = action;

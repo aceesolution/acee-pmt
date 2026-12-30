@@ -1,5 +1,4 @@
-"use client";
-
+// Not a client file: a server page cannot add to a class name that comes from one.
 import { useId } from "react";
 
 const focusRing = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink";
