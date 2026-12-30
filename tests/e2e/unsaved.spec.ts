@@ -342,6 +342,25 @@ test("a tab that was left open stays as it is when the same person logs in again
   expect(loads).toBe(0);
 });
 
+test("someone gets their text back when the browser does not know who logged in last", async ({ page }) => {
+  const { user, board, input } = await halfTyped(page);
+  await page.evaluate(() => localStorage.removeItem("logged-in"));
+  await page.context().clearCookies();
+  await logInAs(page, user);
+  await page.goto(board);
+  await expect(input).toHaveValue("Half typed");
+});
+
+test("the browser learns who is logged in from an open page too", async ({ page }) => {
+  const { user } = await halfTyped(page);
+  const known = () => page.evaluate(() => localStorage.getItem("logged-in"));
+  const id = await known();
+  expect(id, user.name).toBeTruthy();
+  await page.evaluate(() => localStorage.removeItem("logged-in"));
+  await page.reload();
+  await expect.poll(known).toBe(id);
+});
+
 test("without storage for all tabs, the next person does not get the text through links", async ({ page, context }) => {
   await page.addInitScript(() =>
     Object.defineProperty(window, "localStorage", {

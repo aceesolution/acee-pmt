@@ -119,16 +119,22 @@ export function stopKeepingTyped(): void {
   tellLogout();
 }
 
+/** Who it was until now, or null when the browser does not know. From now on it is `user`. */
+function lastLogin(user: string): string | null {
+  try {
+    const last = localStorage.getItem(LOGIN);
+    localStorage.setItem(LOGIN, user);
+    return last;
+  } catch {
+    return null; // Storage is blocked: other tabs find out when they ask the server for something.
+  }
+}
+
 /** A login can end without logging out. When someone else logs in, the last person is gone too. */
 export function loggedInAs(user: string): void {
-  try {
-    if (localStorage.getItem(LOGIN) === user) return;
-    localStorage.setItem(LOGIN, user);
-  } catch {
-    // Storage is blocked: other tabs find out when they ask the server for something.
-  }
-  forget(() => true);
-  tellLogout();
+  const last = lastLogin(user);
+  forget((key) => !key.endsWith(`|${user}`));
+  if (last !== null && last !== user) tellLogout();
 }
 
 /** Whose text it is. A login can end without logging out, and the next person can use the same tab. */
@@ -136,6 +142,12 @@ export function TypedBy({ user, children }: { user: string; children: React.Reac
   useLayoutEffect(() => {
     forgetAfterLogout(); // Before it counts as personal: a page that just loaded is up to date.
     personal++;
+    try {
+      // Someone who logged in before the browser kept this. Never over another name: this page can be the old one.
+      if (localStorage.getItem(LOGIN) === null) localStorage.setItem(LOGIN, user);
+    } catch {
+      // Storage is blocked: nothing is known about other tabs.
+    }
     forget((key) => loggedOut || !key.endsWith(`|${user}`));
     loggedOut = false;
     changed();
