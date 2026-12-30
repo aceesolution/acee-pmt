@@ -114,8 +114,10 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
 
   const shown = Object.fromEntries(
     Object.entries(drafts).map(([id, draft]) => {
-      const unsure = draft.sent === draft.title && !draft.sending;
-      return [id, { ...draft, error: draft.error ?? (unsure ? MAYBE_SAVED : null) }];
+      if (draft.sending || draft.sent !== draft.title) return [id, draft];
+      // The reason of a refusal says nothing about an earlier try. "Try again" would add the card twice.
+      const reason = draft.error === GENERIC_ERROR || draft.error === MAYBE_SAVED ? null : draft.error;
+      return [id, { ...draft, error: reason ? `${MAYBE_SAVED} ${reason}` : MAYBE_SAVED }];
     }),
   );
 

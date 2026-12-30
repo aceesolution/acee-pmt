@@ -135,12 +135,12 @@ async function loseAnswer(page: Page, then: () => Promise<unknown>) {
   });
 }
 
-test("a card that may have been saved says so after a reload, whatever it said before", async ({ page }) => {
+test("a card that may have been saved says so without a connection, and after a reload", async ({ page }) => {
   const { form, input } = await halfTyped(page);
   const boardData = /\/api\/v1\/boards\/[^/]+$/;
   await loseAnswer(page, () => page.route(boardData, (route) => route.abort()));
   await input.press("Enter");
-  await expect(form.getByRole("alert")).toContainText("Something went wrong");
+  await expect(form.getByRole("alert")).toContainText("may have been saved");
   await page.reload();
   await expect(input).toHaveValue("Half typed");
   await expect(form.getByRole("alert")).toContainText("may have been saved");
@@ -158,18 +158,16 @@ test("a card that may have been saved says so after the login ended", async ({ p
 });
 
 test("a card that may have been saved still says so after a second try was refused", async ({ page }) => {
-  const { user, board, form, input } = await halfTyped(page);
+  const { form, input } = await halfTyped(page);
   await loseAnswer(page, async () => {});
   await input.press("Enter");
   await expect(form.getByRole("alert")).toContainText("may have been saved");
   await expect(form.locator("[type=submit]")).toHaveAttribute("aria-disabled", "false");
   await page.unroute(cardsApi);
-  await page.context().clearCookies();
+  const error = { code: "VALIDATION_FAILED", message: "Refused for a test.", details: {} };
+  await page.route(cardsApi, (route) => route.fulfill({ status: 422, json: { error } }));
   await input.press("Enter");
-  await expect(page).toHaveURL(/\/login/);
-  await logInAs(page, user);
-  await page.goto(board);
-  await expect(form.getByRole("alert")).toContainText("may have been saved");
+  await expect(form.getByRole("alert")).toContainText(/may have been saved.*Refused for a test/);
 });
 
 /** Sends the form, and leaves the board before the answer. */
@@ -312,3 +310,14 @@ for (const place of ["the login page", "another website"]) {
     await expect.poll(() => kept(page)).not.toContain("Half typed");
   });
 }
+
+test("the next person does not get the text through links in a tab that was left open", async ({ page, context }) => {
+  const { board, form } = await halfTyped(page);
+  await context.clearCookies();
+  await logInAs(await context.newPage(), await createMember("team_lead"));
+  await homeLink(page).click();
+  await page.getByRole("main").locator(`a[href="${new URL(board).pathname}"]`).first().click();
+  await expect(page.getByRole("button", { name: "Star this board" })).toBeVisible();
+  await expect(form).toBeHidden();
+  expect(await kept(page)).not.toContain("Half typed");
+});
