@@ -179,16 +179,22 @@ describe("pr-risk", () => {
 
   it.each([
     "src/server/auth/session.ts",
-    "src/server/permissions/permissions.ts",
-    "src/server/http/handler.ts",
-    "src/server/users/service.ts",
-    "src/app/api/auth/[...all]/route.ts",
+    "src/server/teams/service.ts",
+    "src/server/a-new-folder/service.ts",
+    "src/app/api/v1/docs/route.ts",
+    "src/app/api/v1/new/route.ts",
     "src/app/login/page.tsx",
-    "src/db/schema/boards.ts",
+    "src/app/(app)/sign-out-button.tsx",
+    "src/app/(app)/session-refresh.tsx",
+    "src/lib/typed.tsx",
+    "src/worker/index.ts",
     "drizzle/0003_new.sql",
-    "deploy/nginx/app.conf",
     ".github/workflows/ci.yml",
-    "scripts/pr-risk.sh",
+    ".dockerignore",
+    ".env.production.example",
+    "package.json",
+    "pnpm-lock.yaml",
+    "a-new-file.ts",
   ])("names %s", (file) => {
     write(file, 1);
     write("src/components/ui.tsx", 1);
@@ -198,35 +204,32 @@ describe("pr-risk", () => {
 
   it("is quiet about screens, tests, documents and API descriptions", () => {
     for (const file of [
-      "src/app/(app)/boards/page.tsx",
-      "src/server/cards/service.ts",
+      "README.md",
+      "docs/design-guide/board.png",
+      "openapi/openapi.json",
+      "public/logo.svg",
+      "src/app/(app)/boards/[id]/list.tsx",
+      "src/app/globals.css",
+      "src/components/ui.tsx",
+      "src/lib/board-backgrounds.ts",
       "src/server/users/openapi.ts",
       "src/server/http/openapi-document.ts",
       "tests/unit/http/handler.test.ts",
-      "docs/src/server/auth/notes.md",
     ])
       write(file, 1);
     commitAll();
     expect(risk()).toEqual({ status: 0, output: "" });
   });
 
-  it.each([
-    "await tx.delete(cards);",
-    'assertCan(actor, "boards.view");',
-    'assertCanOnTeam(actor, "cards.edit", teamId);',
-    'if (canOnTeam(actor, "cards.edit", teamId)) {}',
-    'if (can(actor, "boards.view")) {}',
-    "handler({ auth: false }, run);",
-  ])(
-    "names a server file where this line is added or removed: %s",
-    (line) => {
-      const file = "src/server/cards/service.ts";
+  it.each(["requireUser()", "requireAdmin()", 'assertCan(user, "boards.view")'])(
+    "names a screen that loses %s, but not one that gains it",
+    (check) => {
+      const file = "src/app/(app)/admin/users/page.tsx";
       write(file, 1);
-      writeFileSync(path.join(repo, file), `${line}\n`);
+      writeFileSync(path.join(repo, file), `  const user = await ${check};\n`);
       commitAll();
-      expect(risk().output).toBe(`${file}\n`);
+      expect(risk().output).toBe("");
 
-      git("switch", "--quiet", "-c", "feat/b");
       git("branch", "--quiet", "--force", "master", "feat/a");
       write(file, 1);
       commitAll();
@@ -234,15 +237,15 @@ describe("pr-risk", () => {
     },
   );
 
-  it("names a sensitive file that is deleted or moved away", () => {
+  it("names a sensitive file that is deleted or moved to a screen", () => {
     git("switch", "--quiet", "master");
     write("src/server/auth/guards.ts", 20);
     write("src/server/auth/session.ts", 20);
     commitAll();
     git("switch", "--quiet", "-c", "feat/b");
     git("rm", "--quiet", "src/server/auth/guards.ts");
-    mkdirSync(path.join(repo, "src/lib"));
-    git("mv", "src/server/auth/session.ts", "src/lib/session.ts");
+    mkdirSync(path.join(repo, "src/components"), { recursive: true });
+    git("mv", "src/server/auth/session.ts", "src/components/session.ts");
     commitAll();
     expect(risk().output).toBe("src/server/auth/guards.ts\nsrc/server/auth/session.ts\n");
   });

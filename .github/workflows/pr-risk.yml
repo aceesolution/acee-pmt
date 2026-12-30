@@ -1,6 +1,7 @@
 name: PR risk
 
 # Not on `unlabeled`: a developer removes the label after reading the code. A later push adds it again.
+# `edited` is for a new base branch. No `concurrency`: an edited title would cancel the check of a push.
 on:
   pull_request:
     types: [opened, reopened, synchronize, edited]
@@ -9,12 +10,9 @@ permissions:
   contents: read
   pull-requests: write
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   risk:
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

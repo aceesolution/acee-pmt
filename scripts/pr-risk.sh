@@ -1,23 +1,24 @@
 #!/usr/bin/env bash
 # Names the changed files that a developer should read: pr-risk.sh <base>
-# Login, permissions, users, the database, deleting data, and the server's own setup.
+# That is every file, except the kinds listed here as safe. So a new kind of file is named until someone lists it.
 set -euo pipefail
 
 base="${1:?usage: pr-risk.sh <base>}"
 
-# Without renames, so that a file moved out of these folders is named too.
+# Without renames, so that a file moved to a safe folder is named too.
 diff=(git -c core.quotePath=false diff --no-renames --no-ext-diff)
 
-files="$("${diff[@]}" --name-only "$base...HEAD" -- \
-  src/server/{auth,permissions,http,users,invites,projects} src/app/api/auth \
-  src/app/{login,forgot-password,reset-password,invite} \
-  src/lib/{api-client,app-errors,auth-client,env,password-policy,roles,session-renewal}.ts \
-  src/db drizzle scripts deploy docker .github .githooks \
-  Dockerfile 'compose*.yaml' next.config.ts \
-  ':(exclude)src/server/**/openapi*.ts')"
+files="$("${diff[@]}" --name-only "$base...HEAD" -- . \
+  ':(exclude)docs/**' ':(exclude)*.md' ':(exclude)tests/**' ':(exclude)public/**' \
+  ':(exclude)openapi/**' ':(exclude)src/server/**/openapi*.ts' \
+  ':(exclude)src/app/(app)/**' ':(exclude)src/components/**' ':(exclude)src/app/globals.css' \
+  ':(exclude)src/lib/board-*.ts' ':(exclude)src/lib/collapsed-list.ts' ':(exclude)src/lib/focus.ts')"
 
-# Anywhere else on the server: a line that deletes data, checks a permission or skips the login.
-lines="$("${diff[@]}" --name-only -G '\.delete\(|(assertCan|[cC]anOnTeam|[^[:alnum:]_]can)\(|auth: false' "$base...HEAD" -- \
-  src/server src/app/api src/worker ':(exclude)src/server/**/openapi*.ts')"
+session="$("${diff[@]}" --name-only "$base...HEAD" -- \
+  'src/app/(app)/sign-out-button.tsx' 'src/app/(app)/session-refresh.tsx')"
 
-printf '%s\n%s\n' "$files" "$lines" | sort -u | sed '/^$/d'
+# A screen that loses its login or permission check. That new pages have one is tested in page-guards.test.ts.
+checks="$("${diff[@]}" --unified=0 "$base...HEAD" -- 'src/app/(app)' \
+  | awk '/^--- a\// { file = substr($0, 7); next } /^-.*(requireUser|requireAdmin|assertCan)/ { print file }')"
+
+printf '%s\n%s\n%s\n' "$files" "$session" "$checks" | sort -u | sed '/^$/d'
