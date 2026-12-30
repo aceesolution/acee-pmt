@@ -187,7 +187,10 @@ describe("pr-risk", () => {
     "src/app/(app)/sign-out-button.tsx",
     "src/app/(app)/session-refresh.tsx",
     "src/app/(app)/export/route.ts",
-    "src/app/(app)/boards/[id]/load-board.ts",
+    "src/app/(app)/boards/[id]/page.tsx",
+    "src/app/(app)/layout.tsx",
+    "src/lib/board-backgrounds.ts",
+    "src/lib/board-permissions.ts",
     "public/help.html",
     "public/sw.js",
     "tests/integration/page-guards.test.ts",
@@ -214,9 +217,10 @@ describe("pr-risk", () => {
       "openapi/openapi.json",
       "public/logo.png",
       "src/app/(app)/boards/[id]/list.tsx",
+      "src/app/(app)/boards/[id]/use-draft.ts",
       "src/app/globals.css",
       "src/components/ui.tsx",
-      "src/lib/board-backgrounds.ts",
+      "src/lib/board-groups.ts",
       "src/server/users/openapi.ts",
       "src/server/http/openapi-document.ts",
       "tests/unit/http/handler.test.ts",
@@ -226,28 +230,26 @@ describe("pr-risk", () => {
     expect(risk()).toEqual({ status: 0, output: "" });
   });
 
-  it.each(["requireUser()", "requireAdmin()", 'assertCan(user, "boards.view")'])(
-    "names a screen that loses %s, but not one that gains it",
-    (check) => {
-      const file = "src/app/(app)/admin/users/page.tsx";
-      write(file, 1);
-      writeFileSync(path.join(repo, file), `  const user = await ${check};\n`);
-      commitAll();
-      expect(risk().output).toBe("");
+  it.each(['  "use server";', 'import { getBoard } from "../../server/boards/service";', 'import { listUsers } from "@/server/users/service";', 'import { db } from "@/db/client";'])(
+    "names a component with %s, also when another line changes or it is removed",
+    (line) => {
+      const file = "src/components/people.ts";
+      const save = (text: string) => {
+        write(file, 1);
+        writeFileSync(path.join(repo, file), text);
+        commitAll();
+      };
+      save(`${line}\none\n`);
+      expect(risk().output).toBe(`${file}\n`);
 
       git("branch", "--quiet", "--force", "master", "feat/a");
-      write(file, 1);
-      commitAll();
+      save(`${line}\ntwo\n`);
+      expect(risk().output).toBe(`${file}\n`);
+
+      save("two\n");
       expect(risk().output).toBe(`${file}\n`);
     },
   );
-
-  it("names a screen with a server action", () => {
-    write("src/app/(app)/boards/page.tsx", 1);
-    writeFileSync(path.join(repo, "src/app/(app)/boards/page.tsx"), '  "use server";\n');
-    commitAll();
-    expect(risk().output).toBe("src/app/(app)/boards/page.tsx\n");
-  });
 
   it("names a sensitive file that is deleted or moved to a screen", () => {
     git("switch", "--quiet", "master");
@@ -257,7 +259,7 @@ describe("pr-risk", () => {
     git("switch", "--quiet", "-c", "feat/b");
     git("rm", "--quiet", "src/server/auth/guards.ts");
     mkdirSync(path.join(repo, "src/components"), { recursive: true });
-    git("mv", "src/server/auth/session.ts", "src/components/session.ts");
+    git("mv", "src/server/auth/session.ts", "src/components/session.tsx");
     commitAll();
     expect(risk().output).toBe("src/server/auth/guards.ts\nsrc/server/auth/session.ts\n");
   });

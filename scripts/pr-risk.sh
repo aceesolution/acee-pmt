@@ -3,23 +3,25 @@
 # That is every file, except the kinds listed here as safe. So a new kind of file is named until someone lists it.
 set -euo pipefail
 
-base="${1:?usage: pr-risk.sh <base>}"
+base="$(git merge-base "${1:?usage: pr-risk.sh <base>}" HEAD)"
 
 # Without renames, so that a file moved to a safe folder is named too.
-diff=(git -c core.quotePath=false diff --no-renames --no-ext-diff)
+changed() { git -c core.quotePath=false diff --no-renames --no-ext-diff --name-only "$base" HEAD -- "$@"; }
 
-files="$("${diff[@]}" --name-only "$base...HEAD" -- . \
-  ':(exclude)docs/**' ':(exclude)*.md' ':(exclude)tests/**' ':(exclude)public/*.png' \
-  ':(exclude)openapi/**' ':(exclude)src/server/**/openapi*.ts' \
-  ':(exclude)src/app/(app)/*.tsx' ':(exclude)src/components/**' ':(exclude)src/app/globals.css' \
-  ':(exclude)src/lib/board-*.ts' ':(exclude)src/lib/collapsed-list.ts' ':(exclude)src/lib/focus.ts')"
+{
+  changed . \
+    ':(exclude)docs/**' ':(exclude)*.md' ':(exclude)tests/**' ':(exclude)public/*.png' \
+    ':(exclude)openapi/**' ':(exclude)src/server/**/openapi*.ts' \
+    ':(exclude)src/app/(app)/*.ts*' ':(exclude)src/components/*.ts*' ':(exclude)src/app/globals.css' \
+    ':(exclude)src/lib/board-groups.ts' ':(exclude)src/lib/collapsed-list.ts' ':(exclude)src/lib/focus.ts'
 
-# Not safe, although their folders are.
-also="$("${diff[@]}" --name-only "$base...HEAD" -- \
-  'src/app/(app)/sign-out-button.tsx' 'src/app/(app)/session-refresh.tsx' tests/integration/page-guards.test.ts)"
+  # Not safe, although their folders are. Pages and layouts check the login and the permissions.
+  changed ':(glob)src/app/(app)/**/route.ts*' ':(glob)src/app/(app)/**/page.tsx' ':(glob)src/app/(app)/**/layout.tsx' \
+    'src/app/(app)/sign-out-button.tsx' 'src/app/(app)/session-refresh.tsx' tests/integration/page-guards.test.ts
 
-# A screen with a server action, or one that loses its login or permission check. That new pages have one is tested in page-guards.test.ts.
-checks="$("${diff[@]}" --unified=0 "$base...HEAD" -- 'src/app/(app)' \
-  | awk '/^(---|\+\+\+) [ab]\// { file = substr($0, 7); next } /^-.*(requireUser|requireAdmin|assertCan)|^[-+].*use server/ { print file }')"
-
-printf '%s\n%s\n%s\n' "$files" "$also" "$checks" | sort -u | sed '/^$/d'
+  # Other code beside the screens that runs or loads server code, before or after the change.
+  changed 'src/app/(app)/*.ts*' 'src/components/*.ts*' | while IFS= read -r file; do
+    code="$(git show "$base:$file" 2>/dev/null || true; git show "HEAD:$file" 2>/dev/null || true)"
+    if grep -qE "use server|[\"'][@.][^\"']*/(server|db)[/\"']" <<<"$code"; then printf '%s\n' "$file"; fi
+  done
+} | sort -u

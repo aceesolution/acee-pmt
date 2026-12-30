@@ -38,3 +38,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
         run: gh pr edit "$PR" --add-label needs-developer-review
+      - name: Ask for the label
+        if: steps.risk.outputs.risky == 'true' && github.event.pull_request.head.repo.fork
+        run: |
+          echo "::error::This comes from a fork, so add the label needs-developer-review by hand before merging."
+          exit 1
