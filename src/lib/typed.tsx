@@ -8,7 +8,7 @@ const LOGOUT = "logged-out";
 const all = <T,>(state: T) => state;
 const Typist = createContext("");
 let loggedOut = false;
-/** The last logout this page noticed. The tab cannot remember it when its storage is full. */
+/** The last logout this page noticed. A later page of this tab can know a newer one, and the Back button brings this one back. */
 let noticed: string | undefined;
 /**
  * Everything as it is now, by key, until a whole new page loads. sessionStorage has what outlives
@@ -69,7 +69,8 @@ function forget(matches: (key: string) => boolean): void {
 function forgetAfterLogout(): void {
   try {
     const last = localStorage.getItem(LOGOUT) ?? "";
-    if (last === (noticed ?? sessionStorage.getItem(LOGOUT) ?? "")) return;
+    noticed ??= sessionStorage.getItem(LOGOUT) ?? "";
+    if (last === noticed) return;
     noticed = last;
     forget(() => true);
     queueMicrotask(changed); // Not now: this can be called while rendering.

@@ -321,8 +321,12 @@ test("the next person does not get the text through links in a tab that was left
   expect(await kept(page)).not.toContain("Half typed");
 });
 
-/** Someone logs out in another tab while the browser keeps this page asleep, so it hears nothing. */
-const logOutUnheard = (page: Page) => page.evaluate(() => localStorage.setItem("logged-out", "while asleep"));
+/**
+ * Someone logs out in another tab while the browser keeps this page asleep, so it hears nothing.
+ * A later page of this tab did, before the Back button brought this one back.
+ */
+const logOutUnheard = (page: Page) =>
+  page.evaluate(() => [localStorage, sessionStorage].forEach((store) => store.setItem("logged-out", "while asleep")));
 
 for (const wakes of ["pageshow", "visibilitychange"]) {
   test(`a page that wakes up after a logout forgets what was typed (${wakes})`, async ({ page }) => {
