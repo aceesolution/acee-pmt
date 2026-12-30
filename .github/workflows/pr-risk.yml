@@ -16,15 +16,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # The whole history, to find where the branch left its base.
+      # The whole history, to compare with the base.
       - uses: actions/checkout@v7
         with: { fetch-depth: 0, persist-credentials: false }
       - name: Name the files that a developer should read
         id: risk
-        env:
-          BASE_REF: ${{ github.base_ref }}
+        # HEAD is the test merge and HEAD^1 its base, which stays the same after the pull request is merged.
+        # The base's own copy of the script, so that a pull request cannot take itself off the list.
         run: |
-          files="$(scripts/pr-risk.sh "origin/$BASE_REF")"
+          script="$RUNNER_TEMP/pr-risk.sh"
+          git show HEAD^1:scripts/pr-risk.sh > "$script" || cp scripts/pr-risk.sh "$script"
+          files="$(bash "$script" HEAD^1)"
           if [ -z "$files" ]; then echo "Nothing here needs a developer to read it."; exit 0; fi
           echo "$files"
           echo "risky=true" >> "$GITHUB_OUTPUT"

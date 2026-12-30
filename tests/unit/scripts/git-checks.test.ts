@@ -186,6 +186,11 @@ describe("pr-risk", () => {
     "src/app/login/page.tsx",
     "src/app/(app)/sign-out-button.tsx",
     "src/app/(app)/session-refresh.tsx",
+    "src/app/(app)/export/route.ts",
+    "src/app/(app)/boards/[id]/load-board.ts",
+    "public/help.html",
+    "public/sw.js",
+    "tests/integration/page-guards.test.ts",
     "src/lib/typed.tsx",
     "src/worker/index.ts",
     "drizzle/0003_new.sql",
@@ -207,7 +212,7 @@ describe("pr-risk", () => {
       "README.md",
       "docs/design-guide/board.png",
       "openapi/openapi.json",
-      "public/logo.svg",
+      "public/logo.png",
       "src/app/(app)/boards/[id]/list.tsx",
       "src/app/globals.css",
       "src/components/ui.tsx",
@@ -236,6 +241,13 @@ describe("pr-risk", () => {
       expect(risk().output).toBe(`${file}\n`);
     },
   );
+
+  it("names a screen with a server action", () => {
+    write("src/app/(app)/boards/page.tsx", 1);
+    writeFileSync(path.join(repo, "src/app/(app)/boards/page.tsx"), '  "use server";\n');
+    commitAll();
+    expect(risk().output).toBe("src/app/(app)/boards/page.tsx\n");
+  });
 
   it("names a sensitive file that is deleted or moved to a screen", () => {
     git("switch", "--quiet", "master");
