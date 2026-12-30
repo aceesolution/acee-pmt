@@ -1,9 +1,8 @@
 import { useState } from "react";
-import { GENERIC_ERROR } from "@/lib/api-client";
+import { ApiClientError, GENERIC_ERROR } from "@/lib/api-client";
 import { actionFailure } from "@/lib/app-errors";
 import { useAction } from "../../use-action";
 import { MAYBE_SAVED, changeBoard, isUnanswered } from "./change-board";
-import { useStaleBoard } from "./use-stale-board";
 
 /** The open form of one list. It keeps its own error, because it also keeps the title that failed. */
 export type CardDraft = {
@@ -12,6 +11,8 @@ export type CardDraft = {
   error: string | null;
   /** Titles sent since the last card was added whose answers got lost: these cards may have been saved. */
   unsure: string[];
+  /** The board did not load again after that, so these cards may be missing from it. */
+  stale: boolean;
   sending: boolean;
   /** The list does not take cards any more. */
   gone: boolean;
@@ -27,15 +28,15 @@ function without(drafts: Drafts, id: string): Drafts {
 const closedTo = (list: string) => `You can no longer add cards to ${list}.`;
 
 /** Names the cards, because someone can type another title before they look whether one was saved. */
-function withWarning(draft: CardDraft, stale: boolean): CardDraft {
+function withWarning(draft: CardDraft): CardDraft {
   // Hidden while the next one is sent, so that it is noticed again if that answer gets lost too.
   if (draft.unsure.length === 0 || draft.sending) return draft;
   // The reason of a refusal says nothing about an earlier try. "Try again" would add the card twice.
   const known = draft.error === GENERIC_ERROR || draft.error === MAYBE_SAVED ? null : draft.error;
   const reason = known ?? (draft.gone ? closedTo(draft.list) : null);
   const warning = `${draft.unsure.map((title) => `“${title}”`).join(", ")} may have been saved${
-    stale
-      ? ", but the board cannot be reached now. It will update here by itself."
+    draft.stale
+      ? ", but the board did not load again. Reload the page and check before you try again."
       : ". Check the board before you try again."
   }`;
   return { ...draft, error: reason ? `${warning} ${reason}` : warning };
@@ -47,7 +48,6 @@ function withWarning(draft: CardDraft, stale: boolean): CardDraft {
  */
 export function useCardDrafts(boardId: string, columns: { id: string; name: string }[], canAdd: boolean) {
   const { run, pending } = useAction();
-  const { stale, markStale } = useStaleBoard(boardId);
   const [drafts, setDrafts] = useState<Drafts>({});
   const [sentTo, setSentTo] = useState<string | null>(null);
   const [timesLost, setTimesLost] = useState(0);
@@ -89,10 +89,12 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
           const failure = actionFailure(err);
           const message = failure.kind === "message" ? failure.message : null;
           const unanswered = isUnanswered(err);
-          if (unanswered && message === GENERIC_ERROR) markStale();
-          update(id, ({ unsure }) => ({
+          // `run` loads the board again after a conflict.
+          const loads = err instanceof ApiClientError && err.code === "CONFLICT";
+          update(id, ({ unsure, stale }) => ({
             error: message,
             sending: false,
+            stale: !loads && (stale || unanswered),
             unsure: unanswered && !unsure.includes(title) ? [...unsure, title] : unsure,
           }));
           throw err;
@@ -100,6 +102,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
         // The next title may already be there.
         update(id, (draft) => ({
           unsure: [],
+          stale: false,
           sending: false,
           title: draft.title.trim() === title ? "" : draft.title,
         }));
@@ -109,7 +112,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     );
   }
 
-  const shown = Object.fromEntries(Object.entries(drafts).map(([id, draft]) => [id, withWarning(draft, stale)]));
+  const shown = Object.fromEntries(Object.entries(drafts).map(([id, draft]) => [id, withWarning(draft)]));
 
   return {
     drafts: shown,
@@ -124,7 +127,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     open: ({ id, name }: { id: string; name: string }) =>
       setDrafts((all) => ({
         ...all,
-        [id]: { list: name, title: "", error: null, unsure: [], sending: false, gone: false },
+        [id]: { list: name, title: "", error: null, unsure: [], stale: false, sending: false, gone: false },
       })),
     close: (id: string) => setDrafts((all) => without(all, id)),
     setTitle: (id: string, title: string) => update(id, () => ({ title })),

@@ -60,9 +60,10 @@ test("a lost answer keeps the title and shows whether the card was saved", async
   await expect(title).toHaveValue("Only once");
 });
 
-test("the warning about lost answers stays until a card is added, and the board catches up", async ({ page }) => {
+test("the warning about lost answers stays until a card is added", async ({ page }) => {
   await newBoard(page);
   const toDo = region(page, "To Do");
+  const alert = toDo.getByRole("alert");
   const title = titleIn(page, "To Do");
   const send = async (text: string) => {
     await title.fill(text);
@@ -71,69 +72,42 @@ test("the warning about lost answers stays until a card is added, and the board 
   };
   const cards = "**/api/v1/columns/*/cards";
   const boardData = /\/api\/v1\/boards\/[^/]+$/;
+  let answer = Promise.resolve();
   await page.route(cards, async (route) => {
     await route.fetch();
+    await answer;
     await route.abort();
   });
   await page.route(boardData, (route) => route.abort());
   await addTo(page, "To Do").click();
+  const reload = "may have been saved, but the board did not load again. Reload the page and check before you try again.";
   await send("Buy milk");
-  await expect(toDo.getByRole("alert")).toHaveText(/^“Buy milk” may have been saved, but the board cannot be reached/);
-  await send("Call Bob");
-  await expect(toDo.getByRole("alert")).toHaveText(/^“Buy milk”, “Call Bob” may have been saved, but/);
-  await expect(toDo.getByRole("listitem")).toHaveCount(0);
+  await expect(alert).toHaveText(`“Buy milk” ${reload}`);
 
-  await page.unroute(boardData);
-  const check = "“Buy milk”, “Call Bob” may have been saved. Check the board before you try again.";
-  await expect(toDo.getByRole("alert")).toHaveText(check, { timeout: 15_000 });
-  await expect(toDo.getByRole("listitem")).toHaveText(["Buy milk", "Call Bob"]);
+  // Gone and back, or nobody would notice that it happened twice. For the server, a space makes no other title.
+  const held = Promise.withResolvers<void>();
+  answer = held.promise;
+  await send("Buy milk ");
+  await expect(alert).toHaveCount(0);
+  held.resolve();
+  await expect(alert).toHaveText(`“Buy milk” ${reload}`);
 
-  // A refusal says nothing about the earlier tries.
+  // A refusal says nothing about the earlier tries, and does not load the board.
   await page.unroute(cards);
   await send("   ");
-  await expect(toDo.getByRole("alert")).toHaveText(`${check} Enter a title`);
+  await expect(alert).toHaveText(`“Buy milk” ${reload} Enter a title`);
+
+  await page.unroute(boardData);
+  await page.route(cards, (route) => route.abort());
+  await send("Call Bob");
+  const check = "“Buy milk”, “Call Bob” may have been saved. Check the board before you try again.";
+  await expect(alert).toHaveText(check);
+  await expect(toDo.getByRole("listitem")).toHaveText(["Buy milk", "Buy milk"]);
+
+  await page.unroute(cards);
   await send("Something else");
   await expect(toDo.getByRole("listitem")).toHaveCount(3);
-  await expect(toDo.getByRole("alert")).toHaveCount(0);
-});
-
-test("an answer lost again while the board is being loaded again is told, and the board still catches up", async ({ page }) => {
-  await newBoard(page);
-  const alert = region(page, "To Do").getByRole("alert");
-  const title = titleIn(page, "To Do");
-  const boardData = /\/api\/v1\/boards\/[^/]+$/;
-  let answer = Promise.withResolvers<void>();
-  answer.resolve();
-  await page.route("**/api/v1/columns/*/cards", async (route) => {
-    await route.fetch();
-    await answer.promise;
-    await route.abort();
-  });
-  await page.route(boardData, (route) => route.abort());
-  await addTo(page, "To Do").click();
-  await title.fill("Buy milk");
-  await title.press("Enter");
-  await expect(alert).toContainText("cannot be reached now");
-
-  const load = Promise.withResolvers<void>();
-  await page.route(/_rsc=/, async (route) => {
-    await load.promise;
-    await route.continue();
-  });
-  const loading = page.waitForRequest(/_rsc=/);
-  await page.unroute(boardData);
-  await loading;
-  await page.route(boardData, (route) => route.abort());
-  answer = Promise.withResolvers<void>();
-  await title.press("Enter");
-  // Gone and back, or nobody would notice that it happened twice.
   await expect(alert).toHaveCount(0);
-  answer.resolve();
-  await expect(alert).toContainText("cannot be reached now");
-  load.resolve();
-  await page.unroute(boardData);
-  await expect(alert).toContainText("Check the board", { timeout: 15_000 });
-  await expect(region(page, "To Do").getByRole("listitem")).toHaveText(["Buy milk", "Buy milk"]);
 });
 
 test("a list that goes away after a lost answer says so too, and a long title stays in the box", async ({ page }) => {
