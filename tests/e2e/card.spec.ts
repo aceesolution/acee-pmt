@@ -25,6 +25,7 @@ async function boardWithCard(page: Page, title: string) {
 
 test("a card opens over its board, and closing it goes back to the same place", async ({ page }) => {
   const { board, cardUrl } = await boardWithCard(page, "Fix the login");
+  const boardTitle = await page.title();
   await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
   const draft = page.getByRole("form", { name: "Add a card to Review" }).getByLabel("Card title");
   await draft.fill("Half typed");
@@ -33,10 +34,12 @@ test("a card opens over its board, and closing it goes back to the same place", 
   await expect(popUp(page).getByRole("heading", { name: "Fix the login" })).toBeVisible();
   await expect(popUp(page)).toContainText("To Do");
   await expect(page).toHaveURL(cardUrl);
+  await expect(page).toHaveTitle("Fix the login · Team Board");
 
   await page.keyboard.press("Escape");
   await expect(popUp(page)).toHaveCount(0);
   await expect(page).toHaveURL(board);
+  await expect(page).toHaveTitle(boardTitle);
   await expect(cardLink(page, "Fix the login")).toBeFocused();
   await expect(draft).toHaveValue("Half typed");
 
