@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ColourPicker } from "@/components/colour-picker";
 import { ErrorText, Field, buttonClass, panelClass, secondaryButtonClass } from "@/components/ui";
 import { api } from "@/lib/api-client";
@@ -17,6 +17,8 @@ export function BoardMenu({ board, canManage }: { board: Board; canManage: boole
   const kept = `board-settings:${board.id}`;
   /** `from` is the board that the fields were typed over: it can change while the form is open. */
   const [draft, setDraft] = useTyped<(Settings & { from: Settings }) | null>(kept, null);
+  /** A form that comes back by itself does not take the focus. */
+  const [clicked, setClicked] = useState(false);
   const manageButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
 
@@ -126,6 +128,7 @@ export function BoardMenu({ board, canManage }: { board: Board; canManage: boole
                 if (pending) return;
                 if (draft) return dismiss();
                 clearError();
+                setClicked(true);
                 const { name, background } = board;
                 setDraft({ name, background, from: { name, background } });
               }}
@@ -146,7 +149,7 @@ export function BoardMenu({ board, canManage }: { board: Board; canManage: boole
               label="Board name"
               name="name"
               required
-              autoFocus
+              autoFocus={clicked}
               autoComplete="off"
               value={draft.name}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}

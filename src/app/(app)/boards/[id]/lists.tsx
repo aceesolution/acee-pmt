@@ -15,6 +15,8 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
   const settings = useAction();
   // The list whose settings are open. Kept here with the error, because the list itself can go away.
   const [editing, setEditing, restored] = useTyped<string | null>(`list-settings:${boardId}:open`, null);
+  /** Only a form that was opened here takes the focus, not one that comes back by itself. */
+  const [clicked, setClicked] = useState(false);
   const [timesLost, setTimesLost] = useState(0);
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -75,9 +77,11 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
           adding={canAdd ? adding : null}
           settings={settings}
           editing={editing === column.id}
+          focusSettings={clicked}
           locked={pending || (editing !== null && editing !== column.id)}
           onEdit={(open) => {
             settings.clearError();
+            setClicked(true);
             setEditing(open ? column.id : null);
           }}
         />
@@ -131,6 +135,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
   const [name, setName] = useTyped(`list:${boardId}:name`, "");
   /** The name that was sent, until the server answers. The page can load again before that. */
   const [sent, setSent] = useTyped<string | null>(`list:${boardId}:sent`, null);
+  const [clicked, setClicked] = useState(false);
   const form = useRef<HTMLFormElement>(null);
   const openButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
@@ -143,11 +148,11 @@ function AddList({ boardId, count, canManage }: AddListProps) {
   // The braces matter: in new browsers it returns a promise, which an effect must not return.
   const lastCount = useRef(count);
   useEffect(() => {
-    if (count >= lastCount.current) {
+    if (count > lastCount.current || (clicked && count === lastCount.current)) {
       form.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
     lastCount.current = count;
-  }, [count, open]);
+  }, [count, open, clicked]);
 
   useEffect(() => {
     if (open || !refocus.current) return;
@@ -175,6 +180,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
         className={`${secondaryButtonClass} min-h-11 shrink-0`}
         onClick={() => {
           clearError();
+          setClicked(true);
           setOpen(true);
         }}
       >
@@ -211,7 +217,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
         label="List name"
         name="name"
         required
-        autoFocus
+        autoFocus={clicked}
         autoComplete="off"
         value={name}
         onChange={(e) => setName(e.target.value)}

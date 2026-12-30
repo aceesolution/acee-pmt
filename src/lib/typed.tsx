@@ -1,12 +1,25 @@
 "use client";
 
-import { createContext, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import {
+  type SetStateAction,
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 const PREFIX = "typed:";
 const never = () => () => {};
 const all = <T,>(state: T) => state;
 const Typist = createContext("");
 let loggedOut = false;
+/** Tells the other tabs who is logged in now: an id, or "" after logging out. */
+let tabs: BroadcastChannel | null = null;
+/** The state on the page now, by key. */
+const live = new Map<string, (update: never) => void>();
 
 function read(key: string): string | null {
   try {
@@ -38,10 +51,15 @@ function forget(matches: (key: string) => boolean): void {
 /** Forgets what `useTyped` keeps under the keys that start with this. It does not change the page. */
 export const forgetTyped = (start: string) => forget((key) => key.startsWith(start));
 
-/** Forgets everything, and keeps nothing more: the page can still be typed in until it is gone. */
-export function stopKeepingTyped(): void {
+function stop(): void {
   loggedOut = true;
   forget(() => true);
+}
+
+/** Forgets everything, and keeps nothing more: the page can still be typed in until it is gone. */
+export function stopKeepingTyped(): void {
+  stop();
+  tabs?.postMessage("");
 }
 
 /** Whose text it is. A login can end without logging out, and the next person can use the same tab. */
@@ -49,6 +67,22 @@ export function TypedBy({ user, children }: { user: string; children: React.Reac
   useLayoutEffect(() => {
     loggedOut = false;
     forget((key) => !key.endsWith(`|${user}`));
+  }, [user]);
+
+  // A tab does not notice by itself that someone else uses it now.
+  useEffect(() => {
+    const channel = new BroadcastChannel("logged-in");
+    channel.onmessage = ({ data }) => {
+      if (data === user) return;
+      if (data === "") stop();
+      location.reload();
+    };
+    channel.postMessage(user);
+    tabs = channel;
+    return () => {
+      tabs = null;
+      channel.close();
+    };
   }, [user]);
   return <Typist value={user}>{children}</Typist>;
 }
@@ -77,5 +111,26 @@ export function useTyped<T>(name: string, initial: T, toKeep: (state: T) => T = 
     write(key, JSON.stringify(toKeep(state)));
   }, [key, state, restored, toKeep]);
 
-  return [state, setState, restored] as const;
+  // An answer can arrive when the component is gone. It then counts for what was kept, and for the
+  // component that shows it by now.
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    live.set(key, setState);
+    return () => {
+      gone.current = true;
+      if (live.get(key) === setState) live.delete(key);
+    };
+  }, [key]);
+
+  function set(update: SetStateAction<T>) {
+    const current = gone.current ? (live.get(key) as typeof setState | undefined) : setState;
+    if (current) return current(update);
+    const kept = read(key);
+    if (kept === null) return;
+    const before = JSON.parse(kept) as T;
+    write(key, JSON.stringify(toKeep(update instanceof Function ? update(before) : update)));
+  }
+
+  return [state, set, restored] as const;
 }

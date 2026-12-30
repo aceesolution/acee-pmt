@@ -249,3 +249,62 @@ test("board settings that were saved after all follow the next change through a 
   await rename("Someone else's name");
   await expect(input).toHaveValue("Someone else's name");
 });
+
+for (const kind of forms.slice(0, 2)) {
+  test(`${kind.open}: what was added while leaving the board does not come back`, async ({ page }) => {
+    const { input } = await halfTyped(page, kind);
+    let answer = () => {};
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    await page.route(/\/api\/v1\/.*(cards|columns)$/, async (route) => {
+      const response = await route.fetch();
+      await held;
+      await route.fulfill({ response });
+    });
+    await input.press("Enter");
+    await homeLink(page).click();
+    await expect(home(page)).toBeVisible();
+    const answered = page.waitForResponse(/\/api\/v1\/.*(cards|columns)$/);
+    answer();
+    await answered;
+    await expect.poll(() => kept(page)).not.toContain("Half typed");
+    await page.goBack();
+    await expect(input).toHaveValue("");
+  });
+}
+
+for (const kind of forms.slice(1)) {
+  test(`${kind.open}: a form that comes back does not take the focus`, async ({ page }) => {
+    const { input } = await halfTyped(page, kind);
+    await page.reload();
+    await hydrated(input);
+    await expect(input).toHaveValue("Half typed");
+    await expect(input).not.toBeFocused();
+    await expect(input.locator("xpath=ancestor::form")).toBeVisible();
+    expect(await page.getByRole("group", { name: "Lists" }).evaluate((lists) => lists.scrollLeft)).toBe(0);
+  });
+}
+
+for (const how of ["logging out", "a login that ended"]) {
+  test(`the next person does not get what was typed in another tab, after ${how}`, async ({ page, context }) => {
+    const { board, form } = await halfTyped(page, forms[0]);
+    const other = await context.newPage();
+    await other.goto(board);
+    if (how === "logging out") await other.getByRole("button", { name: "Log out" }).click();
+    else await context.clearCookies();
+    await logInAs(other, await createMember("team_lead"));
+    await expect(form).toBeHidden();
+    await page.goto(board);
+    await hydrated(page.getByRole("button", { name: "Star this board" }));
+    await expect(form).toBeHidden();
+    expect(await kept(page)).not.toContain("Half typed");
+  });
+}
+
+test("a mistyped limit does not come back as no limit", async ({ page }) => {
+  const { form } = await halfTyped(page, forms[2]);
+  const limit = form.getByLabel("Card limit");
+  await limit.fill("5");
+  await limit.press("e");
+  await page.reload();
+  await expect(limit).toHaveValue("5");
+});

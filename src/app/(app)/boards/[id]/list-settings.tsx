@@ -10,13 +10,19 @@ import { changeBoard } from "./change-board";
 import type { Column } from "./list";
 import { useDraft } from "./use-draft";
 
-type Props = { boardId: string; column: Column; action: ReturnType<typeof useAction>; onClose: () => void };
+type Props = {
+  boardId: string;
+  column: Column;
+  action: ReturnType<typeof useAction>;
+  autoFocus: boolean;
+  onClose: () => void;
+};
 
 const plainName = (text: string) => text.trim();
 /** 05 and 5.0 are 5. */
 const plainLimit = (text: string) => text && String(Number(text));
 
-export function ListSettings({ boardId, column, action, onClose }: Props) {
+export function ListSettings({ boardId, column, action, autoFocus, onClose }: Props) {
   const { run, pending, error } = action;
   const form = useRef<HTMLFormElement>(null);
   const kept = `list-settings:${boardId}:`;
@@ -74,7 +80,7 @@ export function ListSettings({ boardId, column, action, onClose }: Props) {
         label="List name"
         name="name"
         required
-        autoFocus
+        autoFocus={autoFocus}
         autoComplete="off"
         readOnly={pending}
         value={name}
@@ -89,7 +95,10 @@ export function ListSettings({ boardId, column, action, onClose }: Props) {
         hint="Shows a warning when the list has more cards. Empty means no limit."
         readOnly={pending}
         value={limit}
-        onChange={(e) => setLimit(e.target.value)}
+        // The value of "5e" is "", which would mean no limit.
+        onChange={(e) => {
+          if (!e.target.validity.badInput) setLimit(e.target.value);
+        }}
       />
       <ErrorText>{error}</ErrorText>
       <div className="flex flex-wrap gap-2">
