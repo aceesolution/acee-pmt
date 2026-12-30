@@ -68,6 +68,11 @@ function forget(matches: (key: string) => boolean): void {
   }
 }
 
+/** Not `reload`, which would send a form again if that is how this page was made. */
+function loadAgain(): void {
+  location.replace(location.pathname + location.search);
+}
+
 /**
  * Also loads the page again if it shows the last person's work. A tab hears nothing while it shows
  * another website, or when the browser put it to sleep.
@@ -81,8 +86,7 @@ function forgetAfterLogout(): void {
     forget(() => true);
     queueMicrotask(changed); // Not now: this can be called while rendering.
     sessionStorage.setItem(LOGOUT, last); // Fails when the storage is full. Then each load would ask for the next.
-    // Not `reload`, which would send a form again if that is how this page was made.
-    if (personal > 0) location.replace(location.pathname + location.search);
+    if (personal > 0) loadAgain();
   } catch {
     // Storage is blocked: nothing was kept.
   }
@@ -114,17 +118,22 @@ export function stopKeepingTyped(): void {
   }
 }
 
-/** Whose text it is. A login can end without logging out, and the next person can use the same tab. */
-export function TypedBy({ user, children }: { user: string; children: React.ReactNode }) {
+/**
+ * Whose page it is, and whose text. In the layout, and again in every page: a login can end without
+ * logging out, and a link then gives the next person's page inside the last person's layout.
+ */
+export function TypedBy({ user, children }: { user: string; children?: React.ReactNode }) {
+  const around = useContext(Typist);
   useLayoutEffect(() => {
-    setPageUser(user);
+    if (!around) setPageUser(user);
+    else if (around !== user) loadAgain();
     forgetAfterLogout(); // Before it counts as personal: a page that just loaded is up to date.
     personal++;
     forget((key) => loggedOut || !key.endsWith(`|${user}`));
     loggedOut = false;
     changed();
     return () => void personal--;
-  }, [user]);
+  }, [user, around]);
   return <Typist value={user}>{children}</Typist>;
 }
 

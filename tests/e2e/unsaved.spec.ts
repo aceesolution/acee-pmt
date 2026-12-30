@@ -355,12 +355,42 @@ test("a tab that was left open can still be used when the same person logs in ag
 test("the next person does not get the text through links in a tab that was left open", async ({ page, context }) => {
   const { board, form } = await halfTyped(page);
   await context.clearCookies();
-  await logInAs(await context.newPage(), await createMember("team_lead"));
+  const next = await createMember("team_lead");
+  await logInAs(await context.newPage(), next);
   await homeLink(page).click();
+  await expect(page.getByRole("banner")).toContainText(next.name);
   await page.getByRole("main").locator(`a[href="${new URL(board).pathname}"]`).first().click();
   await expect(page.getByRole("button", { name: "Star this board" })).toBeVisible();
   await expect(form).toBeHidden();
   expect(await kept(page)).not.toContain("Half typed");
+});
+
+test("a link in a tab that was left open shows the next person, whose changes are saved", async ({ page, context }) => {
+  await logInAs(page, await createMember("admin"));
+  await context.clearCookies();
+  const next = await createMember("admin");
+  await logInAs(await context.newPage(), next);
+  await page.getByRole("banner").getByRole("link", { name: "Teams" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Teams" })).toBeVisible();
+  await expect(page.getByRole("banner")).toContainText(next.name);
+  const name = page.getByLabel("Team name");
+  await hydrated(name);
+  const team = uniqueName();
+  await name.fill(team);
+  await name.press("Enter");
+  await expect(page.getByRole("main").getByText(team).first()).toBeVisible();
+});
+
+test("a board opened from the page of the last person shows the next one", async ({ page, context }) => {
+  const { board } = await halfTyped(page);
+  await homeLink(page).click();
+  await expect(home(page)).toBeVisible();
+  await context.clearCookies();
+  const next = await createMember("team_lead");
+  await logInAs(await context.newPage(), next);
+  await page.getByRole("main").locator(`a[href="${new URL(board).pathname}"]`).first().click();
+  await expect(page.getByRole("button", { name: "Star this board" })).toBeVisible();
+  await expect(page.getByRole("banner")).toContainText(next.name);
 });
 
 /**
