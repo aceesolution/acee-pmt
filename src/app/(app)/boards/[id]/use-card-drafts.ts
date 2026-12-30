@@ -106,15 +106,16 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     wasPending.current = pending;
   });
 
-  /** Does nothing once the form is closed. */
+  /** Does nothing once the form is closed, and then gives false. */
   function update(id: string, change: (draft: CardDraft) => Partial<CardDraft>) {
-    setDrafts((all) => (all[id] ? { ...all, [id]: { ...all[id], ...change(all[id]) } } : all));
+    return id in setDrafts((all) => (all[id] ? { ...all, [id]: { ...all[id], ...change(all[id]) } } : all));
   }
 
   function send({ id, name }: { id: string; name: string }, onAdded: () => void) {
     if (pending) return;
     const title = drafts[id].title.trim(); // As the server saves it.
-    update(id, () => ({ error: null, sent: title }));
+    // A logout in another tab may be noticed only now. Someone else can be logged in since.
+    if (!update(id, () => ({ error: null, sent: title }))) return;
     void action.run(
       async () => {
         try {
