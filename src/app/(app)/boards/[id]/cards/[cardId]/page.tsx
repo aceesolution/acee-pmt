@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { PageHeading, linkClass, panelClass } from "@/components/ui";
-import { CardDetails } from "./card-details";
+import { CardPanel } from "./card-details";
 import { loadCard } from "./load-card";
 
 type Props = PageProps<"/boards/[id]/cards/[cardId]">;
@@ -23,7 +23,7 @@ export default async function CardPage({ params }: Props) {
       </Link>
       <PageHeading>{view.card.title}</PageHeading>
       <div className={`${panelClass} p-4`}>
-        <CardDetails view={view} />
+        <CardPanel view={view} />
       </div>
     </div>
   );

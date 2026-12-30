@@ -3,6 +3,7 @@ import { cache } from "react";
 import { getCard } from "@/server/cards/service";
 import { ApiError } from "@/server/http/errors";
 import { idSchema } from "@/server/http/id-schema";
+import { canOnTeam } from "@/server/permissions/permissions";
 import { listProjects } from "@/server/projects/service";
 import { loadBoard } from "../../load-board";
 
@@ -19,7 +20,7 @@ async function findCard(rawId: string) {
 
 /** What the card's page and its pop-up show. Checks that this person may see it. */
 export const loadCard = cache(async (boardId: string, cardId: string) => {
-  const { board, columns } = await loadBoard(boardId);
+  const { user, board, columns } = await loadBoard(boardId);
   const card = await findCard(cardId);
   if (card.boardId !== board.id) notFound();
 
@@ -33,6 +34,7 @@ export const loadCard = cache(async (boardId: string, cardId: string) => {
     projects: projects
       .filter((project) => !project.archivedAt || project.id === card.projectId)
       .map(({ id, name, clientName }) => ({ id, label: `${clientName} · ${name}` })),
+    canEdit: !board.closedAt && !card.archivedAt && canOnTeam(user, "cards.edit", board.teamId),
   };
 });
 
