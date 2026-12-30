@@ -60,6 +60,81 @@ test("a lost answer keeps the title and shows whether the card was saved", async
   await expect(title).toHaveValue("Only once");
 });
 
+test("the warning about lost answers stays until a card is added", async ({ page }) => {
+  await newBoard(page);
+  const toDo = region(page, "To Do");
+  const alert = toDo.getByRole("alert");
+  const title = titleIn(page, "To Do");
+  const send = async (text: string) => {
+    await title.fill(text);
+    await expect(toDo.locator("[type=submit]")).toHaveAttribute("aria-disabled", "false");
+    await title.press("Enter");
+  };
+  const cards = "**/api/v1/columns/*/cards";
+  const boardData = /\/api\/v1\/boards\/[^/]+$/;
+  let answer = Promise.resolve();
+  await page.route(cards, async (route) => {
+    await route.fetch();
+    await answer;
+    await route.abort();
+  });
+  await page.route(boardData, (route) => route.abort());
+  await addTo(page, "To Do").click();
+  const reload =
+    "may have been saved. If you do not see that on the board, wait until you are online and reload the page before you try again.";
+  await send("Buy milk");
+  await expect(alert).toHaveText(`“Buy milk” ${reload}`);
+
+  // Gone and back, or nobody would notice that it happened twice. For the server, a space makes no other title.
+  const held = Promise.withResolvers<void>();
+  answer = held.promise;
+  await send("Buy milk ");
+  await expect(alert).toHaveCount(0);
+  held.resolve();
+  await expect(alert).toHaveText(`“Buy milk” ${reload}`);
+
+  // A refusal says nothing about the earlier tries, and does not load the board.
+  await page.unroute(cards);
+  await send("   ");
+  await expect(alert).toHaveText(`“Buy milk” ${reload} Enter a title`);
+
+  // The board may have been read before the card was saved, so its arrival proves nothing.
+  await page.unroute(boardData);
+  await page.getByRole("button", { name: "Star this board" }).click();
+  await expect(toDo.getByRole("listitem")).toHaveText(["Buy milk", "Buy milk"]);
+  await expect(alert).toHaveText(`“Buy milk” ${reload} Enter a title`);
+
+  await page.route(cards, (route) => route.abort());
+  await send("Call Bob");
+  const check = "“Buy milk”, “Call Bob” may have been saved. Check the board before you try again.";
+  await expect(alert).toHaveText(check);
+  await expect(toDo.getByRole("listitem")).toHaveText(["Buy milk", "Buy milk"]);
+
+  await page.unroute(cards);
+  await send("Something else");
+  await expect(toDo.getByRole("listitem")).toHaveCount(3);
+  await expect(alert).toHaveCount(0);
+});
+
+test("a list that goes away after a lost answer says so too, and a long title stays in the box", async ({ page }) => {
+  await newBoard(page);
+  const long = `https://example.test/${"x".repeat(120)}`;
+  await page.route("**/api/v1/columns/*/cards", (route) => route.abort());
+  await page.route(/\/api\/v1\/boards\/[^/]+$/, (route) => route.abort());
+  await addTo(page, "To Do").click();
+  await titleIn(page, "To Do").fill(long);
+  await titleIn(page, "To Do").press("Enter");
+  const alert = region(page, "To Do").getByRole("alert");
+  await expect(alert).toContainText("reload the page");
+  expect(await alert.evaluate((box) => box.scrollWidth - box.clientWidth)).toBe(0);
+
+  const board = `/api/v1${new URL(page.url()).pathname}`;
+  expect((await page.request.patch(board, { data: { closed: true } })).ok()).toBe(true);
+  await titleIn(page, "To Do").fill("");
+  await page.getByRole("button", { name: "Star this board" }).click();
+  await expect(formError(page)).toHaveText(/may have been saved.*You can no longer add cards to To Do/);
+});
+
 test("a closed board has no way to add a card", async ({ page }) => {
   await newBoard(page);
   const response = await page.request.patch(`/api/v1${new URL(page.url()).pathname}`, { data: { closed: true } });

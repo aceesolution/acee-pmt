@@ -51,10 +51,10 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
       className="relative flex min-h-64 flex-1 items-start gap-3 overflow-x-auto overscroll-x-contain px-4 pbe-4 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink sm:px-6"
     >
       {editing === null && error && <Refused error={error} onDismiss={settings.clearError} />}
-      {adding.lost.map(({ id, list, title, error }) => (
+      {adding.lost.map(({ id, title, error }) => (
         <Refused
           key={id}
-          error={error ?? `You can no longer add cards to ${list}.`}
+          error={error}
           title={title}
           onDismiss={() => adding.close(id)}
         />
