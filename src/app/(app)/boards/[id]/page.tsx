@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { boardTone } from "@/components/board-tone";
 import { PageHeading } from "@/components/ui";
+import { TypedBy } from "@/lib/typed";
 import { canOnTeam } from "@/server/permissions/permissions";
 import { listTeams } from "@/server/teams/service";
 import { BoardMenu } from "./board-menu";
@@ -41,13 +42,16 @@ export default async function BoardPage({ params }: PageProps<"/boards/[id]">) {
           canManage={canOnTeam(user, "boards.manage", board.teamId)}
         />
       </div>
-      <Lists
-        boardId={board.id}
-        columns={columns.map(({ id, name, isDone, wipLimit }) => ({ id, name, isDone, wipLimit }))}
-        cards={cards.map(({ id, columnId, title }) => ({ id, columnId, title }))}
-        canManage={!board.closedAt && canOnTeam(user, "lists.manage", board.teamId)}
-        canAdd={!board.closedAt && canOnTeam(user, "cards.create", board.teamId)}
-      />
+      {/* Also here: a link does not load the layout again, so that can still have the last person. */}
+      <TypedBy key={user.id} user={user.id}>
+        <Lists
+          boardId={board.id}
+          columns={columns.map(({ id, name, isDone, wipLimit }) => ({ id, name, isDone, wipLimit }))}
+          cards={cards.map(({ id, columnId, title }) => ({ id, columnId, title }))}
+          canManage={!board.closedAt && canOnTeam(user, "lists.manage", board.teamId)}
+          canAdd={!board.closedAt && canOnTeam(user, "cards.create", board.teamId)}
+        />
+      </TypedBy>
     </div>
   );
 }

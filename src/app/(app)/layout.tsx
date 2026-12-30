@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { TypedBy } from "@/lib/typed";
 import { requireUser } from "@/server/auth/guards";
 import { Announcer } from "./announcer";
 import { AppNav } from "./app-nav";
@@ -24,7 +25,9 @@ export default async function AppLayout({ children }: LayoutProps<"/">) {
       </header>
       <Announcer>
         <main className="mx-auto w-full max-w-5xl px-4 pbs-6 pbe-24 has-data-wide:flex has-data-wide:min-h-0 has-data-wide:max-w-none has-data-wide:flex-1 has-data-wide:flex-col has-data-wide:p-0 sm:px-6">
-          {children}
+          <TypedBy key={user.id} user={user.id}>
+            {children}
+          </TypedBy>
         </main>
       </Announcer>
       <SessionRefresh />
