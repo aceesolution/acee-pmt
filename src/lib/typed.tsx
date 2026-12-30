@@ -64,6 +64,7 @@ function forgetAfterLogout(): void {
     const last = localStorage.getItem(LOGOUT) ?? "";
     if (last === (sessionStorage.getItem(LOGOUT) ?? "")) return;
     forget(() => true);
+    queueMicrotask(changed); // Not now: this can be called while rendering.
     sessionStorage.setItem(LOGOUT, last);
   } catch {
     // Storage is blocked: nothing was kept.
@@ -73,13 +74,9 @@ function forgetAfterLogout(): void {
 /** For every page, also the ones without a login. */
 export function ForgetTyped() {
   useEffect(() => {
-    const check = () => {
-      forgetAfterLogout();
-      changed();
-    };
-    check();
-    window.addEventListener("storage", check);
-    return () => window.removeEventListener("storage", check);
+    forgetAfterLogout();
+    window.addEventListener("storage", forgetAfterLogout);
+    return () => window.removeEventListener("storage", forgetAfterLogout);
   }, []);
   return null;
 }

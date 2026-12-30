@@ -316,3 +316,21 @@ test("the next person does not get the text through links in a tab that was left
   await expect(form).toBeHidden();
   expect(await kept(page)).not.toContain("Half typed");
 });
+
+/** Someone logs out in another tab while the browser keeps this page asleep, so it hears nothing. */
+const logOutUnheard = (page: Page) => page.evaluate(() => localStorage.setItem("logged-out", "while asleep"));
+
+test("a page that the browser brings back after a logout does not show what was typed", async ({ page }) => {
+  const { form } = await halfTyped(page);
+  await logOutUnheard(page);
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+  await expect(form).toBeHidden();
+  expect(await kept(page)).not.toContain("Half typed");
+});
+
+test("typing on a page that missed a logout does not leave a form that ignores it", async ({ page }) => {
+  const { form, input } = await halfTyped(page);
+  await logOutUnheard(page);
+  await input.press("x");
+  await expect(form).toBeHidden();
+});
