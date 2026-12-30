@@ -57,7 +57,7 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
         <Refused
           key={id}
           error={error ?? `You can no longer add cards to ${list}.`}
-          title={title}
+          typed={title && `Card title: ${title}`}
           onDismiss={() => adding.close(id)}
         />
       ))}
@@ -91,10 +91,10 @@ function useClearOnReturn(canManage: boolean, clearError: () => void) {
   if (canManage) clearError();
 }
 
-type RefusedProps = { error: string; title?: string; onDismiss: () => void };
+type RefusedProps = { error: string; typed?: string; onDismiss: () => void };
 
 /** Why a change failed, once the form that sent it is gone. It can come late, and be off the screen. */
-function Refused({ error, title, onDismiss }: RefusedProps) {
+function Refused({ error, typed, onDismiss }: RefusedProps) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (focusIsLost()) ref.current?.focus();
@@ -104,7 +104,7 @@ function Refused({ error, title, onDismiss }: RefusedProps) {
   return (
     <div ref={ref} tabIndex={-1} className="w-[min(18rem,82vw)] shrink-0 space-y-2 rounded-lg">
       <ErrorText>{error}</ErrorText>
-      {title && <p className="rounded-lg bg-card px-3 py-2 text-sm wrap-anywhere">Card title: {title}</p>}
+      {typed && <p className="rounded-lg bg-card px-3 py-2 text-sm wrap-anywhere">{typed}</p>}
       <button
         type="button"
         className={secondaryButtonClass}
@@ -119,14 +119,18 @@ function Refused({ error, title, onDismiss }: RefusedProps) {
   );
 }
 
-const forgetError = () => null;
+// A page load ends a request, and an error is about the page it was shown on.
+const noError = () => null;
+const notSending = () => false;
 
 type AddListProps = { boardId: string; count: number; canManage: boolean };
 
 function AddList({ boardId, count, canManage }: AddListProps) {
-  const { run, pending } = useAction();
-  /** Not the one of `useAction`: the answer can come after a visit to another page. */
-  const [error, setError] = useTyped<string | null>(`list:${boardId}:error`, null, forgetError);
+  const action = useAction();
+  // Not the ones of `useAction`: the answer can come after a visit to another page.
+  const [error, setError] = useTyped<string | null>(`list:${boardId}:error`, null, noError);
+  const [sending, setSending] = useTyped(`list:${boardId}:sending`, false, notSending);
+  const pending = action.pending || sending;
   const clearError = () => setError(null);
   const [open, setOpen] = useTyped(`list:${boardId}:open`, false);
   const [name, setName] = useTyped(`list:${boardId}:name`, "");
@@ -138,8 +142,9 @@ function AddList({ boardId, count, canManage }: AddListProps) {
   const openButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
 
-  // The board was closed, or the right to manage it was taken away. The error stays, to say why.
-  if (open && !canManage) setOpen(false);
+  // The board was closed, or the right to manage it was taken away. What was typed stays, as for a card.
+  if (open && !canManage && !name.trim()) setOpen(false);
+  if (clicked && !canManage) setClicked(false);
   useClearOnReturn(canManage, clearError);
 
   // A new list pushes the form to the right, maybe off the screen.
@@ -158,17 +163,28 @@ function AddList({ boardId, count, canManage }: AddListProps) {
     refocus.current = false;
   }, [open]);
 
-  function close() {
-    if (pending) return;
+  function discard() {
     clearError();
     setName("");
     setSent(null);
-    refocus.current = true;
     setOpen(false);
   }
+  function close() {
+    if (pending) return;
+    refocus.current = true;
+    discard();
+  }
 
+  const problem = error ?? (sent === name && !sending ? MAYBE_SAVED : null);
   if (!canManage) {
-    return error && <Refused error={error} onDismiss={clearError} />;
+    if (!open || sending) return error && <Refused error={error} onDismiss={clearError} />;
+    return (
+      <Refused
+        error={problem ?? "You can no longer add lists to this board."}
+        typed={`List name: ${name}`}
+        onDismiss={discard}
+      />
+    );
   }
   if (!open) {
     return (
@@ -197,20 +213,22 @@ function AddList({ boardId, count, canManage }: AddListProps) {
       }}
       onSubmit={(event) => {
         event.preventDefault();
-        void run(async () => {
+        if (pending) return;
+        void action.run(async () => {
           clearError();
           setSent(name);
-          // The next list can be on its way before this answer.
-          const answered = () => setSent((current) => (current === name ? null : current));
+          setSending(true);
           try {
             await changeBoard(boardId, `/boards/${boardId}/columns`, { method: "POST", body: { name } });
           } catch (err) {
             const failure = actionFailure(err);
             if (failure.kind === "message") setError(failure.message);
-            if (!isUnanswered(err)) answered();
+            if (!isUnanswered(err)) setSent(null);
+            setSending(false);
             throw err;
           }
-          answered();
+          setSent(null);
+          setSending(false);
           // The next name may already be there.
           setName((current) => (current === name ? "" : current));
         }, `List ${name.trim()} added`);
@@ -225,7 +243,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
         value={name}
         onChange={(e) => setName(e.target.value)}
       />
-      <ErrorText>{error ?? (sent === name && !pending ? MAYBE_SAVED : null)}</ErrorText>
+      <ErrorText>{problem}</ErrorText>
       <div className="flex flex-wrap gap-2">
         <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
           Add list

@@ -12,33 +12,42 @@ import {
 } from "react";
 
 const PREFIX = "typed:";
+/** When someone last logged out: in localStorage for the browser, in sessionStorage as this tab knows it. */
+const LOGOUT = "logged-out";
 const never = () => () => {};
 const all = <T,>(state: T) => state;
 const Typist = createContext("");
 let loggedOut = false;
 /** Tells the other tabs who is logged in now: an id, or "" after logging out. */
 let tabs: BroadcastChannel | null = null;
+/** Everything as it is now, by key, until a whole new page loads. sessionStorage has what outlives that. */
+const memory = new Map<string, unknown>();
 /** The state on the page now, by key. */
 const live = new Map<string, (update: never) => void>();
 
-function read(key: string): string | null {
+function read<T>(key: string): T | undefined {
+  forgetAfterLogout();
+  if (memory.has(key)) return memory.get(key) as T;
   try {
-    return sessionStorage.getItem(PREFIX + key);
+    const kept = sessionStorage.getItem(PREFIX + key);
+    return kept === null ? undefined : (JSON.parse(kept) as T);
   } catch {
-    return null;
+    return undefined;
   }
 }
 
-function write(key: string, value: string): void {
+function write<T>(key: string, state: T, toKeep: (state: T) => T): void {
   if (loggedOut) return;
+  memory.set(key, state);
   try {
-    sessionStorage.setItem(PREFIX + key, value);
+    sessionStorage.setItem(PREFIX + key, JSON.stringify(toKeep(state)));
   } catch {
     // Storage is blocked or full: a page load drops what was typed.
   }
 }
 
 function forget(matches: (key: string) => boolean): void {
+  for (const key of memory.keys()) if (matches(key)) memory.delete(key);
   try {
     for (const key of Object.keys(sessionStorage)) {
       if (key.startsWith(PREFIX) && matches(key.slice(PREFIX.length))) sessionStorage.removeItem(key);
@@ -46,6 +55,28 @@ function forget(matches: (key: string) => boolean): void {
   } catch {
     // Storage is blocked: nothing was kept.
   }
+}
+
+/** A tab hears nothing while it shows another website, or when the browser put it to sleep. */
+function forgetAfterLogout(): void {
+  try {
+    const last = localStorage.getItem(LOGOUT) ?? "";
+    if (last === (sessionStorage.getItem(LOGOUT) ?? "")) return;
+    forget(() => true);
+    sessionStorage.setItem(LOGOUT, last);
+  } catch {
+    // Storage is blocked: nothing was kept.
+  }
+}
+
+/** For every page, also the ones without a login. */
+export function ForgetTyped() {
+  useEffect(() => {
+    forgetAfterLogout();
+    window.addEventListener("storage", forgetAfterLogout);
+    return () => window.removeEventListener("storage", forgetAfterLogout);
+  }, []);
+  return null;
 }
 
 function stop(): void {
@@ -56,6 +87,11 @@ function stop(): void {
 /** Forgets everything, and keeps nothing more: the page can still be typed in until it is gone. */
 export function stopKeepingTyped(): void {
   stop();
+  try {
+    localStorage.setItem(LOGOUT, String(Date.now()));
+  } catch {
+    // Storage is blocked: nothing was kept.
+  }
   tabs?.postMessage("");
 }
 
@@ -87,7 +123,7 @@ export function TypedBy({ user, children }: { user: string; children: React.Reac
 /**
  * State that stays in this tab until it is set back, even when the component goes away: someone can
  * be sent to the login page, or Next.js can load a whole new page when a link or a refresh fails.
- * `toKeep` leaves out what is only true now; define it outside the component. Use another name when
+ * `toKeep` leaves out what a page load ends, like a request; define it outside the component. Use another name when
  * the shape of the value changes: a new version of the app reads what the old one kept.
  */
 export function useTyped<T>(name: string, initial: T, toKeep: (state: T) => T = all) {
@@ -98,13 +134,12 @@ export function useTyped<T>(name: string, initial: T, toKeep: (state: T) => T = 
   const [restored, setRestored] = useState(false);
   if (inBrowser && !restored) {
     setRestored(true);
-    const kept = read(key);
-    if (kept !== null) setState(JSON.parse(kept) as T);
+    const kept = read<T>(key);
+    if (kept !== undefined) setState(kept);
   }
 
   useEffect(() => {
-    if (!restored) return;
-    write(key, JSON.stringify(toKeep(state)));
+    if (restored) write(key, state, toKeep);
   }, [key, state, restored, toKeep]);
 
   // An answer can arrive when the component is gone. It then counts for what was kept, and for the
@@ -122,10 +157,9 @@ export function useTyped<T>(name: string, initial: T, toKeep: (state: T) => T = 
   function set(update: SetStateAction<T>) {
     const current = gone.current ? (live.get(key) as typeof setState | undefined) : setState;
     if (current) return current(update);
-    const kept = read(key);
-    if (kept === null) return;
-    const before = JSON.parse(kept) as T;
-    write(key, JSON.stringify(toKeep(update instanceof Function ? update(before) : update)));
+    const before = read<T>(key);
+    if (before === undefined) return;
+    write(key, update instanceof Function ? update(before) : update, toKeep);
   }
 
   return [state, set] as const;

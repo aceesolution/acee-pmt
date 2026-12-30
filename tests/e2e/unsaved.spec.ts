@@ -1,4 +1,4 @@
-import { type Locator, type Page, type Route, expect, test } from "@playwright/test";
+import { type Locator, type Page, expect, test } from "@playwright/test";
 import { createBoard, uniqueName } from "./board-steps";
 import { hydrated, logInAs } from "./pages";
 import { createMember } from "./users";
@@ -245,45 +245,84 @@ for (const how of ["logging out", "a login that ended"]) {
 }
 
 /** Sends the form, leaves the board before the answer, and comes back. */
-async function sendAndReturn(page: Page, input: Locator, answerWith: (route: Route) => Promise<void>) {
+async function sendAndReturn(page: Page, input: Locator, refusal?: string) {
   let answer = () => {};
   const held = new Promise<void>((resolve) => (answer = resolve));
   let requests = 0;
   await page.route(/\/api\/v1\/.*(cards|columns)$/, async (route) => {
+    const response = await route.fetch();
     requests += 1;
-    if (requests > 1) return; // The next one is never answered.
     await held;
-    await answerWith(route);
+    const error = { code: "VALIDATION_FAILED", message: refusal, details: {} };
+    await route.fulfill(refusal ? { status: 422, json: { error } } : { response });
   });
   await input.press("Enter");
+  await expect.poll(() => requests).toBe(1);
   await homeLink(page).click();
   await expect(home(page)).toBeVisible();
   await page.goBack();
   await expect(input).toHaveValue("Half typed");
-  return answer;
+  return { answer, requests: () => requests };
 }
 
 for (const kind of forms) {
-  test(`${kind.open}: a late answer leaves the warning about the next one alone`, async ({ page }) => {
+  test(`${kind.open}: cannot be sent twice by leaving the board and coming back`, async ({ page }) => {
     const { form, input } = await halfTyped(page, kind);
-    const answer = await sendAndReturn(page, input, (route) => route.continue());
-    await input.fill("Another one");
-    const sent = page.waitForRequest(/\/api\/v1\/.*(cards|columns)$/);
+    const { answer, requests } = await sendAndReturn(page, input);
+    await expect(form.locator("[type=submit]")).toHaveAttribute("aria-disabled", "true");
+    await expect(form.getByRole("alert")).toBeHidden();
     await input.press("Enter");
-    await sent;
-    const refreshed = page.waitForRequest(pageData);
+    await input.press("Escape");
     answer();
-    await refreshed;
-    await page.reload();
-    await expect(input).toHaveValue("Another one");
-    await expect(form.getByRole("alert")).toContainText("may have been saved");
+    await expect(input).toHaveValue("");
+    await expect(form.locator("[type=submit]")).toHaveAttribute("aria-disabled", "false");
+    expect(requests()).toBe(1);
   });
 
   test(`${kind.open}: a late refusal says why on the board that is open again`, async ({ page }) => {
     const { form, input } = await halfTyped(page, kind);
-    const error = { code: "VALIDATION_FAILED", message: "Refused for a test", details: {} };
-    const answer = await sendAndReturn(page, input, (route) => route.fulfill({ status: 422, json: { error } }));
+    const { answer } = await sendAndReturn(page, input, "Refused for a test");
     answer();
     await expect(form.getByRole("alert")).toHaveText("Refused for a test");
+  });
+}
+
+test("a card that was saved leaves no notice when the board is closed before the answer", async ({ page }) => {
+  const { board, input } = await halfTyped(page, forms[0]);
+  const { answer } = await sendAndReturn(page, input);
+  const closed = await page.request.patch(`/api/v1${new URL(board).pathname}`, { data: { closed: true } });
+  expect(closed.ok()).toBe(true);
+  await page.getByRole("button", { name: "Star this board" }).click();
+  await expect(input).toBeHidden();
+  answer();
+  await expect.poll(() => kept(page)).not.toContain("Half typed");
+  await expect(page.getByText("You can no longer add cards")).toBeHidden();
+});
+
+test("a half-typed list name is shown when the board is closed, and is back once it is open", async ({ page }) => {
+  const { board, input } = await halfTyped(page, forms[1]);
+  const closed = await page.request.patch(`/api/v1${new URL(board).pathname}`, { data: { closed: true } });
+  expect(closed.ok()).toBe(true);
+  await page.reload();
+  await expect(page.getByText("You can no longer add lists to this board.")).toBeVisible();
+  await expect(page.getByText("List name: Half typed")).toBeVisible();
+  const reopen = page.getByRole("button", { name: "Reopen board" });
+  await hydrated(reopen);
+  await reopen.click();
+  await expect(input).toHaveValue("Half typed");
+  await expect(input).not.toBeFocused();
+});
+
+for (const place of ["the login page", "another website"]) {
+  test(`logging out also forgets what was typed in a tab that shows ${place}`, async ({ page, context }) => {
+    const { user, board } = await halfTyped(page, forms[0]);
+    await context.clearCookies();
+    await page.goto(place === "the login page" ? board : "about:blank");
+    const other = await context.newPage();
+    await logInAs(other, user);
+    await other.getByRole("button", { name: "Log out" }).click();
+    await expect(other).toHaveURL(/\/login/);
+    if (place === "another website") await page.goto("/login");
+    await expect.poll(() => kept(page)).not.toContain("Half typed");
   });
 }

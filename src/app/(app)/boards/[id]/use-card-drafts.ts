@@ -11,6 +11,8 @@ export type CardDraft = {
   error: string | null;
   /** The title that was sent, until the server answers. The page can load again before that. */
   sent: string | null;
+  /** It is on its way. Kept with the draft, because someone can leave the board and come back before the answer. */
+  sending: boolean;
   /** The list does not take cards any more. */
   gone: boolean;
 };
@@ -22,19 +24,22 @@ function without(drafts: Drafts, id: string): Drafts {
   return rest;
 }
 
-/** An error is about the page it was shown on. `sent` says what matters after that. */
-const withoutErrors = (drafts: Drafts): Drafts =>
-  Object.fromEntries(Object.entries(drafts).map(([id, draft]) => [id, { ...draft, error: null }]));
+/** A page load ends a request, and an error is about the page it was shown on. `sent` says what matters then. */
+const afterLoad = (drafts: Drafts): Drafts =>
+  Object.fromEntries(Object.entries(drafts).map(([id, draft]) => [id, { ...draft, error: null, sending: false }]));
 
 /**
  * The cards being written, by list. Kept above the lists, because a list can go away while someone
  * types in it. One card is sent at a time.
  */
 export function useCardDrafts(boardId: string, columns: { id: string; name: string }[], canAdd: boolean) {
-  const { run, pending } = useAction();
-  const [drafts, setDrafts] = useTyped<Drafts>(`cards:${boardId}`, {}, withoutErrors);
+  const action = useAction();
+  const [drafts, setDrafts] = useTyped<Drafts>(`cards:${boardId}`, {}, afterLoad);
   const [sentTo, setSentTo] = useState<string | null>(null);
   const [timesLost, setTimesLost] = useState(0);
+  const onItsWay = Object.keys(drafts).find((id) => drafts[id].sending);
+  if (onItsWay !== undefined && onItsWay !== sentTo) setSentTo(onItsWay);
+  const pending = action.pending || onItsWay !== undefined;
   const sendingTo = pending ? sentTo : null;
 
   const [wasPending, setWasPending] = useState(pending);
@@ -63,22 +68,22 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
   function send({ id, name }: { id: string; name: string }, onAdded: () => void) {
     if (pending) return;
     const { title } = drafts[id];
-    // After a visit to another page, the next card can be on its way before this answer.
-    const answered = ({ sent }: CardDraft) => ({ sent: sent === title ? null : sent });
-    setSentTo(id);
-    update(id, () => ({ error: null, sent: title }));
-    void run(
+    update(id, () => ({ error: null, sent: title, sending: true }));
+    void action.run(
       async () => {
         try {
           await changeBoard(boardId, `/columns/${id}/cards`, { method: "POST", body: { title } });
         } catch (err) {
           const failure = actionFailure(err);
-          if (failure.kind === "message") update(id, () => ({ error: failure.message }));
-          if (!isUnanswered(err)) update(id, answered);
+          update(id, ({ sent }) => ({
+            error: failure.kind === "message" ? failure.message : null,
+            sent: isUnanswered(err) ? sent : null,
+            sending: false,
+          }));
           throw err;
         }
         // The next title may already be there.
-        update(id, (draft) => ({ ...answered(draft), ...(draft.title === title && { title: "" }) }));
+        update(id, (draft) => ({ sent: null, sending: false, title: draft.title === title ? "" : draft.title }));
       },
       `Card ${title.trim()} added to ${name}`,
       onAdded,
@@ -87,7 +92,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
 
   const shown = Object.fromEntries(
     Object.entries(drafts).map(([id, draft]) => {
-      const unsure = draft.sent === draft.title && id !== sendingTo;
+      const unsure = draft.sent === draft.title && !draft.sending;
       return [id, { ...draft, error: draft.error ?? (unsure ? MAYBE_SAVED : null) }];
     }),
   );
@@ -103,7 +108,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     pending,
     sendingTo,
     open: ({ id, name }: { id: string; name: string }) =>
-      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null, sent: null, gone: false } })),
+      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null, sent: null, sending: false, gone: false } })),
     close: (id: string) => setDrafts((all) => without(all, id)),
     setTitle: (id: string, title: string) => update(id, () => ({ title })),
     send,
