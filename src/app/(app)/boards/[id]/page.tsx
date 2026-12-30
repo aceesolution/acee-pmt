@@ -1,30 +1,11 @@
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
-import { cache } from "react";
 import { boardTone } from "@/components/board-tone";
 import { PageHeading } from "@/components/ui";
-import { requireUser } from "@/server/auth/guards";
-import { getBoard } from "@/server/boards/service";
-import { ApiError } from "@/server/http/errors";
-import { idSchema } from "@/server/http/id-schema";
-import { assertCan, canOnTeam } from "@/server/permissions/permissions";
+import { canOnTeam } from "@/server/permissions/permissions";
 import { listTeams } from "@/server/teams/service";
 import { BoardMenu } from "./board-menu";
 import { Lists } from "./lists";
-
-// Read once per render, for the title and the page.
-const loadBoard = cache(async (rawId: string) => {
-  const user = await requireUser();
-  assertCan(user, "boards.view");
-  const id = idSchema.safeParse(rawId);
-  if (!id.success) notFound();
-  try {
-    return { user, ...(await getBoard(user, id.data)) };
-  } catch (err) {
-    if (err instanceof ApiError && err.code === "NOT_FOUND") notFound();
-    throw err;
-  }
-});
+import { loadBoard } from "./load-board";
 
 export async function generateMetadata({ params }: PageProps<"/boards/[id]">): Promise<Metadata> {
   const { board } = await loadBoard((await params).id);
