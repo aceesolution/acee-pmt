@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { GENERIC_ERROR } from "@/lib/api-client";
+import { ApiClientError, GENERIC_ERROR } from "@/lib/api-client";
 import { actionFailure } from "@/lib/app-errors";
 import { useAction } from "../../use-action";
 import { MAYBE_SAVED, changeBoard, isUnanswered } from "./change-board";
@@ -11,7 +11,7 @@ export type CardDraft = {
   error: string | null;
   /** Titles sent since the last card was added whose answers got lost: these cards may have been saved. */
   unsure: string[];
-  /** The board did not load again after that, so these cards may be missing from it. */
+  /** The board shown may be older than that. Loading later proves nothing: it can have been read before. */
   stale: boolean;
   sending: boolean;
   /** The list does not take cards any more. */
@@ -36,7 +36,7 @@ function withWarning(draft: CardDraft): CardDraft {
   const reason = known ?? (draft.gone ? closedTo(draft.list) : null);
   const warning = `${draft.unsure.map((title) => `“${title}”`).join(", ")} may have been saved${
     draft.stale
-      ? ", but the board did not load again. Reload the page and check before you try again."
+      ? ". If you do not see that on the board, reload the page before you try again."
       : ". Check the board before you try again."
   }`;
   return { ...draft, error: reason ? `${warning} ${reason}` : warning };
@@ -71,15 +71,6 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     }
   }
 
-  // New lists mean that the board was loaded again, whatever the reason. After the loop, which writes whole drafts.
-  const [loaded, setLoaded] = useState(columns);
-  if (columns !== loaded) {
-    setLoaded(columns);
-    setDrafts((all) =>
-      Object.fromEntries(Object.entries(all).map(([id, draft]) => [id, { ...draft, stale: false }])),
-    );
-  }
-
   /** Does nothing once the form is closed. */
   function update(id: string, change: (draft: CardDraft) => Partial<CardDraft>) {
     setDrafts((all) => (all[id] ? { ...all, [id]: { ...all[id], ...change(all[id]) } } : all));
@@ -98,11 +89,12 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
           const failure = actionFailure(err);
           const message = failure.kind === "message" ? failure.message : null;
           const unanswered = isUnanswered(err);
+          // `run` loads the board again after a conflict.
+          const loads = err instanceof ApiClientError && err.code === "CONFLICT";
           update(id, ({ unsure, stale }) => ({
             error: message,
             sending: false,
-            // With any other message, `run` loads the board again.
-            stale: stale || (unanswered && message === GENERIC_ERROR),
+            stale: !loads && (stale || unanswered),
             unsure: unanswered && !unsure.includes(title) ? [...unsure, title] : unsure,
           }));
           throw err;
@@ -110,6 +102,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
         // The next title may already be there.
         update(id, (draft) => ({
           unsure: [],
+          stale: false,
           sending: false,
           title: draft.title.trim() === title ? "" : draft.title,
         }));

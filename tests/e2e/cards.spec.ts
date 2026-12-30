@@ -80,7 +80,7 @@ test("the warning about lost answers stays until a card is added", async ({ page
   });
   await page.route(boardData, (route) => route.abort());
   await addTo(page, "To Do").click();
-  const reload = "may have been saved, but the board did not load again. Reload the page and check before you try again.";
+  const reload = "may have been saved. If you do not see that on the board, reload the page before you try again.";
   await send("Buy milk");
   await expect(alert).toHaveText(`“Buy milk” ${reload}`);
 
@@ -97,13 +97,11 @@ test("the warning about lost answers stays until a card is added", async ({ page
   await send("   ");
   await expect(alert).toHaveText(`“Buy milk” ${reload} Enter a title`);
 
-  // Anything that loads the board again will do.
+  // The board may have been read before the card was saved, so its arrival proves nothing.
   await page.unroute(boardData);
   await page.getByRole("button", { name: "Star this board" }).click();
-  await expect(alert).toHaveText(
-    "“Buy milk” may have been saved. Check the board before you try again. Enter a title",
-  );
   await expect(toDo.getByRole("listitem")).toHaveText(["Buy milk", "Buy milk"]);
+  await expect(alert).toHaveText(`“Buy milk” ${reload} Enter a title`);
 
   await page.route(cards, (route) => route.abort());
   await send("Call Bob");
@@ -126,14 +124,14 @@ test("a list that goes away after a lost answer says so too, and a long title st
   await titleIn(page, "To Do").fill(long);
   await titleIn(page, "To Do").press("Enter");
   const alert = region(page, "To Do").getByRole("alert");
-  await expect(alert).toContainText("Reload the page");
+  await expect(alert).toContainText("reload the page");
   expect(await alert.evaluate((box) => box.scrollWidth - box.clientWidth)).toBe(0);
 
   const board = `/api/v1${new URL(page.url()).pathname}`;
   expect((await page.request.patch(board, { data: { closed: true } })).ok()).toBe(true);
   await titleIn(page, "To Do").fill("");
   await page.getByRole("button", { name: "Star this board" }).click();
-  await expect(formError(page)).toHaveText(/may have been saved\. Check the board.*You can no longer add cards to To Do/);
+  await expect(formError(page)).toHaveText(/may have been saved.*You can no longer add cards to To Do/);
 });
 
 test("a closed board has no way to add a card", async ({ page }) => {
