@@ -87,9 +87,9 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
 
   function send({ id, name }: { id: string; name: string }, onAdded: () => void) {
     if (pending) return;
-    const { title, sent } = drafts[id];
+    const title = drafts[id].title.trim(); // As the server saves it.
     // An earlier try may have saved it, whatever becomes of this one.
-    const unsure = sent === title;
+    const unsure = drafts[id].sent === title;
     update(id, () => ({ error: null, sent: title, sending: true }));
     void action.run(
       async () => {
@@ -105,16 +105,16 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
           throw err;
         }
         // The next title may already be there.
-        update(id, (draft) => ({ sent: null, sending: false, title: draft.title === title ? "" : draft.title }));
+        update(id, (draft) => ({ sent: null, sending: false, title: draft.title.trim() === title ? "" : draft.title }));
       },
-      `Card ${title.trim()} added to ${name}`,
+      `Card ${title} added to ${name}`,
       onAdded,
     );
   }
 
   const shown = Object.fromEntries(
     Object.entries(drafts).map(([id, draft]) => {
-      if (draft.sending || draft.sent !== draft.title) return [id, draft];
+      if (draft.sending || draft.sent !== draft.title.trim()) return [id, draft];
       // The reason of a refusal says nothing about an earlier try. "Try again" would add the card twice.
       const reason = draft.error === GENERIC_ERROR || draft.error === MAYBE_SAVED ? null : draft.error;
       return [id, { ...draft, error: reason ? `${MAYBE_SAVED} ${reason}` : MAYBE_SAVED }];

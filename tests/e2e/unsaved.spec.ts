@@ -163,6 +163,7 @@ test("a card that may have been saved still says so after a second try was refus
   await expect(form.locator("[type=submit]")).toHaveAttribute("aria-disabled", "false");
   const error = { code: "VALIDATION_FAILED", message: "Refused for a test.", details: {} };
   await page.route(cardsApi, (route) => route.fulfill({ status: 422, json: { error } }));
+  await input.fill("Half typed "); // The same card for the server.
   await input.press("Enter");
   await expect(form.getByRole("alert")).toContainText(/may have been saved.*Refused for a test/);
 });
