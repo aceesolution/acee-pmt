@@ -60,6 +60,32 @@ test("a lost answer keeps the title and shows whether the card was saved", async
   await expect(title).toHaveValue("Only once");
 });
 
+test("the warning that a card may have been saved stays until the card is sent again", async ({ page }) => {
+  await newBoard(page);
+  const alert = region(page, "To Do").getByRole("alert");
+  const submit = region(page, "To Do").locator("[type=submit]");
+  const boardData = /\/api\/v1\/boards\/[^/]+$/;
+  await page.route("**/api/v1/columns/*/cards", (route) => route.abort());
+  await page.route(boardData, (route) => route.abort());
+  await addTo(page, "To Do").click();
+  await titleIn(page, "To Do").fill("Buy milk");
+  await titleIn(page, "To Do").press("Enter");
+  await expect(alert).toHaveText("“Buy milk” may have been saved. Check the board before you try again.");
+  await titleIn(page, "To Do").fill("Buy milks");
+  await expect(alert).toHaveText("“Buy milk” may have been saved. Check the board before you try again.");
+
+  // A refusal says nothing about the first try. For the server, a space makes no other title.
+  const error = { code: "VALIDATION_FAILED", message: "Refused for a test.", details: {} };
+  await page.route("**/api/v1/columns/*/cards", (route) => route.fulfill({ status: 422, json: { error } }));
+  await titleIn(page, "To Do").fill("Buy milk ");
+  await titleIn(page, "To Do").press("Enter");
+  await expect(alert).toHaveText(/“Buy milk” may have been saved.*Refused for a test/);
+  await expect(submit).toHaveAttribute("aria-disabled", "false");
+  await titleIn(page, "To Do").fill("Something else");
+  await titleIn(page, "To Do").press("Enter");
+  await expect(alert).toHaveText("Refused for a test.");
+});
+
 test("a closed board has no way to add a card", async ({ page }) => {
   await newBoard(page);
   const response = await page.request.patch(`/api/v1${new URL(page.url()).pathname}`, { data: { closed: true } });

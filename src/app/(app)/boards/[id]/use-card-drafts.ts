@@ -1,13 +1,16 @@
 import { useState } from "react";
+import { GENERIC_ERROR } from "@/lib/api-client";
 import { actionFailure } from "@/lib/app-errors";
 import { useAction } from "../../use-action";
-import { changeBoard } from "./change-board";
+import { MAYBE_SAVED, changeBoard, isUnanswered } from "./change-board";
 
 /** The open form of one list. It keeps its own error, because it also keeps the title that failed. */
 export type CardDraft = {
   list: string;
   title: string;
   error: string | null;
+  /** The title that was sent, when its answer got lost: the card may have been saved. */
+  sent: string | null;
   /** The list does not take cards any more. */
   gone: boolean;
 };
@@ -17,6 +20,15 @@ function without(drafts: Drafts, id: string): Drafts {
   const rest = { ...drafts };
   delete rest[id];
   return rest;
+}
+
+/** Names the card, because someone can type another title before they look whether it was saved. */
+function withWarning(draft: CardDraft): CardDraft {
+  if (draft.sent === null) return draft;
+  // The reason of a refusal says nothing about an earlier try. "Try again" would add the card twice.
+  const reason = draft.error === GENERIC_ERROR || draft.error === MAYBE_SAVED ? null : draft.error;
+  const warning = `“${draft.sent}” may have been saved. Check the board before you try again.`;
+  return { ...draft, error: reason ? `${warning} ${reason}` : warning };
 }
 
 /**
@@ -55,30 +67,37 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
 
   function send({ id, name }: { id: string; name: string }, onAdded: () => void) {
     if (pending) return;
-    const { title } = drafts[id];
+    const title = drafts[id].title.trim(); // As the server saves it.
+    // An earlier try may have saved it, whatever becomes of this one.
+    const unsure = drafts[id].sent === title;
     setSentTo(id);
-    update(id, () => ({ error: null }));
+    update(id, () => ({ error: null, sent: null }));
     void run(
       async () => {
         try {
           await changeBoard(boardId, `/columns/${id}/cards`, { method: "POST", body: { title } });
         } catch (err) {
           const failure = actionFailure(err);
-          if (failure.kind === "message") update(id, () => ({ error: failure.message }));
+          update(id, () => ({
+            error: failure.kind === "message" ? failure.message : null,
+            sent: unsure || isUnanswered(err) ? title : null,
+          }));
           throw err;
         }
         // The next title may already be there.
-        update(id, (draft) => (draft.title === title ? { title: "" } : {}));
+        update(id, (draft) => (draft.title.trim() === title ? { title: "" } : {}));
       },
-      `Card ${title.trim()} added to ${name}`,
+      `Card ${title} added to ${name}`,
       onAdded,
     );
   }
 
+  const shown = Object.fromEntries(Object.entries(drafts).map(([id, draft]) => [id, withWarning(draft)]));
+
   return {
-    drafts,
+    drafts: shown,
     /** Drafts of lists that no longer take cards. */
-    lost: Object.entries(drafts)
+    lost: Object.entries(shown)
       .filter(([, draft]) => draft.gone)
       .map(([id, draft]) => ({ id, ...draft })),
     /** How often a form without a title went away: it may have taken the focus with it. */
@@ -86,7 +105,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     pending,
     sendingTo,
     open: ({ id, name }: { id: string; name: string }) =>
-      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null, gone: false } })),
+      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null, sent: null, gone: false } })),
     close: (id: string) => setDrafts((all) => without(all, id)),
     setTitle: (id: string, title: string) => update(id, () => ({ title })),
     send,
