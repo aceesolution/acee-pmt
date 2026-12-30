@@ -8,6 +8,8 @@ const LOGOUT = "logged-out";
 const all = <T,>(state: T) => state;
 const Typist = createContext("");
 let loggedOut = false;
+/** The last logout this page noticed. The tab cannot remember it when its storage is full. */
+let noticed: string | undefined;
 /**
  * Everything as it is now, by key, until a whole new page loads. sessionStorage has what outlives
  * that. It is not the state of a component, because an answer can arrive while no page shows it.
@@ -25,22 +27,27 @@ function changed(): void {
 }
 
 /** Gives the same object until it changes, as React asks of a store. */
-function read<T>(key: string): T | undefined {
+function read<T>(key: string, afterLoad: (state: T) => T): T | undefined {
   forgetAfterLogout();
   if (!memory.has(key)) {
     try {
-      memory.set(key, JSON.parse(sessionStorage.getItem(PREFIX + key) ?? "null") ?? undefined);
+      const stored = sessionStorage.getItem(PREFIX + key);
+      if (stored !== null) {
+        memory.set(key, afterLoad(JSON.parse(stored)));
+        sessionStorage.setItem(PREFIX + key, JSON.stringify(memory.get(key))); // For the next load.
+      }
     } catch {
-      memory.set(key, undefined);
+      // Storage is blocked or full.
     }
+    if (!memory.has(key)) memory.set(key, undefined);
   }
   return memory.get(key) as T | undefined;
 }
 
-function write<T>(key: string, state: T, toKeep: (state: T) => T): void {
+function write(key: string, state: unknown): void {
   memory.set(key, state);
   try {
-    if (!loggedOut) sessionStorage.setItem(PREFIX + key, JSON.stringify(toKeep(state)));
+    if (!loggedOut) sessionStorage.setItem(PREFIX + key, JSON.stringify(state));
   } catch {
     // Storage is blocked or full: a page load drops what was typed.
   }
@@ -62,7 +69,8 @@ function forget(matches: (key: string) => boolean): void {
 function forgetAfterLogout(): void {
   try {
     const last = localStorage.getItem(LOGOUT) ?? "";
-    if (last === (sessionStorage.getItem(LOGOUT) ?? "")) return;
+    if (last === (noticed ?? sessionStorage.getItem(LOGOUT) ?? "")) return;
+    noticed = last;
     forget(() => true);
     queueMicrotask(changed); // Not now: this can be called while rendering.
     sessionStorage.setItem(LOGOUT, last);
@@ -75,8 +83,10 @@ function forgetAfterLogout(): void {
 export function ForgetTyped() {
   useEffect(() => {
     forgetAfterLogout();
-    window.addEventListener("storage", forgetAfterLogout);
-    return () => window.removeEventListener("storage", forgetAfterLogout);
+    // A page that was asleep did not hear the first one.
+    const events = ["storage", "pageshow", "visibilitychange"];
+    for (const event of events) window.addEventListener(event, forgetAfterLogout);
+    return () => events.forEach((event) => window.removeEventListener(event, forgetAfterLogout));
   }, []);
   return null;
 }
@@ -106,19 +116,20 @@ export function TypedBy({ user, children }: { user: string; children: React.Reac
 /**
  * State that stays in this tab until it is set back, even when the component goes away: someone can
  * be sent to the login page, or Next.js can load a whole new page when a link or a refresh fails.
- * `toKeep` leaves out what a page load ends, like a request. Use another name when the shape of the
+ * `afterLoad` leaves out what a page load ends, like a request. Use another name when the shape of the
  * value changes: a new version of the app reads what the old one kept.
  */
-export function useTyped<T>(name: string, initial: T, toKeep: (state: T) => T = all) {
+export function useTyped<T>(name: string, initial: T, afterLoad: (state: T) => T = all) {
   const key = `${name}|${useContext(Typist)}`;
   // The server, and the first render in the browser, do not know what was kept.
-  const kept = useSyncExternalStore(subscribe, () => read<T>(key), () => undefined);
+  const kept = useSyncExternalStore(subscribe, () => read(key, afterLoad), () => undefined);
 
-  /** Also works when the component is gone. Not while rendering: it changes what other components show. */
+  /** Gives the new state. Also works when the component is gone. Not while rendering: it changes what other components show. */
   function set(update: (state: T) => T) {
-    const before = read<T>(key) ?? initial;
+    const before = read(key, afterLoad) ?? initial;
     const after = update(before);
-    if (after !== before) write(key, after, toKeep);
+    if (after !== before) write(key, after);
+    return after;
   }
 
   return [kept ?? initial, set] as const;

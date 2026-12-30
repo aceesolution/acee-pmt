@@ -117,8 +117,12 @@ test("a card: says that it may have been saved when the page loads before the an
   await saved.promise;
   await page.reload();
   await expect(input).toHaveValue("Half typed");
+  await expect(form.getByRole("alert")).toContainText("If you do not see that on the board");
+  await page.reload();
   await input.fill("Another one");
-  await expect(form.getByRole("alert")).toContainText("“Half typed” may have been saved. If you do not see that");
+  await expect(form.getByRole("alert")).toHaveText(
+    "“Half typed” may have been saved. Check the board before you try again.",
+  );
 });
 
 /** The server saves the card, but nobody hears about it. */
@@ -320,17 +324,37 @@ test("the next person does not get the text through links in a tab that was left
 /** Someone logs out in another tab while the browser keeps this page asleep, so it hears nothing. */
 const logOutUnheard = (page: Page) => page.evaluate(() => localStorage.setItem("logged-out", "while asleep"));
 
-test("a page that the browser brings back after a logout does not show what was typed", async ({ page }) => {
-  const { form } = await halfTyped(page);
-  await logOutUnheard(page);
-  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
-  await expect(form).toBeHidden();
-  expect(await kept(page)).not.toContain("Half typed");
-});
+for (const wakes of ["pageshow", "visibilitychange"]) {
+  test(`a page that wakes up after a logout forgets what was typed (${wakes})`, async ({ page }) => {
+    const { form } = await halfTyped(page);
+    await logOutUnheard(page);
+    await page.evaluate((type) => document.dispatchEvent(new Event(type, { bubbles: true })), wakes);
+    await expect(form).toBeHidden();
+    expect(await kept(page)).not.toContain("Half typed");
+  });
+}
 
-test("typing on a page that missed a logout does not leave a form that ignores it", async ({ page }) => {
-  const { form, input } = await halfTyped(page);
-  await logOutUnheard(page);
-  await input.press("x");
-  await expect(form).toBeHidden();
+for (const key of ["x", "Enter"]) {
+  test(`a page that missed a logout closes the form and sends nothing (${key})`, async ({ page }) => {
+    const { form, input } = await halfTyped(page);
+    await logOutUnheard(page);
+    let sent = false;
+    await page.route(cardsApi, (route) => ((sent = true), route.abort()));
+    await input.press(key);
+    await expect(form).toBeHidden();
+    expect(sent).toBe(false);
+  });
+}
+
+test("a form works after a logout when the storage of the tab is full", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("logged-out", "earlier");
+    const save = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (...entry) {
+      if (this === sessionStorage) throw new Error("full");
+      save.apply(this, entry);
+    };
+  });
+  const { input } = await halfTyped(page);
+  await expect(input).toHaveValue("Half typed");
 });
