@@ -80,7 +80,8 @@ test("the warning about lost answers stays until a card is added", async ({ page
   });
   await page.route(boardData, (route) => route.abort());
   await addTo(page, "To Do").click();
-  const reload = "may have been saved. If you do not see that on the board, reload the page before you try again.";
+  const reload =
+    "may have been saved. If you do not see that on the board, wait until you are online and reload the page before you try again.";
   await send("Buy milk");
   await expect(alert).toHaveText(`“Buy milk” ${reload}`);
 

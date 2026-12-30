@@ -36,7 +36,7 @@ function withWarning(draft: CardDraft): CardDraft {
   const reason = known ?? (draft.gone ? closedTo(draft.list) : null);
   const warning = `${draft.unsure.map((title) => `“${title}”`).join(", ")} may have been saved${
     draft.stale
-      ? ". If you do not see that on the board, reload the page before you try again."
+      ? ". If you do not see that on the board, wait until you are online and reload the page before you try again."
       : ". Check the board before you try again."
   }`;
   return { ...draft, error: reason ? `${warning} ${reason}` : warning };
