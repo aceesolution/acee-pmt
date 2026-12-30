@@ -6,6 +6,7 @@ import { ErrorText, Field, buttonClass, panelClass, secondaryButtonClass } from 
 import { api } from "@/lib/api-client";
 import type { BoardBackground } from "@/lib/board-backgrounds";
 import { useAction } from "../../use-action";
+import { useUnsaved } from "./use-unsaved";
 
 type Settings = { name: string; background: BoardBackground };
 type Board = Settings & { id: string; closed: boolean; starred: boolean };
@@ -46,6 +47,8 @@ export function BoardMenu({ board, canManage }: { board: Board; canManage: boole
       ...(draft.background !== draft.from.background && { background: draft.background }),
     };
   }
+
+  useUnsaved(Object.keys(draftChanges()).length > 0);
 
   function dismiss() {
     clearError();

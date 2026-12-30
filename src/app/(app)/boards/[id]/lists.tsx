@@ -7,6 +7,7 @@ import { useAction } from "../../use-action";
 import { changeBoard } from "./change-board";
 import { type Card, type Column, List } from "./list";
 import { useCardDrafts } from "./use-card-drafts";
+import { useUnsaved } from "./use-unsaved";
 
 type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boolean; canAdd: boolean };
 
@@ -129,6 +130,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
 
   // The board was closed, or the right to manage it was taken away. The error stays, to say why.
   if (open && !canManage) setOpen(false);
+  useUnsaved(open && name.trim() !== "");
   useClearOnReturn(canManage, clearError);
 
   // A new list pushes the form to the right, maybe off the screen.

@@ -8,6 +8,7 @@ import type { useAction } from "../../use-action";
 import { changeBoard } from "./change-board";
 import type { Column } from "./list";
 import { useDraft } from "./use-draft";
+import { useUnsaved } from "./use-unsaved";
 
 type Props = { boardId: string; column: Column; action: ReturnType<typeof useAction>; onClose: () => void };
 
@@ -28,6 +29,7 @@ export function ListSettings({ boardId, column, action, onClose }: Props) {
     ...(limitChanged && { wipLimit: limit === "" ? null : Number(limit) }),
   };
   const changed = Object.keys(changes).length > 0;
+  useUnsaved(changed);
 
   // The button that made this the Done list is gone, and it had the focus.
   useEffect(() => {
