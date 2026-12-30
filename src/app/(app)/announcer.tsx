@@ -7,7 +7,7 @@ const AnnounceContext = createContext<(message: string, failed?: boolean) => voi
 
 /**
  * Says that an action worked, or that it `failed` after its form had gone. An empty message clears the last
- * success. A failure stays until it is dismissed: it may have come behind an open dialog.
+ * success. A failure stays until it is dismissed.
  */
 export const useAnnounce = () => useContext(AnnounceContext);
 
@@ -33,20 +33,9 @@ export function Announcer({ children }: { children: React.ReactNode }) {
       {children}
       <div className="pointer-events-none fixed inset-x-4 inset-be-4 z-10 flex flex-col items-center gap-2">
         {failures.map((failure) => (
-          <div
-            key={failure}
-            role="alert"
-            className="pointer-events-auto flex max-w-md items-center gap-3 rounded-lg border border-danger/30 bg-danger-soft px-4 py-2 text-sm font-semibold text-danger shadow-lg shadow-ink/10"
-          >
-            <p className="min-w-0 wrap-anywhere">{failure}</p>
-            <button
-              type="button"
-              className={`${secondaryButtonClass} shrink-0`}
-              onClick={() => setFailures((all) => all.filter((one) => one !== failure))}
-            >
-              Dismiss
-            </button>
-          </div>
+          <Failure key={failure} onDismiss={() => setFailures((all) => all.filter((one) => one !== failure))}>
+            {failure}
+          </Failure>
         ))}
         <div role="status">{message && <Message>{message}</Message>}</div>
       </div>
@@ -71,5 +60,32 @@ function Message({ children }: { children: string }) {
     <p className="max-w-md rounded-lg border border-success/30 bg-success-soft px-4 py-2 text-sm font-semibold text-success shadow-lg shadow-ink/10 wrap-anywhere">
       {children}
     </p>
+  );
+}
+
+/** Added once no dialog is open, for the same reason: one may be open long after the update. */
+function Failure({ children, onDismiss }: { children: string; onDismiss: () => void }) {
+  const [shown, setShown] = useState(false);
+
+  useEffect(() => {
+    if (shown) return;
+    // A dialog that is removed from the page sends no event that could be waited for.
+    const timer = setInterval(() => {
+      if (!document.querySelector("dialog:modal")) setShown(true);
+    }, 200);
+    return () => clearInterval(timer);
+  }, [shown]);
+
+  if (!shown) return null;
+  return (
+    <div
+      role="alert"
+      className="pointer-events-auto flex max-w-md items-center gap-3 rounded-lg border border-danger/30 bg-danger-soft px-4 py-2 text-sm font-semibold text-danger shadow-lg shadow-ink/10"
+    >
+      <p className="min-w-0 wrap-anywhere">{children}</p>
+      <button type="button" className={`${secondaryButtonClass} shrink-0`} onClick={onDismiss}>
+        Dismiss
+      </button>
+    </div>
   );
 }

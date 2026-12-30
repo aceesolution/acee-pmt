@@ -161,14 +161,18 @@ test("leaving a card while it is being saved stays on the board, which tells how
   await saveAndLeave("Too late");
   const theirs = { version: card.version + 1, title: "Theirs" };
   expect((await page.request.patch(`/api/v1/cards/${card.id}`, { data: theirs })).ok()).toBe(true);
-  // It waits behind another open card.
+  // Behind another open card nobody would hear it, so it is added once that is closed.
   await cardLink(page, "After").click();
   await expect(popUp(page)).toBeVisible();
+  const refused = page.waitForResponse((response) => response.status() === 409);
   answer();
+  await refused;
+  await expect(popUp(page).getByRole("heading", { name: "Theirs" })).toBeVisible();
   const failed = page.getByRole("alert").filter({ hasText: "“After”: Someone else changed this card" });
-  await expect(failed).toBeAttached();
+  await expect(failed).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(popUp(page)).toHaveCount(0);
+  await expect(failed).toBeVisible();
   await failed.getByRole("button", { name: "Dismiss" }).click();
   await expect(failed).toHaveCount(0);
 });
