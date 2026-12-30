@@ -10,6 +10,13 @@ export class ApiClientError extends Error {
   }
 }
 
+let pageUser: string | undefined;
+
+/** Whose page this is. The server refuses a call when someone else has logged in since. */
+export function setPageUser(id: string): void {
+  pageUser = id;
+}
+
 /**
  * Browser-side call to /api/v1 with the session cookie. Throws ApiClientError on non-2xx, and when
  * there is no answer or the answer is not JSON (a proxy's error page).
@@ -21,7 +28,10 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
   try {
     res = await fetch(`/api/v1${path}`, {
       method: init.method ?? "GET",
-      headers: hasBody ? { "content-type": "application/json" } : undefined,
+      headers: {
+        ...(hasBody && { "content-type": "application/json" }),
+        ...(pageUser && { "x-page-user": pageUser }),
+      },
       body: hasBody ? JSON.stringify(init.body) : undefined,
       credentials: "same-origin",
     });

@@ -46,6 +46,21 @@ describe("handler", () => {
     expect((await res.json()).error.code).toBe("UNAUTHENTICATED");
   });
 
+  it("refuses a request from a page that was made for someone else", async () => {
+    vi.mocked(getSessionUser).mockResolvedValue(member);
+    const run = vi.fn(async () => json({ ok: true }));
+    const from = (user: string) => post({}, { "x-page-user": user });
+
+    const refused = await handler({}, run)(from("u2"), ctx());
+    expect(refused.status).toBe(409);
+    expect((await refused.json()).error.code).toBe("CONFLICT");
+    expect(run).not.toHaveBeenCalled();
+
+    expect((await handler({}, run)(from(member.id), ctx())).status).toBe(200);
+    // Accepting an invite works for anyone.
+    expect((await handler({ auth: false }, run)(from("u2"), ctx())).status).toBe(200);
+  });
+
   it("runs public routes without a session", async () => {
     vi.mocked(getSessionUser).mockResolvedValue(null);
     const route = handler({ auth: false }, async ({ user }) => json({ user }));

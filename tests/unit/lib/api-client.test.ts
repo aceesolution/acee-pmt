@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiClientError, api, errorMessage } from "@/lib/api-client";
+import { ApiClientError, api, errorMessage, setPageUser } from "@/lib/api-client";
 
 const reply = (response: Response) => vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
 
@@ -17,7 +17,7 @@ describe("api", () => {
     await api("/things");
     expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/things", {
       method: "GET",
-      headers: undefined,
+      headers: {},
       body: undefined,
       credentials: "same-origin",
     });
@@ -32,6 +32,14 @@ describe("api", () => {
       body: '{"name":null}',
       credentials: "same-origin",
     });
+  });
+
+  it("says whose page it is once that is known", async () => {
+    reply(Response.json({}));
+    setPageUser("u1");
+    await api("/things");
+    setPageUser("");
+    expect(fetch).toHaveBeenCalledWith("/api/v1/things", expect.objectContaining({ headers: { "x-page-user": "u1" } }));
   });
 
   it("returns the parsed body", async () => {
