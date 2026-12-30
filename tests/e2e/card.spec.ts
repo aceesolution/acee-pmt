@@ -1,0 +1,158 @@
+import { randomUUID } from "node:crypto";
+import { type Page, expect, test } from "@playwright/test";
+import { createBoard, uniqueName } from "./board-steps";
+import { ADMIN } from "./env";
+import { hydrated, logInAs, statusMessage } from "./pages";
+import { createMember } from "./users";
+
+const cardLink = (page: Page, title: string) => page.getByRole("listitem").getByRole("link", { name: title, exact: true });
+const popUp = (page: Page) => page.getByRole("dialog");
+const apiPath = (page: Page) => `/api/v1${new URL(page.url()).pathname}`;
+
+/** A new board with one card in To Do, open in `page` for a new member of its team. */
+async function boardWithCard(page: Page, title: string) {
+  await logInAs(page, await createMember("team_lead"));
+  await createBoard(page, uniqueName());
+  const board = page.url();
+  const { columns } = await (await page.request.get(apiPath(page))).json();
+  const answer = await page.request.post(`/api/v1/columns/${columns[0].id}/cards`, { data: { title } });
+  expect(answer.ok()).toBe(true);
+  const { card } = await answer.json();
+  await page.reload();
+  await hydrated(cardLink(page, title));
+  return { board, card, cardUrl: `${board}/cards/${card.id}` };
+}
+
+test("a card opens over its board, and closing it goes back to the same place", async ({ page }) => {
+  const { board, cardUrl } = await boardWithCard(page, "Fix the login");
+  await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
+  const draft = page.getByRole("form", { name: "Add a card to Review" }).getByLabel("Card title");
+  await draft.fill("Half typed");
+
+  await cardLink(page, "Fix the login").click();
+  await expect(popUp(page).getByRole("heading", { name: "Fix the login" })).toBeVisible();
+  await expect(popUp(page)).toContainText("To Do");
+  await expect(page).toHaveURL(cardUrl);
+
+  await page.keyboard.press("Escape");
+  await expect(popUp(page)).toHaveCount(0);
+  await expect(page).toHaveURL(board);
+  await expect(cardLink(page, "Fix the login")).toBeFocused();
+  await expect(draft).toHaveValue("Half typed");
+
+  await page.goForward();
+  await popUp(page).getByRole("button", { name: "Close" }).click();
+  await expect(popUp(page)).toHaveCount(0);
+  await expect(page).toHaveURL(board);
+});
+
+test("the address of a card opens it as a page, with a way to its board", async ({ page }) => {
+  const { board, cardUrl } = await boardWithCard(page, "Shared by link");
+  await page.goto(cardUrl);
+  await expect(page.getByRole("heading", { level: 1, name: "Shared by link" })).toBeVisible();
+  await expect(page).toHaveTitle("Shared by link · Team Board");
+  await expect(popUp(page)).toHaveCount(0);
+  const title = page.getByRole("main").getByLabel("Card title");
+  await hydrated(title);
+  await title.fill("Renamed on its page");
+  await title.press("Enter");
+  await expect(statusMessage(page, "Card saved")).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "Renamed on its page" })).toBeVisible();
+
+  const boardLink = page.getByRole("main").getByRole("link").first();
+  await expect(boardLink).toHaveCSS("text-decoration-line", "underline");
+  await boardLink.click();
+  await expect(page).toHaveURL(board);
+  await expect(cardLink(page, "Renamed on its page")).toBeVisible();
+});
+
+test("the title and the project of a card can be changed", async ({ page, browser }) => {
+  const { board, card, cardUrl } = await boardWithCard(page, "Old title");
+  const admin = await browser.newPage();
+  await logInAs(admin, ADMIN);
+  const { teams } = await (await admin.request.get("/api/v1/teams")).json();
+  const project = `Shop ${randomUUID().slice(0, 8)}`;
+  const data = { name: project, clientName: "ABC", teamId: teams[0].id };
+  expect((await admin.request.post("/api/v1/projects", { data })).ok()).toBe(true);
+
+  await cardLink(page, "Old title").click();
+  const title = popUp(page).getByLabel("Card title");
+  await title.fill("   ");
+  await popUp(page).getByRole("button", { name: "Save" }).click();
+  await expect(popUp(page).getByRole("alert")).toHaveText("Enter a title");
+
+  await title.fill("New title");
+  await popUp(page).getByLabel("Project").selectOption({ label: `ABC · ${project}` });
+  await popUp(page).getByRole("button", { name: "Save" }).click();
+  await expect(popUp(page)).toHaveCount(0);
+  await expect(page).toHaveURL(board);
+  await expect(statusMessage(page, "Card saved")).toBeVisible();
+  await expect(cardLink(page, "New title")).toBeVisible();
+
+  const saved = await (await page.request.get(`/api/v1/cards/${card.id}`)).json();
+  expect(saved.card.version).toBe(card.version + 1);
+  await page.goto(cardUrl);
+  await expect(page.getByLabel("Project").locator("option:checked")).toHaveText(`ABC · ${project}`);
+});
+
+test("when someone else changed the card, the form shows their change and keeps what was typed", async ({ page }) => {
+  const { card } = await boardWithCard(page, "Before");
+  await cardLink(page, "Before").click();
+  const title = popUp(page).getByLabel("Card title");
+  await title.fill("Mine");
+  const theirs = { version: card.version, title: "Theirs" };
+  expect((await page.request.patch(`/api/v1/cards/${card.id}`, { data: theirs })).ok()).toBe(true);
+
+  await title.press("Enter");
+  await expect(popUp(page).getByRole("alert")).toContainText("Someone else changed this card");
+  await expect(popUp(page).getByRole("heading", { name: "Theirs" })).toBeVisible();
+  await expect(title).toHaveValue("Mine");
+
+  await title.press("Enter");
+  await expect(popUp(page)).toHaveCount(0);
+  await expect(cardLink(page, "Mine")).toBeVisible();
+});
+
+test("a save whose answer gets lost keeps the card open and says it may have been saved", async ({ page }) => {
+  await boardWithCard(page, "Before");
+  await cardLink(page, "Before").click();
+  const title = popUp(page).getByLabel("Card title");
+  await title.fill("After");
+  await page.route("**/api/v1/cards/*", async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  await title.press("Enter");
+  await expect(popUp(page).getByRole("alert")).toContainText("This may have been saved");
+  await expect(popUp(page).getByRole("heading", { name: "After" })).toBeVisible();
+  await expect(title).toHaveValue("After");
+});
+
+test("the front desk, and anyone on a closed board, can read a card but not change it", async ({ page, browser }) => {
+  const { board, cardUrl } = await boardWithCard(page, "Read me");
+  const frontDesk = await browser.newPage();
+  await logInAs(frontDesk, await createMember("front_desk"));
+  await frontDesk.goto(board);
+  await hydrated(cardLink(frontDesk, "Read me"));
+  await cardLink(frontDesk, "Read me").click();
+  await expect(popUp(frontDesk).getByRole("heading", { name: "Read me" })).toBeVisible();
+  await expect(popUp(frontDesk)).toContainText("No project");
+  await expect(popUp(frontDesk).getByRole("textbox")).toHaveCount(0);
+
+  const closed = await page.request.patch(`/api/v1${new URL(board).pathname}`, { data: { closed: true } });
+  expect(closed.ok()).toBe(true);
+  await page.goto(cardUrl);
+  await expect(page.getByRole("heading", { level: 1, name: "Read me" })).toBeVisible();
+  await expect(page.getByText("This board is closed")).toBeVisible();
+  await expect(page.getByRole("textbox")).toHaveCount(0);
+});
+
+test("a wrong card address says so", async ({ page }) => {
+  const { card, board } = await boardWithCard(page, "Mine only");
+  await page.goto("/");
+  await createBoard(page, uniqueName());
+  for (const address of [`${page.url()}/cards/${card.id}`, `${board}/cards/${randomUUID()}`, `${board}/cards/x`]) {
+    await page.goto(address);
+    await expect(page.getByRole("heading", { level: 1, name: "Card not found" })).toBeVisible();
+  }
+});

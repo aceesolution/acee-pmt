@@ -1,0 +1,109 @@
+"use client";
+
+import { ErrorText, Field, SelectField, buttonClass } from "@/components/ui";
+import { useAction } from "../../../../use-action";
+import { changeBoard } from "../../change-board";
+import { useDraft } from "../../use-draft";
+import type { CardView } from "./load-card";
+
+type Props = {
+  view: CardView;
+  action: ReturnType<typeof useAction>;
+  /** The pop-up closes after a save. The page stays. */
+  onSaved?: () => void;
+};
+
+export function CardDetails({ view, action, onSaved }: Props) {
+  const { board, list, archived, canEdit, card } = view;
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-muted wrap-anywhere">
+        In {list}
+        {archived && <strong> · This card is archived</strong>}
+        {board.closed && <strong> · This board is closed</strong>}
+      </p>
+      {canEdit ? (
+        <CardForm view={view} action={action} onSaved={onSaved} />
+      ) : (
+        <>
+          <p className="text-sm wrap-anywhere">
+            <span className="font-semibold">Project:</span> {projectLabel(view, card.projectId)}
+          </p>
+          {/* The board was closed while this was being saved, for example. */}
+          <ErrorText>{action.error}</ErrorText>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** The same, on the card's own page. */
+export function CardPanel({ view }: { view: CardView }) {
+  return <CardDetails view={view} action={useAction()} />;
+}
+
+const projectLabel = ({ projects }: CardView, id: string | null) =>
+  projects.find((project) => project.id === id)?.label ?? "No project";
+
+function CardForm({ view, action, onSaved }: Props) {
+  const { board, card, projects } = view;
+  const { run, pending, error } = action;
+  const [title, setTitle, titleChanged] = useDraft(card.title, (text) => text.trim());
+  const [projectId, setProjectId, projectChanged] = useDraft(card.projectId ?? "", (id) => id);
+
+  async function save() {
+    // Only what was changed here, so that someone else's change to the other field stays.
+    const body = {
+      version: card.version,
+      ...(titleChanged && { title }),
+      ...(projectChanged && { projectId: projectId || null }),
+    };
+    await changeBoard(board.id, `/cards/${card.id}`, { method: "PATCH", body });
+  }
+
+  return (
+    <form
+      aria-label="Card"
+      method="post"
+      className="space-y-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (titleChanged || projectChanged) void run(save, "Card saved", onSaved);
+        else if (!pending) onSaved?.();
+      }}
+    >
+      <Field
+        label="Card title"
+        name="title"
+        required
+        autoComplete="off"
+        readOnly={pending}
+        value={title}
+        onChange={(e) => setTitle(e.target.value)}
+      />
+      <SelectField
+        label="Project"
+        name="projectId"
+        aria-disabled={pending}
+        value={projectId}
+        onChange={(e) => {
+          if (!pending) setProjectId(e.target.value);
+        }}
+      >
+        <option value="">No project</option>
+        {projects.map((project) => (
+          <option key={project.id} value={project.id}>
+            {project.label}
+          </option>
+        ))}
+      </SelectField>
+      <ErrorText>{error}</ErrorText>
+      {error && projectChanged && (
+        <p className="text-sm wrap-anywhere">Project now: {projectLabel(view, card.projectId)}</p>
+      )}
+      <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
+        Save
+      </button>
+    </form>
+  );
+}
