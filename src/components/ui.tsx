@@ -130,7 +130,7 @@ export function PageHeading({ children }: { children: React.ReactNode }) {
 export function ErrorText({ children }: { children: React.ReactNode }) {
   if (!children) return null;
   return (
-    <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger">
+    <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium wrap-anywhere text-danger">
       {children}
     </p>
   );
