@@ -14,10 +14,7 @@ async function restartApp(page: Page) {
   );
 }
 
-const forms = [
-  { open: "Add a card to Review", field: "Card title" },
-  { open: "Add a list", field: "List name" },
-];
+const forms = [{ open: "Add a card to Review", field: "Card title" }];
 
 /** Opens a form of a new board and types in it. */
 async function halfTyped(page: Page, { open, field }: (typeof forms)[number]) {
@@ -141,20 +138,6 @@ for (const kind of forms) {
   });
 }
 
-test("a new list that may have been saved still says so when the board loads as a whole page", async ({ page }) => {
-  const { form, input } = await halfTyped(page, forms[1]);
-  await page.route(/\/api\/v1\/.*columns$/, async (route) => {
-    await route.fetch();
-    await route.abort();
-  });
-  await restartApp(page);
-  const loaded = page.waitForEvent("load");
-  await input.press("Enter");
-  await loaded;
-  await expect(input).toHaveValue("Half typed");
-  await expect(form.getByRole("alert")).toContainText("may have been saved");
-});
-
 test("a half-typed card is still there after a visit to another page", async ({ page }) => {
   const { input } = await halfTyped(page, forms[0]);
   await homeLink(page).click();
@@ -216,7 +199,7 @@ for (const kind of forms) {
   });
 }
 
-for (const kind of forms.slice(1)) {
+for (const kind of forms) {
   test(`${kind.open}: a form that comes back does not take the focus`, async ({ page }) => {
     const { input } = await halfTyped(page, kind);
     await page.reload();
@@ -297,20 +280,6 @@ test("a card that was saved leaves no notice when the board is closed before the
   answer();
   await expect.poll(() => kept(page)).not.toContain("Half typed");
   await expect(page.getByText("You can no longer add cards")).toBeHidden();
-});
-
-test("a half-typed list name is shown when the board is closed, and is back once it is open", async ({ page }) => {
-  const { board, input } = await halfTyped(page, forms[1]);
-  const closed = await page.request.patch(`/api/v1${new URL(board).pathname}`, { data: { closed: true } });
-  expect(closed.ok()).toBe(true);
-  await page.reload();
-  await expect(page.getByText("You can no longer add lists to this board.")).toBeVisible();
-  await expect(page.getByText("List name: Half typed")).toBeVisible();
-  const reopen = page.getByRole("button", { name: "Reopen board" });
-  await hydrated(reopen);
-  await reopen.click();
-  await expect(input).toHaveValue("Half typed");
-  await expect(input).not.toBeFocused();
 });
 
 for (const place of ["the login page", "another website"]) {

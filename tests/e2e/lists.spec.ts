@@ -220,10 +220,8 @@ test("the reason a list was not added goes away when it is dismissed or the boar
     if (button === "Dismiss") {
       await expect(page.getByRole("group", { name: "Lists" })).toBeFocused();
       await page.getByRole("button", { name: "Reopen board" }).click();
-      await expect(add).toBeVisible();
-    } else {
-      await expect(page.getByLabel("List name")).toHaveValue("Testing");
     }
+    await expect(add).toBeVisible();
   }
 });
 
