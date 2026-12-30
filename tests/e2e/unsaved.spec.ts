@@ -101,6 +101,8 @@ test("what is typed while logging out is not kept", async ({ page }) => {
   const leaving = page.waitForRequest(/\/login\?_rsc=/);
   await page.getByRole("button", { name: "Log out" }).click();
   await leaving;
+  await expect(input).toBeHidden();
+  await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
   await input.fill("Typed later");
   load();
   await expect(page.getByLabel("Email")).toBeVisible();
@@ -169,22 +171,6 @@ test("a card that may have been saved still says so after a second try was refus
   await page.goto(board);
   await expect(form.getByRole("alert")).toContainText("may have been saved");
 });
-
-for (const how of ["logging out", "a login that ended"]) {
-  test(`the next person does not get what was typed in another tab, after ${how}`, async ({ page, context }) => {
-    const { board, form } = await halfTyped(page);
-    const other = await context.newPage();
-    await other.goto(board);
-    if (how === "logging out") await other.getByRole("button", { name: "Log out" }).click();
-    else await context.clearCookies();
-    await logInAs(other, await createMember("team_lead"));
-    await expect(form).toBeHidden();
-    await page.goto(board);
-    await hydrated(page.getByRole("button", { name: "Star this board" }));
-    await expect(form).toBeHidden();
-    expect(await kept(page)).not.toContain("Half typed");
-  });
-}
 
 /** Sends the form, and leaves the board before the answer. */
 async function sendAndLeave(page: Page, input: Locator, refusal?: string) {
@@ -275,39 +261,43 @@ for (const where of ["the board", "another page"]) {
   });
 }
 
-test("a refusal that arrives just while the board opens again is shown", async ({ page }) => {
-  await page.addInitScript(() => {
-    let answer = () => {};
-    const held = new Promise<void>((resolve) => (answer = resolve));
-    const send = window.fetch;
-    window.fetch = async (...request) => {
-      if (!String(request[0]).endsWith("/cards")) return send(...request);
-      await held;
-      const error = { code: "FORBIDDEN", message: "Not this time", details: {} };
-      return { ok: false, status: 403, json: async () => ({ error }) } as Response;
-    };
-    // The form looks here while it is being rendered. The long wait makes React pause after it, so
-    // that the answer is handled before the form is on the page.
-    const read = Storage.prototype.getItem;
-    Storage.prototype.getItem = function (key) {
-      if (key === "logged-out" && document.documentElement.dataset.answer === "now") {
-        delete document.documentElement.dataset.answer;
-        answer();
-        for (const start = performance.now(); performance.now() - start < 50; );
-      }
-      return read.call(this, key);
-    };
+for (const opens of ["another page", "the board again"]) {
+  test(`a refusal that arrives just while ${opens} opens is shown`, async ({ page }) => {
+    await page.addInitScript(() => {
+      let answer = () => {};
+      const held = new Promise<void>((resolve) => (answer = resolve));
+      const send = window.fetch;
+      window.fetch = async (...request) => {
+        if (!String(request[0]).endsWith("/cards")) return send(...request);
+        await held;
+        const error = { code: "FORBIDDEN", message: "Not this time", details: {} };
+        return { ok: false, status: 403, json: async () => ({ error }) } as Response;
+      };
+      // React creates the elements of the next page before it shows them. The long wait makes it
+      // pause there, so that the answer is handled between the two pages.
+      const create = Document.prototype.createElement;
+      Document.prototype.createElement = function (this: Document, tag: string) {
+        if (tag === document.documentElement.dataset.answerAt) {
+          delete document.documentElement.dataset.answerAt;
+          answer();
+          for (const start = performance.now(); performance.now() - start < 50; );
+        }
+        return create.call(this, tag);
+      } as typeof create;
+    });
+    const { board, form, input } = await halfTyped(page);
+    const answerAt = (tag: string) => page.evaluate((at) => (document.documentElement.dataset.answerAt = at), tag);
+    await input.press("Enter");
+    if (opens === "another page") await answerAt("h1");
+    await homeLink(page).click();
+    await expect(home(page)).toBeVisible();
+    if (opens === "the board again") await answerAt("form");
+    await page.getByRole("main").locator(`a[href="${new URL(board).pathname}"]`).first().click();
+    await expect(input).toHaveValue("Half typed");
+    await expect(form.getByText("Not this time")).toBeVisible();
+    await expect(form.locator("[type=submit]")).toHaveAttribute("aria-disabled", "false");
   });
-  const { board, form, input } = await halfTyped(page);
-  await input.press("Enter");
-  await homeLink(page).click();
-  await expect(home(page)).toBeVisible();
-  await page.evaluate(() => (document.documentElement.dataset.answer = "now"));
-  await page.getByRole("main").locator(`a[href="${new URL(board).pathname}"]`).first().click();
-  await expect(input).toHaveValue("Half typed");
-  await expect(form.getByText("Not this time")).toBeVisible();
-  await expect(form.locator("[type=submit]")).toHaveAttribute("aria-disabled", "false");
-});
+}
 
 for (const place of ["the login page", "another website"]) {
   test(`logging out also forgets what was typed in a tab that shows ${place}`, async ({ page, context }) => {

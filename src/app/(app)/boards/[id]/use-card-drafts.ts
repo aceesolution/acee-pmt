@@ -57,23 +57,28 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     if (answered && !unreachable) startRefresh(() => router.refresh());
   }, [awaited, unreachable, router]);
 
-  const [wasPending, setWasPending] = useState(pending);
-  if (pending !== wasPending) setWasPending(pending);
-
-  for (const [id, draft] of Object.entries(drafts)) {
-    const gone = !(canAdd && columns.some((column) => column.id === id));
-    // While it is being sent, it is not known yet what became of it.
-    if (gone === draft.gone || (id === sendingTo && !draft.error)) continue;
-    // Only a card whose sending ends right now can have failed for this reason; an older error is about
-    // something else. Once the list is back, the reason is out of date.
-    const error = gone && id === sentTo && (pending || wasPending) ? draft.error : null;
-    if (gone && !draft.title.trim() && !error) {
-      setDrafts((all) => without(all, id));
-      setTimesLost((times) => times + 1);
-    } else {
-      setDrafts((all) => ({ ...all, [id]: { ...draft, gone, error } }));
-    }
+  function drop(id: string) {
+    setDrafts((all) => without(all, id));
+    setTimesLost((times) => times + 1);
   }
+
+  const wasPending = useRef(false);
+  useLayoutEffect(() => {
+    for (const [id, draft] of Object.entries(drafts)) {
+      const gone = !(canAdd && columns.some((column) => column.id === id));
+      // While it is being sent, it is not known yet what became of it.
+      if (gone === draft.gone || (id === sendingTo && !draft.error)) continue;
+      // Only a card whose sending ends right now can have failed for this reason; an older error is
+      // about something else. Once the list is back, the reason is out of date.
+      const error = gone && id === sentTo && (pending || wasPending.current) ? draft.error : null;
+      if (gone && !draft.title.trim() && !error) {
+        drop(id);
+      } else {
+        update(id, () => ({ gone, error }));
+      }
+    }
+    wasPending.current = pending;
+  });
 
   /** Does nothing once the form is closed. */
   function update(id: string, change: (draft: CardDraft) => Partial<CardDraft>) {
