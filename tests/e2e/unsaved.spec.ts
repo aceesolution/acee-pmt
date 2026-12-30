@@ -1,6 +1,6 @@
 import { type Locator, type Page, expect, test } from "@playwright/test";
 import { createBoard, uniqueName } from "./board-steps";
-import { hydrated, logInAs } from "./pages";
+import { hydrated, logInAs, welcome } from "./pages";
 import { createMember } from "./users";
 
 const homeLink = (page: Page) => page.getByRole("banner").locator("a[href='/']");
@@ -310,7 +310,46 @@ for (const place of ["the login page", "another website"]) {
   });
 }
 
-test("the next person does not get the text through links in a tab that was left open", async ({ page, context }) => {
+for (const how of ["logging out", "a login that ended"]) {
+  test(`a tab that was left open does not stay on the page of the last person after ${how}`, async ({ page, context }) => {
+    const { user, form } = await halfTyped(page);
+    const other = await context.newPage();
+    await other.goto("/");
+    if (how === "logging out") {
+      await other.getByRole("button", { name: "Log out" }).click();
+      await expect(page).toHaveURL(/\/login/);
+    } else await context.clearCookies();
+    const next = await createMember("team_lead");
+    await logInAs(other, next);
+    if (how === "logging out") await page.goto("/");
+    await expect(page.getByRole("banner")).toContainText(next.name);
+    await expect(page.getByRole("banner")).not.toContainText(user.name);
+    await expect(form).toBeHidden();
+    expect(await kept(page)).not.toContain("Half typed");
+    // The tab of the next person was not loaded again.
+    await expect(welcome(other, next.name)).toBeVisible();
+  });
+}
+
+test("a tab that was left open stays as it is when the same person logs in again", async ({ page, context }) => {
+  const { user, input } = await halfTyped(page);
+  let loads = 0;
+  page.on("load", () => loads++);
+  await context.clearCookies();
+  await logInAs(await context.newPage(), user);
+  await input.press("Enter");
+  await expect(page.getByRole("listitem").filter({ hasText: "Half typed" })).toBeVisible();
+  expect(loads).toBe(0);
+});
+
+test("without storage for all tabs, the next person does not get the text through links", async ({ page, context }) => {
+  await page.addInitScript(() =>
+    Object.defineProperty(window, "localStorage", {
+      get() {
+        throw new Error("blocked");
+      },
+    }),
+  );
   const { board, form } = await halfTyped(page);
   await context.clearCookies();
   await logInAs(await context.newPage(), await createMember("team_lead"));
@@ -329,10 +368,13 @@ const logOutUnheard = (page: Page) =>
   page.evaluate(() => [localStorage, sessionStorage].forEach((store) => store.setItem("logged-out", "while asleep")));
 
 for (const wakes of ["pageshow", "visibilitychange"]) {
-  test(`a page that wakes up after a logout forgets what was typed (${wakes})`, async ({ page }) => {
+  test(`a page that wakes up after a logout loads again without what was typed (${wakes})`, async ({ page }) => {
     const { form } = await halfTyped(page);
     await logOutUnheard(page);
+    const loaded = page.waitForEvent("load");
     await page.evaluate((type) => document.dispatchEvent(new Event(type, { bubbles: true })), wakes);
+    await loaded;
+    await hydrated(page.getByRole("button", { name: "Star this board" }));
     await expect(form).toBeHidden();
     expect(await kept(page)).not.toContain("Half typed");
   });

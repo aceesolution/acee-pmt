@@ -5,9 +5,13 @@ import { createContext, useContext, useEffect, useLayoutEffect, useSyncExternalS
 const PREFIX = "typed:";
 /** When someone last logged out: in localStorage for the browser, in sessionStorage as this tab knows it. */
 const LOGOUT = "logged-out";
+/** Who logged in last in this browser. */
+const LOGIN = "logged-in";
 const all = <T,>(state: T) => state;
 const Typist = createContext("");
 let loggedOut = false;
+/** How many parts of this page are for one person. */
+let personal = 0;
 /** The last logout this page noticed. A later page of this tab can know a newer one, and the Back button brings this one back. */
 let noticed: string | undefined;
 /**
@@ -65,7 +69,10 @@ function forget(matches: (key: string) => boolean): void {
   }
 }
 
-/** A tab hears nothing while it shows another website, or when the browser put it to sleep. */
+/**
+ * Also loads the page again if it shows the last person's work. A tab hears nothing while it shows
+ * another website, or when the browser put it to sleep.
+ */
 function forgetAfterLogout(): void {
   try {
     const last = localStorage.getItem(LOGOUT) ?? "";
@@ -74,7 +81,8 @@ function forgetAfterLogout(): void {
     noticed = last;
     forget(() => true);
     queueMicrotask(changed); // Not now: this can be called while rendering.
-    sessionStorage.setItem(LOGOUT, last);
+    sessionStorage.setItem(LOGOUT, last); // Fails when the storage is full. Then each load would ask for the next.
+    if (personal > 0) location.reload();
   } catch {
     // Storage is blocked: nothing was kept.
   }
@@ -92,24 +100,46 @@ export function ForgetTyped() {
   return null;
 }
 
-/** Forgets everything, and keeps nothing more: the page can still be typed in until it is gone. */
-export function stopKeepingTyped(): void {
-  loggedOut = true;
-  forget(() => true);
-  changed();
+/** Tells the other tabs. This one is leaving its page already. */
+function tellLogout(): void {
   try {
-    localStorage.setItem(LOGOUT, String(Date.now()));
+    noticed = String(Date.now());
+    localStorage.setItem(LOGOUT, noticed);
+    sessionStorage.setItem(LOGOUT, noticed);
   } catch {
     // Storage is blocked: nothing was kept.
   }
 }
 
+/** Forgets everything, and keeps nothing more: the page can still be typed in until it is gone. */
+export function stopKeepingTyped(): void {
+  loggedOut = true;
+  forget(() => true);
+  changed();
+  tellLogout();
+}
+
+/** A login can end without logging out. When someone else logs in, the last person is gone too. */
+export function loggedInAs(user: string): void {
+  try {
+    if (localStorage.getItem(LOGIN) === user) return;
+    localStorage.setItem(LOGIN, user);
+  } catch {
+    // Storage is blocked: other tabs find out when they ask the server for something.
+  }
+  forget(() => true);
+  tellLogout();
+}
+
 /** Whose text it is. A login can end without logging out, and the next person can use the same tab. */
 export function TypedBy({ user, children }: { user: string; children: React.ReactNode }) {
   useLayoutEffect(() => {
+    forgetAfterLogout(); // Before it counts as personal: a page that just loaded is up to date.
+    personal++;
     forget((key) => loggedOut || !key.endsWith(`|${user}`));
     loggedOut = false;
     changed();
+    return () => void personal--;
   }, [user]);
   return <Typist value={user}>{children}</Typist>;
 }
