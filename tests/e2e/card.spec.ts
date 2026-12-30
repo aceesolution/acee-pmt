@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { type Page, expect, test } from "@playwright/test";
 import { createBoard, uniqueName } from "./board-steps";
+import { query } from "./db";
 import { ADMIN } from "./env";
 import { hydrated, logInAs, statusMessage } from "./pages";
 import { createMember } from "./users";
@@ -160,8 +161,44 @@ test("leaving a card while it is being saved stays on the board, which tells how
   await saveAndLeave("Too late");
   const theirs = { version: card.version + 1, title: "Theirs" };
   expect((await page.request.patch(`/api/v1/cards/${card.id}`, { data: theirs })).ok()).toBe(true);
+  // Behind another open card it waits, and saving that one does not remove it.
+  await cardLink(page, "After").click();
+  await expect(popUp(page)).toBeVisible();
   answer();
-  await expect(statusMessage(page, "“After”: Someone else changed this card")).toBeVisible();
+  const failed = page.getByRole("alert").filter({ hasText: "“After”: Someone else changed this card" });
+  await expect(failed).toBeAttached();
+  await page.keyboard.press("Escape");
+  await expect(popUp(page)).toHaveCount(0);
+  await failed.getByRole("button", { name: "Dismiss" }).click();
+  await expect(failed).toHaveCount(0);
+});
+
+test("a change that arrives while typing is not overwritten without a word", async ({ page }) => {
+  const { card } = await boardWithCard(page, "Before");
+  let answer = () => {};
+  await page.route("**/api/v1/columns/*/cards", async (route) => {
+    await new Promise<void>((resolve) => (answer = resolve));
+    await route.continue();
+  });
+  // Its answer refreshes the board, and the open card with it.
+  await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
+  const sent = page.waitForRequest("**/api/v1/columns/*/cards");
+  await page.getByRole("form", { name: "Add a card to Review" }).getByLabel("Card title").fill("Another");
+  await page.keyboard.press("Enter");
+  await sent;
+  await cardLink(page, "Before").click();
+  const title = popUp(page).getByLabel("Card title");
+  await title.fill("Mine");
+  const theirs = { version: card.version, title: "Theirs" };
+  expect((await page.request.patch(`/api/v1/cards/${card.id}`, { data: theirs })).ok()).toBe(true);
+  answer();
+  await expect(popUp(page).getByRole("heading", { name: "Theirs" })).toBeVisible();
+
+  await title.press("Enter");
+  await expect(popUp(page).getByRole("alert")).toContainText("Someone else changed this card");
+  await expect(popUp(page).getByRole("button", { name: "Save" })).toHaveAttribute("aria-disabled", "false");
+  await title.press("Enter");
+  await expect(cardLink(page, "Mine")).toBeVisible();
 });
 
 test("a project that was archived while the card was open is no longer chosen", async ({ page, browser }) => {
@@ -197,6 +234,26 @@ test("the front desk, and anyone on a closed board, can read a card but not chan
   await expect(page.getByRole("heading", { level: 1, name: "Read me" })).toBeVisible();
   await expect(page.getByText("This board is closed")).toBeVisible();
   await expect(page.getByRole("textbox")).toHaveCount(0);
+});
+
+test("a card that cannot be read leaves the board as it was, and can be tried again", async ({ page }) => {
+  const { board } = await boardWithCard(page, "Try me");
+  await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
+  const draft = page.getByRole("form", { name: "Add a card to Review" }).getByLabel("Card title");
+  await draft.fill("Half typed");
+  // Only the card reads the projects.
+  await query("alter table projects rename to projects_away");
+  try {
+    await cardLink(page, "Try me").click();
+    await expect(popUp(page).getByRole("heading", { name: "This card did not open" })).toBeVisible();
+  } finally {
+    await query("alter table projects_away rename to projects");
+  }
+  await popUp(page).getByRole("button", { name: "Try again" }).click();
+  await expect(popUp(page).getByRole("heading", { name: "Try me" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(board);
+  await expect(draft).toHaveValue("Half typed");
 });
 
 test("a wrong card address says so", async ({ page }) => {

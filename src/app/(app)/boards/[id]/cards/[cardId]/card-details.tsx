@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ErrorText, Field, SelectField, buttonClass } from "@/components/ui";
-import { errorMessage } from "@/lib/api-client";
+import { ApiClientError, errorMessage } from "@/lib/api-client";
 import { useAnnounce } from "../../../../announcer";
 import { useAction } from "../../../../use-action";
 import { changeBoard } from "../../change-board";
@@ -57,6 +57,11 @@ function CardForm({ view, action, onSaved }: Props) {
   // The chosen project may have been archived since, and cannot be chosen any more.
   const projectId = projects.some((project) => project.id === chosen) ? chosen : chosen && savedProject;
   const projectChanged = projectId !== savedProject;
+  const changed = titleChanged || projectChanged;
+  // The version the changes here were made to. Another action can load a newer one under them, and the server
+  // has to refuse them then. Null once it did: they may replace what is loaded after that.
+  const [version, setVersion] = useState<number | null>(card.version);
+  if (version !== card.version && (!changed || (version === null && !pending))) setVersion(card.version);
   const announce = useAnnounce();
   const gone = useRef(false);
 
@@ -70,13 +75,14 @@ function CardForm({ view, action, onSaved }: Props) {
   async function save() {
     // Only what was changed here, so that someone else's change to the other field stays.
     const body = {
-      version: card.version,
+      version: version ?? card.version,
       ...(titleChanged && { title }),
       ...(projectChanged && { projectId: projectId || null }),
     };
     try {
       await changeBoard(board.id, `/cards/${card.id}`, { method: "PATCH", body });
     } catch (err) {
+      if (err instanceof ApiClientError && err.code === "CONFLICT") setVersion(null);
       if (gone.current) announce(`“${card.title}”: ${errorMessage(err)}`, true);
       throw err;
     }
@@ -89,7 +95,7 @@ function CardForm({ view, action, onSaved }: Props) {
       className="space-y-4"
       onSubmit={(event) => {
         event.preventDefault();
-        if (titleChanged || projectChanged) void run(save, "Card saved", onSaved);
+        if (changed) void run(save, "Card saved", onSaved);
         else if (!pending) onSaved?.();
       }}
     >

@@ -1,16 +1,32 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useId, useLayoutEffect, useRef } from "react";
+import { createContext, useContext, useId, useLayoutEffect, useRef } from "react";
 import { secondaryButtonClass } from "@/components/ui";
 import { useAction } from "../../../../use-action";
 import { CardDetails } from "./card-details";
 import type { CardView } from "./load-card";
 
-/** A card over its board. It opened as a step in the browser's history, so closing it goes back. */
 export function CardDialog({ view }: { view: CardView }) {
-  const router = useRouter();
   const action = useAction();
+  return (
+    <BoardPopUp title={view.card.title} busy={action.pending}>
+      <CardInPopUp view={view} action={action} />
+    </BoardPopUp>
+  );
+}
+
+const ClosePopUp = createContext(() => {});
+
+function CardInPopUp(props: { view: CardView; action: ReturnType<typeof useAction> }) {
+  return <CardDetails {...props} onSaved={useContext(ClosePopUp)} />;
+}
+
+type PopUpProps = { title: string; busy?: boolean; children: React.ReactNode };
+
+/** Opens over the board. It opened as a step in the browser's history, so closing it goes back. */
+export function BoardPopUp({ title, busy = false, children }: PopUpProps) {
+  const router = useRouter();
   const ref = useRef<HTMLDialogElement>(null);
   const closing = useRef(false);
   const titleId = useId();
@@ -34,7 +50,7 @@ export function CardDialog({ view }: { view: CardView }) {
   }
 
   function closeUnlessSaving() {
-    if (!action.pending) close();
+    if (!busy) close();
   }
 
   return (
@@ -55,18 +71,18 @@ export function CardDialog({ view }: { view: CardView }) {
       <div className="space-y-4">
         <div className="flex items-start justify-between gap-3">
           <h2 id={titleId} className="min-w-0 text-xl/tight font-bold wrap-anywhere">
-            {view.card.title}
+            {title}
           </h2>
           <button
             type="button"
-            aria-disabled={action.pending}
+            aria-disabled={busy}
             className={`${secondaryButtonClass} shrink-0`}
             onClick={closeUnlessSaving}
           >
             Close
           </button>
         </div>
-        <CardDetails view={view} action={action} onSaved={close} />
+        <ClosePopUp value={close}>{children}</ClosePopUp>
       </div>
     </dialog>
   );
