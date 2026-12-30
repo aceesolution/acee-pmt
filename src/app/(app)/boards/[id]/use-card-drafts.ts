@@ -22,11 +22,14 @@ function without(drafts: Drafts, id: string): Drafts {
   return rest;
 }
 
+const closedTo = (list: string) => `You can no longer add cards to ${list}.`;
+
 /** Names the card, because someone can type another title before they look whether it was saved. */
 function withWarning(draft: CardDraft): CardDraft {
   if (draft.sent === null) return draft;
   // The reason of a refusal says nothing about an earlier try. "Try again" would add the card twice.
-  const reason = draft.error === GENERIC_ERROR || draft.error === MAYBE_SAVED ? null : draft.error;
+  const known = draft.error === GENERIC_ERROR || draft.error === MAYBE_SAVED ? null : draft.error;
+  const reason = known ?? (draft.gone ? closedTo(draft.list) : null);
   const warning = `“${draft.sent}” may have been saved. Check the board before you try again.`;
   return { ...draft, error: reason ? `${warning} ${reason}` : warning };
 }
@@ -99,7 +102,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     /** Drafts of lists that no longer take cards. */
     lost: Object.entries(shown)
       .filter(([, draft]) => draft.gone)
-      .map(([id, draft]) => ({ id, ...draft })),
+      .map(([id, draft]) => ({ id, ...draft, error: draft.error ?? closedTo(draft.list) })),
     /** How often a form without a title went away: it may have taken the focus with it. */
     timesLost,
     pending,

@@ -86,6 +86,23 @@ test("the warning that a card may have been saved stays until the card is sent a
   await expect(alert).toHaveText("Refused for a test.");
 });
 
+test("a list that goes away after a lost answer says so too, and a long title stays in the box", async ({ page }) => {
+  await newBoard(page);
+  const long = `https://example.test/${"x".repeat(120)}`;
+  await page.route("**/api/v1/columns/*/cards", (route) => route.abort());
+  await addTo(page, "To Do").click();
+  await titleIn(page, "To Do").fill(long);
+  await titleIn(page, "To Do").press("Enter");
+  const alert = region(page, "To Do").getByRole("alert");
+  await expect(alert).toContainText("may have been saved");
+  expect(await alert.evaluate((box) => box.scrollWidth - box.clientWidth)).toBe(0);
+
+  const board = `/api/v1${new URL(page.url()).pathname}`;
+  expect((await page.request.patch(board, { data: { closed: true } })).ok()).toBe(true);
+  await page.getByRole("button", { name: "Star this board" }).click();
+  await expect(formError(page)).toHaveText(/may have been saved.*You can no longer add cards to To Do/);
+});
+
 test("a closed board has no way to add a card", async ({ page }) => {
   await newBoard(page);
   const response = await page.request.patch(`/api/v1${new URL(page.url()).pathname}`, { data: { closed: true } });
