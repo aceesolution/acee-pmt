@@ -117,9 +117,8 @@ test("a card: says that it may have been saved when the page loads before the an
   await saved.promise;
   await page.reload();
   await expect(input).toHaveValue("Half typed");
-  await expect(form.getByRole("alert")).toContainText("may have been saved");
   await input.fill("Another one");
-  await expect(form.getByRole("alert")).toBeHidden();
+  await expect(form.getByRole("alert")).toContainText("“Half typed” may have been saved. If you do not see that");
 });
 
 /** The server saves the card, but nobody hears about it. */
@@ -139,7 +138,9 @@ test("a card that may have been saved says so without a connection, and after a 
   await expect(form.getByRole("alert")).toContainText("may have been saved");
   await page.reload();
   await expect(input).toHaveValue("Half typed");
-  await expect(form.getByRole("alert")).toContainText("may have been saved");
+  await expect(form.getByRole("alert")).toHaveText(
+    "“Half typed” may have been saved. Check the board before you try again.",
+  );
 });
 
 test("a card that may have been saved says so after the login ended", async ({ page }) => {
