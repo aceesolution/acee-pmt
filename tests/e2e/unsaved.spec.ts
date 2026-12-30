@@ -270,16 +270,56 @@ for (const kind of forms) {
   });
 }
 
-test("a card that was saved leaves no notice when the board is closed before the answer", async ({ page }) => {
-  const { board, input } = await halfTyped(page, forms[0]);
-  const { answer } = await sendAndReturn(page, input);
-  const closed = await page.request.patch(`/api/v1${new URL(board).pathname}`, { data: { closed: true } });
-  expect(closed.ok()).toBe(true);
-  await page.getByRole("button", { name: "Star this board" }).click();
-  await expect(input).toBeHidden();
-  answer();
-  await expect.poll(() => kept(page)).not.toContain("Half typed");
-  await expect(page.getByText("You can no longer add cards")).toBeHidden();
+for (const where of ["the board", "another page"]) {
+  test(`a card that was saved leaves no notice when the board is closed during a visit to ${where}`, async ({ page }) => {
+    const { board, input } = await halfTyped(page, forms[0]);
+    const { answer } = await sendAndReturn(page, input);
+    const { pathname } = new URL(board);
+    if (where === "another page") await homeLink(page).click();
+    expect((await page.request.patch(`/api/v1${pathname}`, { data: { closed: true } })).ok()).toBe(true);
+    if (where === "another page") await page.getByRole("main").locator(`a[href="${pathname}"]`).first().click();
+    else await page.getByRole("button", { name: "Star this board" }).click();
+    await expect(page.getByRole("button", { name: "Reopen board" })).toBeVisible();
+    await expect(input).toBeHidden();
+    await expect(page.getByText("You can no longer add cards")).toBeHidden();
+    answer();
+    await expect.poll(() => kept(page)).not.toContain("Half typed");
+    await expect(page.getByText("You can no longer add cards")).toBeHidden();
+  });
+}
+
+test("a refusal that arrives just while the board opens again is shown", async ({ page }) => {
+  await page.addInitScript(() => {
+    let answer = () => {};
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    const send = window.fetch;
+    window.fetch = async (...request) => {
+      if (!String(request[0]).endsWith("/cards")) return send(...request);
+      await held;
+      const error = { code: "FORBIDDEN", message: "Not this time", details: {} };
+      return { ok: false, status: 403, json: async () => ({ error }) } as Response;
+    };
+    // The form looks here while it is being rendered. The long wait makes React pause after it, so
+    // that the answer is handled before the form is on the page.
+    const read = Storage.prototype.getItem;
+    Storage.prototype.getItem = function (key) {
+      if (key === "logged-out" && document.documentElement.dataset.answer === "now") {
+        delete document.documentElement.dataset.answer;
+        answer();
+        for (const start = performance.now(); performance.now() - start < 50; );
+      }
+      return read.call(this, key);
+    };
+  });
+  const { board, form, input } = await halfTyped(page, forms[0]);
+  await input.press("Enter");
+  await homeLink(page).click();
+  await expect(home(page)).toBeVisible();
+  await page.evaluate(() => (document.documentElement.dataset.answer = "now"));
+  await page.getByRole("main").locator(`a[href="${new URL(board).pathname}"]`).first().click();
+  await expect(input).toHaveValue("Half typed");
+  await expect(form.getByText("Not this time")).toBeVisible();
+  await expect(form.locator("[type=submit]")).toHaveAttribute("aria-disabled", "false");
 });
 
 for (const place of ["the login page", "another website"]) {

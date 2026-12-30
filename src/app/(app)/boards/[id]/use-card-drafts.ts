@@ -40,7 +40,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
   const onItsWay = Object.keys(drafts).find((id) => drafts[id].sending);
   if (onItsWay !== undefined && onItsWay !== sentTo) setSentTo(onItsWay);
   const pending = action.pending || onItsWay !== undefined;
-  const sendingTo = pending ? sentTo : null;
+  const sendingTo = onItsWay ?? (action.pending ? sentTo : null);
 
   const [wasPending, setWasPending] = useState(pending);
   if (pending !== wasPending) setWasPending(pending);

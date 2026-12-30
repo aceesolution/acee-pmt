@@ -131,21 +131,32 @@ export function useTyped<T>(name: string, initial: T, toKeep: (state: T) => T = 
   const [state, setState] = useState(initial);
   // The server, and the first render in the browser, do not know what was kept.
   const inBrowser = useSyncExternalStore(never, () => true, () => false);
-  const [restored, setRestored] = useState(false);
+  const [restored, setRestored] = useState<{ kept: T | undefined } | null>(null);
   if (inBrowser && !restored) {
-    setRestored(true);
     const kept = read<T>(key);
+    setRestored({ kept });
     if (kept !== undefined) setState(kept);
   }
 
-  useEffect(() => {
-    if (restored) write(key, state, toKeep);
+  /** What this component knows to be kept. */
+  const known = useRef<T>(undefined);
+  useLayoutEffect(() => {
+    if (!restored) return;
+    const now = memory.get(key) as T | undefined;
+    // An answer can arrive after the render that read it, and before the component is on the page.
+    if (now !== undefined && now !== (known.current ?? restored.kept)) {
+      known.current = now;
+      setState(now);
+      return;
+    }
+    known.current = state;
+    write(key, state, toKeep);
   }, [key, state, restored, toKeep]);
 
   // An answer can arrive when the component is gone. It then counts for what was kept, and for the
   // component that shows it by now.
   const gone = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     gone.current = false;
     live.set(key, setState);
     return () => {
