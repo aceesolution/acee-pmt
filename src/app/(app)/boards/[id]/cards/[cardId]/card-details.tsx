@@ -67,11 +67,13 @@ function CardForm({ view, action, onSaved }: Props) {
       ...(titleChanged && { title }),
       ...(projectChanged && { projectId: projectId || null }),
     };
+    const address = location.pathname;
     try {
       await changeBoard(board.id, `/cards/${card.id}`, { method: "PATCH", body });
     } catch (err) {
       if (err instanceof ApiClientError && err.code === "CONFLICT") setVersion(null);
-      if (gone.current) announce(`“${card.title}”: ${errorMessage(err)}`, true);
+      // After Back, this stays until the board has loaded, but its error would go with it.
+      if (gone.current || location.pathname !== address) announce(`“${card.title}”: ${errorMessage(err)}`, true);
       throw err;
     }
   }

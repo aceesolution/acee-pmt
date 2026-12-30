@@ -29,12 +29,14 @@ export function BoardPopUp({ title, busy = false, children }: PopUpProps) {
   const router = useRouter();
   const ref = useRef<HTMLDialogElement>(null);
   const closing = useRef(false);
+  const address = useRef("");
   const titleId = useId();
 
   useLayoutEffect(() => {
     const dialog = ref.current;
     dialog?.showModal();
     closing.current = false;
+    address.current = location.pathname;
     return () => {
       // Gone already, with the browser's own Back: a save that ends later must not go back again.
       closing.current = true;
@@ -43,8 +45,9 @@ export function BoardPopUp({ title, busy = false, children }: PopUpProps) {
   }, []);
 
   function close() {
-    // Going back twice would leave the board as well.
-    if (closing.current) return;
+    // Going back twice would leave the board as well. After the browser's own Back, the address
+    // has changed already, but this stays until the board has loaded.
+    if (closing.current || location.pathname !== address.current) return;
     closing.current = true;
     router.back();
   }

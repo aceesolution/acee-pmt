@@ -301,6 +301,55 @@ test("a wrong card address says so", async ({ page }) => {
   }
 });
 
+for (const refused of [false, true]) {
+  test(`a save that is ${refused ? "refused" : "accepted"} while Back still loads the board`, async ({ page }) => {
+    const { board, card } = await boardWithCard(page, "Before");
+    const theirs = async (version: number, title: string) => {
+      const answer = await page.request.patch(`/api/v1/cards/${card.id}`, { data: { version, title } });
+      expect(answer.ok()).toBe(true);
+    };
+    await cardLink(page, "Before").click();
+    const title = popUp(page).getByLabel("Card title");
+    await title.fill("Mine");
+    await theirs(card.version, "Theirs");
+    await title.press("Enter");
+    // The conflict loads the page again, so Back has to fetch the board and the pop-up stays until then.
+    await expect(popUp(page).getByRole("heading", { name: "Theirs" })).toBeVisible();
+    await expect(popUp(page).getByRole("button", { name: "Save" })).toHaveAttribute("aria-busy", "false");
+
+    let answer = () => {};
+    let load = () => {};
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    const loaded = new Promise<void>((resolve) => (load = resolve));
+    await page.route("**/api/v1/cards/*", async (route) => {
+      await answered;
+      await route.continue();
+    });
+    await page.route((url) => url.pathname === new URL(board).pathname, async (route) => {
+      await loaded;
+      await route.continue();
+    });
+    const sent = page.waitForRequest("**/api/v1/cards/*");
+    await title.press("Enter");
+    await sent;
+    await page.goBack();
+    await expect(popUp(page)).toBeVisible();
+    if (refused) await theirs(card.version + 1, "Theirs again");
+    const response = page.waitForResponse("**/api/v1/cards/*");
+    answer();
+    expect((await response).status()).toBe(refused ? 409 : 200);
+    // Long enough for a second step back.
+    await page.waitForTimeout(500);
+    load();
+
+    await expect(popUp(page)).toHaveCount(0);
+    await expect(page).toHaveURL(board);
+    await expect(cardLink(page, refused ? "Theirs again" : "Mine")).toBeVisible();
+    const failed = page.getByRole("alert").filter({ hasText: "Someone else changed this card" });
+    await expect(failed).toHaveCount(refused ? 1 : 0);
+  });
+}
+
 test("what was typed stays readable when the card can no longer be changed", async ({ page }) => {
   const { card } = await boardWithCard(page, "Before");
   await cardLink(page, "Before").click();
