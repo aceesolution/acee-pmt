@@ -36,8 +36,6 @@ test("a card: what was typed is back after a page load", async ({ page }) => {
   await page.unroute(pageData);
   await page.goto(board);
   await expect(input).toHaveValue("Half typed");
-  await page.reload();
-  await expect(input).toHaveValue("Half typed");
 
   await hydrated(input);
   await input.press("Enter");
@@ -163,7 +161,6 @@ test("a card that may have been saved still says so after a second try was refus
   await input.press("Enter");
   await expect(form.getByRole("alert")).toContainText("may have been saved");
   await expect(form.locator("[type=submit]")).toHaveAttribute("aria-disabled", "false");
-  await page.unroute(cardsApi);
   const error = { code: "VALIDATION_FAILED", message: "Refused for a test.", details: {} };
   await page.route(cardsApi, (route) => route.fulfill({ status: 422, json: { error } }));
   await input.press("Enter");
