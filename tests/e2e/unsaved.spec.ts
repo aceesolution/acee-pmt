@@ -107,3 +107,96 @@ test("logging out forgets what was typed", async ({ page }) => {
   await hydrated(page.getByRole("button", { name: "Star this board" }));
   await expect(form).toBeHidden();
 });
+
+const kept = (page: Page) => page.evaluate(() => JSON.stringify(sessionStorage));
+
+test("the next person in the same tab does not get what someone else typed", async ({ page }) => {
+  const { board, form } = await halfTyped(page, forms[0]);
+  await page.context().clearCookies();
+  await page.goto(board);
+  await expect(page).toHaveURL(/\/login/);
+  await logInAs(page, await createMember("team_lead"));
+  await page.goto(board);
+  await hydrated(page.getByRole("button", { name: "Star this board" }));
+  await expect(form).toBeHidden();
+  expect(await kept(page)).not.toContain("Half typed");
+});
+
+test("what is typed while logging out is not kept", async ({ page }) => {
+  const { input } = await halfTyped(page, forms[0]);
+  let load = () => {};
+  const held = new Promise<void>((resolve) => (load = resolve));
+  await page.route(pageData, async (route) => {
+    await held;
+    await route.fulfill({ status: 502, contentType: "text/html", body: "Bad gateway" });
+  });
+  const leaving = page.waitForRequest(/\/login\?_rsc=/);
+  await page.getByRole("button", { name: "Log out" }).click();
+  await leaving;
+  await input.fill("Typed later");
+  load();
+  await expect(page.getByLabel("Email")).toBeVisible();
+  expect(await kept(page)).not.toContain("Typed later");
+});
+
+test("list settings that could not come back do not turn up later", async ({ page }) => {
+  const { board, form, input } = await halfTyped(page, forms[2]);
+  const change = await page.request.patch(`/api/v1${new URL(board).pathname}`, { data: { closed: true } });
+  expect(change.ok()).toBe(true);
+  await page.reload();
+  const reopen = page.getByRole("button", { name: "Reopen board" });
+  await hydrated(reopen);
+  await expect(form).toBeHidden();
+  await reopen.click();
+  await page.getByRole("button", { name: forms[2].open, exact: true }).click();
+  await expect(input).toHaveValue("Review");
+});
+
+for (const kind of forms.slice(0, 2)) {
+  test(`${kind.open}: says that it may have been saved when the page loads before the answer`, async ({ page }) => {
+    const { form, input } = await halfTyped(page, kind);
+    let saved = () => {};
+    const done = new Promise<void>((resolve) => (saved = resolve));
+    await page.route(/\/api\/v1\/.*(cards|columns)$/, async (route) => {
+      await route.fetch();
+      saved(); // The answer never arrives.
+    });
+    await input.press("Enter");
+    await done;
+    await page.reload();
+    await expect(input).toHaveValue("Half typed");
+    await expect(form.getByRole("alert")).toContainText("may have been saved");
+    await input.fill("Another one");
+    await expect(form.getByRole("alert")).toBeHidden();
+  });
+}
+
+test("a limit that was not really changed follows someone else's change through a page load", async ({ page }) => {
+  const { board, form } = await halfTyped(page, forms[2]);
+  const { columns } = await (await page.request.get(`/api/v1${new URL(board).pathname}`)).json();
+  const { id } = columns.find((column: { name: string }) => column.name === "Review");
+  const setLimit = async (wipLimit: number) => {
+    expect((await page.request.patch(`/api/v1/columns/${id}`, { data: { wipLimit } })).ok()).toBe(true);
+    await page.reload();
+  };
+  const limit = form.getByLabel("Card limit");
+  await setLimit(5);
+  await expect(limit).toHaveValue("5");
+  await limit.fill("05");
+  await setLimit(8);
+  await expect(limit).toHaveValue("8");
+});
+
+test("a new list that may have been saved still says so when the board loads as a whole page", async ({ page }) => {
+  const { form, input } = await halfTyped(page, forms[1]);
+  await page.route(/\/api\/v1\/.*columns$/, async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  await restartApp(page);
+  const loaded = page.waitForEvent("load");
+  await input.press("Enter");
+  await loaded;
+  await expect(input).toHaveValue("Half typed");
+  await expect(form.getByRole("alert")).toContainText("may have been saved");
+});

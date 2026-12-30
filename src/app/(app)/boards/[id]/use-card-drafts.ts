@@ -2,13 +2,15 @@ import { useState } from "react";
 import { actionFailure } from "@/lib/app-errors";
 import { useTyped } from "@/lib/typed";
 import { useAction } from "../../use-action";
-import { changeBoard } from "./change-board";
+import { MAYBE_SAVED, changeBoard, isUnanswered } from "./change-board";
 
 /** The open form of one list. It keeps its own error, because it also keeps the title that failed. */
 export type CardDraft = {
   list: string;
   title: string;
   error: string | null;
+  /** The title that was sent, until the server answers. The page can load again before that. */
+  sent: string | null;
   /** The list does not take cards any more. */
   gone: boolean;
 };
@@ -58,7 +60,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     if (pending) return;
     const { title } = drafts[id];
     setSentTo(id);
-    update(id, () => ({ error: null }));
+    update(id, () => ({ error: null, sent: title }));
     void run(
       async () => {
         try {
@@ -66,20 +68,28 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
         } catch (err) {
           const failure = actionFailure(err);
           if (failure.kind === "message") update(id, () => ({ error: failure.message }));
+          if (!isUnanswered(err)) update(id, () => ({ sent: null }));
           throw err;
         }
         // The next title may already be there.
-        update(id, (draft) => (draft.title === title ? { title: "" } : {}));
+        update(id, (draft) => ({ sent: null, ...(draft.title === title && { title: "" }) }));
       },
       `Card ${title.trim()} added to ${name}`,
       onAdded,
     );
   }
 
+  const shown = Object.fromEntries(
+    Object.entries(drafts).map(([id, draft]) => {
+      const unsure = draft.sent === draft.title && id !== sendingTo;
+      return [id, { ...draft, error: draft.error ?? (unsure ? MAYBE_SAVED : null) }];
+    }),
+  );
+
   return {
-    drafts,
+    drafts: shown,
     /** Drafts of lists that no longer take cards. */
-    lost: Object.entries(drafts)
+    lost: Object.entries(shown)
       .filter(([, draft]) => draft.gone)
       .map(([id, draft]) => ({ id, ...draft })),
     /** How often a form without a title went away: it may have taken the focus with it. */
@@ -87,7 +97,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     pending,
     sendingTo,
     open: ({ id, name }: { id: string; name: string }) =>
-      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null, gone: false } })),
+      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null, sent: null, gone: false } })),
     close: (id: string) => setDrafts((all) => without(all, id)),
     setTitle: (id: string, title: string) => update(id, () => ({ title })),
     send,

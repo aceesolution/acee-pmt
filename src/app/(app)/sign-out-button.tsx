@@ -5,7 +5,7 @@ import { useState } from "react";
 import { secondaryButtonClass } from "@/components/ui";
 import { logOut } from "@/lib/app-errors";
 import { authClient } from "@/lib/auth-client";
-import { forgetTyped } from "@/lib/typed";
+import { stopKeepingTyped } from "@/lib/typed";
 
 export function SignOutButton() {
   const router = useRouter();
@@ -22,7 +22,7 @@ export function SignOutButton() {
       return;
     }
     // The next person at this computer must not find it.
-    forgetTyped();
+    stopKeepingTyped();
     // Still pending: this page is on its way out.
     router.replace("/login");
     router.refresh();

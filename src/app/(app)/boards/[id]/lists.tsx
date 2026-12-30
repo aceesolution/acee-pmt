@@ -3,9 +3,9 @@
 import { useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { focusIsLost, isEscape } from "@/lib/focus";
-import { useTyped } from "@/lib/typed";
+import { forgetTyped, useTyped } from "@/lib/typed";
 import { useAction } from "../../use-action";
-import { changeBoard } from "./change-board";
+import { MAYBE_SAVED, changeBoard, isUnanswered } from "./change-board";
 import { type Card, type Column, List } from "./list";
 import { useCardDrafts } from "./use-card-drafts";
 
@@ -14,7 +14,7 @@ type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boo
 export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
   const settings = useAction();
   // The list whose settings are open. Kept here with the error, because the list itself can go away.
-  const [editing, setEditing] = useTyped<string | null>(`list-settings:${boardId}:open`, null);
+  const [editing, setEditing, restored] = useTyped<string | null>(`list-settings:${boardId}:open`, null);
   const [timesLost, setTimesLost] = useState(0);
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -32,6 +32,11 @@ export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
     if (!pending && !wasPending) settings.clearError();
     setTimesLost(timesLost + 1);
   }
+
+  // A form that could not come back after a page load leaves its fields behind.
+  useEffect(() => {
+    if (restored && editing === null) forgetTyped(`list-settings:${boardId}:`);
+  }, [boardId, editing, restored]);
 
   useClearOnReturn(canManage, settings.clearError);
 
@@ -124,6 +129,8 @@ function AddList({ boardId, count, canManage }: AddListProps) {
   const { run, pending, error, clearError } = useAction();
   const [open, setOpen] = useTyped(`list:${boardId}:open`, false);
   const [name, setName] = useTyped(`list:${boardId}:name`, "");
+  /** The name that was sent, until the server answers. The page can load again before that. */
+  const [sent, setSent] = useTyped<string | null>(`list:${boardId}:sent`, null);
   const form = useRef<HTMLFormElement>(null);
   const openButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
@@ -152,6 +159,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
     if (pending) return;
     clearError();
     setName("");
+    setSent(null);
     refocus.current = true;
     setOpen(false);
   }
@@ -186,7 +194,14 @@ function AddList({ boardId, count, canManage }: AddListProps) {
       onSubmit={(event) => {
         event.preventDefault();
         void run(async () => {
-          await changeBoard(boardId, `/boards/${boardId}/columns`, { method: "POST", body: { name } });
+          setSent(name);
+          try {
+            await changeBoard(boardId, `/boards/${boardId}/columns`, { method: "POST", body: { name } });
+          } catch (err) {
+            if (!isUnanswered(err)) setSent(null);
+            throw err;
+          }
+          setSent(null);
           // The next name may already be there.
           setName((current) => (current === name ? "" : current));
         }, `List ${name.trim()} added`);
@@ -201,7 +216,7 @@ function AddList({ boardId, count, canManage }: AddListProps) {
         value={name}
         onChange={(e) => setName(e.target.value)}
       />
-      <ErrorText>{error}</ErrorText>
+      <ErrorText>{error ?? (sent === name && !pending ? MAYBE_SAVED : null)}</ErrorText>
       <div className="flex flex-wrap gap-2">
         <button type="submit" aria-disabled={pending} aria-busy={pending} className={buttonClass}>
           Add list
