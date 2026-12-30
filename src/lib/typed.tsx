@@ -1,15 +1,11 @@
 "use client";
 
-import { createContext, useContext, useEffect, useLayoutEffect, useSyncExternalStore } from "react";
+import { createContext, useContext, useLayoutEffect, useSyncExternalStore } from "react";
 
 const PREFIX = "typed:";
-/** When someone last logged out: in localStorage for the browser, in sessionStorage as this tab knows it. */
-const LOGOUT = "logged-out";
 const all = <T,>(state: T) => state;
 const Typist = createContext("");
 let loggedOut = false;
-/** The last logout this page noticed. The tab cannot remember it when its storage is full. */
-let noticed: string | undefined;
 /**
  * Everything as it is now, by key, until a whole new page loads. sessionStorage has what outlives
  * that. It is not the state of a component, because an answer can arrive while no page shows it.
@@ -28,7 +24,6 @@ function changed(): void {
 
 /** Gives the same object until it changes, as React asks of a store. */
 function read<T>(key: string, afterLoad: (state: T) => T): T | undefined {
-  forgetAfterLogout();
   if (!memory.has(key)) {
     try {
       const stored = sessionStorage.getItem(PREFIX + key);
@@ -65,42 +60,11 @@ function forget(matches: (key: string) => boolean): void {
   }
 }
 
-/** A tab hears nothing while it shows another website, or when the browser put it to sleep. */
-function forgetAfterLogout(): void {
-  try {
-    const last = localStorage.getItem(LOGOUT) ?? "";
-    if (last === (noticed ?? sessionStorage.getItem(LOGOUT) ?? "")) return;
-    noticed = last;
-    forget(() => true);
-    queueMicrotask(changed); // Not now: this can be called while rendering.
-    sessionStorage.setItem(LOGOUT, last);
-  } catch {
-    // Storage is blocked: nothing was kept.
-  }
-}
-
-/** For every page, also the ones without a login. */
-export function ForgetTyped() {
-  useEffect(() => {
-    forgetAfterLogout();
-    // A page that was asleep did not hear the first one.
-    const events = ["storage", "pageshow", "visibilitychange"];
-    for (const event of events) window.addEventListener(event, forgetAfterLogout);
-    return () => events.forEach((event) => window.removeEventListener(event, forgetAfterLogout));
-  }, []);
-  return null;
-}
-
 /** Forgets everything, and keeps nothing more: the page can still be typed in until it is gone. */
 export function stopKeepingTyped(): void {
   loggedOut = true;
   forget(() => true);
   changed();
-  try {
-    localStorage.setItem(LOGOUT, String(Date.now()));
-  } catch {
-    // Storage is blocked: nothing was kept.
-  }
 }
 
 /** Whose text it is. A login can end without logging out, and the next person can use the same tab. */
@@ -124,12 +88,11 @@ export function useTyped<T>(name: string, initial: T, afterLoad: (state: T) => T
   // The server, and the first render in the browser, do not know what was kept.
   const kept = useSyncExternalStore(subscribe, () => read(key, afterLoad), () => undefined);
 
-  /** Gives the new state. Also works when the component is gone. Not while rendering: it changes what other components show. */
+  /** Also works when the component is gone. Not while rendering: it changes what other components show. */
   function set(update: (state: T) => T) {
     const before = read(key, afterLoad) ?? initial;
     const after = update(before);
     if (after !== before) write(key, after);
-    return after;
   }
 
   return [kept ?? initial, set] as const;
