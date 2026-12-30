@@ -90,10 +90,9 @@ test("the next person in the same tab does not get what someone else typed", asy
 
 test("what is typed while logging out is not kept", async ({ page }) => {
   const { input } = await halfTyped(page);
-  let load = () => {};
-  const held = new Promise<void>((resolve) => (load = resolve));
+  const load = Promise.withResolvers<void>();
   await page.route(pageData, async (route) => {
-    await held;
+    await load.promise;
     await route.fulfill({ status: 502, contentType: "text/html", body: "Bad gateway" });
   });
   const leaving = page.waitForRequest(/\/login\?_rsc=/);
@@ -102,21 +101,20 @@ test("what is typed while logging out is not kept", async ({ page }) => {
   await expect(input).toBeHidden();
   await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
   await input.fill("Typed later");
-  load();
+  load.resolve();
   await expect(page.getByLabel("Email")).toBeVisible();
   expect(await kept(page)).not.toContain("Typed later");
 });
 
 test("a card: says that it may have been saved when the page loads before the answer", async ({ page }) => {
   const { form, input } = await halfTyped(page);
-  let saved = () => {};
-  const done = new Promise<void>((resolve) => (saved = resolve));
+  const saved = Promise.withResolvers<void>();
   await page.route(cardsApi, async (route) => {
     await route.fetch();
-    saved(); // The answer never arrives.
+    saved.resolve(); // The answer never arrives.
   });
   await input.press("Enter");
-  await done;
+  await saved.promise;
   await page.reload();
   await expect(input).toHaveValue("Half typed");
   await expect(form.getByRole("alert")).toContainText("may have been saved");
@@ -170,13 +168,12 @@ test("a card that may have been saved still says so after a second try was refus
 
 /** Sends the form, and leaves the board before the answer. */
 async function sendAndLeave(page: Page, input: Locator, refusal?: string) {
-  let answer = () => {};
-  const held = new Promise<void>((resolve) => (answer = resolve));
+  const held = Promise.withResolvers<void>();
   let requests = 0;
   await page.route(cardsApi, async (route) => {
     const response = await route.fetch();
     requests += 1;
-    await held;
+    await held.promise;
     const error = { code: "VALIDATION_FAILED", message: refusal, details: {} };
     await route.fulfill(refusal ? { status: 422, json: { error } } : { response });
   });
@@ -184,7 +181,7 @@ async function sendAndLeave(page: Page, input: Locator, refusal?: string) {
   await expect.poll(() => requests).toBe(1);
   await homeLink(page).click();
   await expect(home(page)).toBeVisible();
-  return { answer, requests: () => requests };
+  return { answer: held.resolve, requests: () => requests };
 }
 
 async function sendAndReturn(page: Page, input: Locator, refusal?: string) {
@@ -219,16 +216,15 @@ test("a card: cannot be sent twice by leaving the board and coming back", async 
 test("a card sent before a visit to another page keeps the form busy until the board shows it", async ({ page }) => {
   const { form, input } = await halfTyped(page);
   const { answer } = await sendAndReturn(page, input);
-  let load = () => {};
-  const held = new Promise<void>((resolve) => (load = resolve));
+  const load = Promise.withResolvers<void>();
   await page.route(pageData, async (route) => {
-    await held;
+    await load.promise;
     await route.continue();
   });
   answer();
   await expect(input).toHaveValue("");
   await expect(form.locator("[type=submit]")).toHaveAttribute("aria-disabled", "true");
-  load();
+  load.resolve();
   await expect(page.getByRole("listitem").filter({ hasText: "Half typed" })).toBeVisible();
   await expect(form.locator("[type=submit]")).toHaveAttribute("aria-disabled", "false");
 });
