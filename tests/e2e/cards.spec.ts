@@ -97,7 +97,14 @@ test("the warning about lost answers stays until a card is added", async ({ page
   await send("   ");
   await expect(alert).toHaveText(`“Buy milk” ${reload} Enter a title`);
 
+  // Anything that loads the board again will do.
   await page.unroute(boardData);
+  await page.getByRole("button", { name: "Star this board" }).click();
+  await expect(alert).toHaveText(
+    "“Buy milk” may have been saved. Check the board before you try again. Enter a title",
+  );
+  await expect(toDo.getByRole("listitem")).toHaveText(["Buy milk", "Buy milk"]);
+
   await page.route(cards, (route) => route.abort());
   await send("Call Bob");
   const check = "“Buy milk”, “Call Bob” may have been saved. Check the board before you try again.";
@@ -114,18 +121,19 @@ test("a list that goes away after a lost answer says so too, and a long title st
   await newBoard(page);
   const long = `https://example.test/${"x".repeat(120)}`;
   await page.route("**/api/v1/columns/*/cards", (route) => route.abort());
+  await page.route(/\/api\/v1\/boards\/[^/]+$/, (route) => route.abort());
   await addTo(page, "To Do").click();
   await titleIn(page, "To Do").fill(long);
   await titleIn(page, "To Do").press("Enter");
   const alert = region(page, "To Do").getByRole("alert");
-  await expect(alert).toContainText("may have been saved");
+  await expect(alert).toContainText("Reload the page");
   expect(await alert.evaluate((box) => box.scrollWidth - box.clientWidth)).toBe(0);
 
   const board = `/api/v1${new URL(page.url()).pathname}`;
   expect((await page.request.patch(board, { data: { closed: true } })).ok()).toBe(true);
   await titleIn(page, "To Do").fill("");
   await page.getByRole("button", { name: "Star this board" }).click();
-  await expect(formError(page)).toHaveText(/may have been saved.*You can no longer add cards to To Do/);
+  await expect(formError(page)).toHaveText(/may have been saved\. Check the board.*You can no longer add cards to To Do/);
 });
 
 test("a closed board has no way to add a card", async ({ page }) => {

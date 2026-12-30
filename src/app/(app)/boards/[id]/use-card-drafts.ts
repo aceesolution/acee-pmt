@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ApiClientError, GENERIC_ERROR } from "@/lib/api-client";
+import { GENERIC_ERROR } from "@/lib/api-client";
 import { actionFailure } from "@/lib/app-errors";
 import { useAction } from "../../use-action";
 import { MAYBE_SAVED, changeBoard, isUnanswered } from "./change-board";
@@ -71,6 +71,15 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     }
   }
 
+  // New lists mean that the board was loaded again, whatever the reason. After the loop, which writes whole drafts.
+  const [loaded, setLoaded] = useState(columns);
+  if (columns !== loaded) {
+    setLoaded(columns);
+    setDrafts((all) =>
+      Object.fromEntries(Object.entries(all).map(([id, draft]) => [id, { ...draft, stale: false }])),
+    );
+  }
+
   /** Does nothing once the form is closed. */
   function update(id: string, change: (draft: CardDraft) => Partial<CardDraft>) {
     setDrafts((all) => (all[id] ? { ...all, [id]: { ...all[id], ...change(all[id]) } } : all));
@@ -89,12 +98,11 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
           const failure = actionFailure(err);
           const message = failure.kind === "message" ? failure.message : null;
           const unanswered = isUnanswered(err);
-          // `run` loads the board again after a conflict.
-          const loads = err instanceof ApiClientError && err.code === "CONFLICT";
           update(id, ({ unsure, stale }) => ({
             error: message,
             sending: false,
-            stale: !loads && (stale || unanswered),
+            // With any other message, `run` loads the board again.
+            stale: stale || (unanswered && message === GENERIC_ERROR),
             unsure: unanswered && !unsure.includes(title) ? [...unsure, title] : unsure,
           }));
           throw err;
@@ -102,7 +110,6 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
         // The next title may already be there.
         update(id, (draft) => ({
           unsure: [],
-          stale: false,
           sending: false,
           title: draft.title.trim() === title ? "" : draft.title,
         }));
