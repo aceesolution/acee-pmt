@@ -1,5 +1,6 @@
 // Not a client file: a server page cannot add to a class name that comes from one.
 import { useId } from "react";
+import { OfflineNotice } from "./offline-notice";
 
 const focusRing = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink";
 const controlBase = `inline-flex items-center justify-center gap-2 rounded-lg font-semibold disabled:cursor-default disabled:opacity-60 aria-disabled:cursor-default aria-disabled:opacity-60 ${focusRing}`;
@@ -60,17 +61,20 @@ function Backdrop() {
 
 export function AuthCard({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    // Placed from the top, not centred, so an error message does not move what is above it.
-    <main className="relative isolate flex min-h-dvh items-start justify-center px-4 pbs-[clamp(1.5rem,11dvh,7rem)] pbe-8">
-      <Backdrop />
-      <div className="w-full max-w-sm space-y-6 rounded-2xl border border-line border-bs-4 border-bs-accent bg-card p-6 shadow-xl shadow-ink/10 motion-safe:animate-rise sm:p-8">
-        <div className="space-y-4">
-          <Wordmark />
-          <h1 className="text-2xl/tight font-bold tracking-tight wrap-break-word">{title}</h1>
+    <>
+      <OfflineNotice />
+      {/* Placed from the top, not centred, so an error message does not move what is above it. */}
+      <main className="relative isolate flex min-h-dvh items-start justify-center px-4 pbs-[clamp(1.5rem,11dvh,7rem)] pbe-8">
+        <Backdrop />
+        <div className="w-full max-w-sm space-y-6 rounded-2xl border border-line border-bs-4 border-bs-accent bg-card p-6 shadow-xl shadow-ink/10 motion-safe:animate-rise sm:p-8">
+          <div className="space-y-4">
+            <Wordmark />
+            <h1 className="text-2xl/tight font-bold tracking-tight wrap-break-word">{title}</h1>
+          </div>
+          {children}
         </div>
-        {children}
-      </div>
-    </main>
+      </main>
+    </>
   );
 }
 
