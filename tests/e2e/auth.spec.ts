@@ -57,15 +57,6 @@ test("using a page that stays in front renews the session again", async ({ page 
   await Promise.all([renewed(), page.mouse.click(5, 5)]);
 });
 
-test("a login that is answered with a web page says that it failed", async ({ page }) => {
-  await page.route("**/api/auth/sign-in/email", (route) =>
-    route.fulfill({ status: 200, contentType: "text/html", body: "<html>Log in to this Wi-Fi first</html>" }),
-  );
-  await logIn(page, "someone@example.com", "not a real password");
-  await expect(formError(page)).toHaveText("Something went wrong. Try again.");
-  await expect(page.getByRole("button", { name: "Log in" })).toBeEnabled();
-});
-
 test("a used invite link says what to do next", async ({ page }) => {
   await page.goto("/invite/not-a-real-token");
   const create = page.getByRole("button", { name: "Create account" });

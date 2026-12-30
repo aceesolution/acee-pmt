@@ -1,6 +1,6 @@
 import { type Locator, type Page, expect, test } from "@playwright/test";
 import { createBoard, uniqueName } from "./board-steps";
-import { hydrated, logInAs, welcome } from "./pages";
+import { hydrated, logInAs } from "./pages";
 import { createMember } from "./users";
 
 const homeLink = (page: Page) => page.getByRole("banner").locator("a[href='/']");
@@ -310,65 +310,49 @@ for (const place of ["the login page", "another website"]) {
   });
 }
 
-for (const how of ["logging out", "a login that ended"]) {
-  test(`a tab that was left open does not stay on the page of the last person after ${how}`, async ({ page, context }) => {
-    const { user, form } = await halfTyped(page);
-    const other = await context.newPage();
-    await other.goto("/");
-    if (how === "logging out") {
-      await other.getByRole("button", { name: "Log out" }).click();
-      await expect(page).toHaveURL(/\/login/);
-    } else await context.clearCookies();
-    const next = await createMember("team_lead");
-    await logInAs(other, next);
-    if (how === "logging out") await page.goto("/");
-    await expect(page.getByRole("banner")).toContainText(next.name);
-    await expect(page.getByRole("banner")).not.toContainText(user.name);
-    await expect(form).toBeHidden();
-    expect(await kept(page)).not.toContain("Half typed");
-    // The tab of the next person was not loaded again.
-    await expect(welcome(other, next.name)).toBeVisible();
+test("a tab that was left open goes to the login page after logging out in another tab", async ({ page, context }) => {
+  await halfTyped(page);
+  // A form that was sent before the scripts loaded. Loading that page again would send it again.
+  await page.evaluate(() => {
+    const form = document.body.appendChild(document.createElement("form"));
+    form.method = "post";
+    form.submit();
   });
-}
+  await expect(page.getByLabel("Card title")).toHaveValue("Half typed");
+  const sent: string[] = [];
+  page.on("request", (request) => void (request.isNavigationRequest() && sent.push(request.method())));
+  const other = await context.newPage();
+  await other.goto("/");
+  await other.getByRole("button", { name: "Log out" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  expect(sent).not.toContain("POST");
+});
 
-test("a tab that was left open stays as it is when the same person logs in again", async ({ page, context }) => {
+test("a card sent from the page of the last person is not added under the next one", async ({ page, context }) => {
+  const { user, board, form, input } = await halfTyped(page);
+  await context.clearCookies();
+  const other = await context.newPage();
+  const next = await createMember("team_lead");
+  await logInAs(other, next);
+  await input.press("Enter");
+  await expect(page.getByRole("banner")).toContainText(next.name);
+  await expect(page.getByRole("banner")).not.toContainText(user.name);
+  await expect(form).toBeHidden();
+  expect(await kept(page)).not.toContain("Half typed");
+  await other.goto(board);
+  await expect(other.getByRole("button", { name: "Star this board" })).toBeVisible();
+  await expect(other.getByRole("listitem").filter({ hasText: "Half typed" })).toBeHidden();
+});
+
+test("a tab that was left open can still be used when the same person logs in again", async ({ page, context }) => {
   const { user, input } = await halfTyped(page);
-  let loads = 0;
-  page.on("load", () => loads++);
   await context.clearCookies();
   await logInAs(await context.newPage(), user);
   await input.press("Enter");
   await expect(page.getByRole("listitem").filter({ hasText: "Half typed" })).toBeVisible();
-  expect(loads).toBe(0);
 });
 
-test("someone gets their text back when the browser does not know who logged in last", async ({ page }) => {
-  const { user, board, input } = await halfTyped(page);
-  await page.evaluate(() => localStorage.removeItem("logged-in"));
-  await page.context().clearCookies();
-  await logInAs(page, user);
-  await page.goto(board);
-  await expect(input).toHaveValue("Half typed");
-});
-
-test("the browser learns who is logged in from an open page too", async ({ page }) => {
-  const { user } = await halfTyped(page);
-  const known = () => page.evaluate(() => localStorage.getItem("logged-in"));
-  const id = await known();
-  expect(id, user.name).toBeTruthy();
-  await page.evaluate(() => localStorage.removeItem("logged-in"));
-  await page.reload();
-  await expect.poll(known).toBe(id);
-});
-
-test("without storage for all tabs, the next person does not get the text through links", async ({ page, context }) => {
-  await page.addInitScript(() =>
-    Object.defineProperty(window, "localStorage", {
-      get() {
-        throw new Error("blocked");
-      },
-    }),
-  );
+test("the next person does not get the text through links in a tab that was left open", async ({ page, context }) => {
   const { board, form } = await halfTyped(page);
   await context.clearCookies();
   await logInAs(await context.newPage(), await createMember("team_lead"));

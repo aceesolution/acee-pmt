@@ -5,9 +5,9 @@ import { useParams, useRouter } from "next/navigation";
 import { useState } from "react";
 import { AuthCard, ErrorText, Field, SubmitButton, linkClass } from "@/components/ui";
 import { api } from "@/lib/api-client";
-import { inviteFailure } from "@/lib/auth-messages";
+import { authClient } from "@/lib/auth-client";
+import { authError, inviteFailure } from "@/lib/auth-messages";
 import { MIN_PASSWORD_LENGTH, passwordProblem } from "@/lib/password-policy";
-import { signIn } from "@/lib/sign-in";
 
 type FieldError = { field: "name" | "password" | "confirm"; message: string };
 
@@ -48,7 +48,7 @@ export default function AcceptInvitePage() {
       return;
     }
     // The account exists now and the link is used up, so a failed sign-in goes to the login page.
-    if (await signIn(email, password)) {
+    if (await authError(authClient.signIn.email({ email, password }))) {
       router.push("/login?created=1");
       return;
     }

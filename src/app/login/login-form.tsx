@@ -4,8 +4,8 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { AuthCard, ErrorText, Field, SubmitButton, linkClass } from "@/components/ui";
-import { loginError, loginNotice } from "@/lib/auth-messages";
-import { signIn } from "@/lib/sign-in";
+import { authClient } from "@/lib/auth-client";
+import { authError, loginError, loginNotice } from "@/lib/auth-messages";
 
 export function LoginForm() {
   const router = useRouter();
@@ -18,7 +18,9 @@ export function LoginForm() {
     setPending(true);
     setError(null);
     const form = new FormData(event.currentTarget);
-    const failed = await signIn(String(form.get("email")), String(form.get("password")));
+    const failed = await authError(
+      authClient.signIn.email({ email: String(form.get("email")), password: String(form.get("password")) }),
+    );
     if (failed) {
       setPending(false);
       setError(loginError(failed));
