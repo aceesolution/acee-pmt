@@ -122,6 +122,53 @@ test("a card that cannot be read leaves the board as it was, and can be tried ag
   await expect(draft).toHaveValue("Half typed");
 });
 
+/** Opens a card over its board, with no copy of the board left, so that going back has to load it. */
+async function openWithSlowBoard(page: Page) {
+  const { board } = await boardWithCard(page, "Slow");
+  await query("alter table projects rename to projects_away");
+  try {
+    await cardLink(page, "Slow").click();
+    await expect(popUp(page).getByRole("heading", { name: "This card did not open" })).toBeVisible();
+  } finally {
+    await query("alter table projects_away rename to projects");
+  }
+  await popUp(page).getByRole("button", { name: "Try again" }).click();
+  await expect(popUp(page).getByRole("heading", { name: "Slow" })).toBeVisible();
+  let load = () => {};
+  const held = new Promise<void>((resolve) => (load = resolve));
+  await page.route(`${board}?*`, async (route) => {
+    await held;
+    await route.continue().catch(() => {});
+  });
+  return { board, load };
+}
+
+test("Escape after the browser's Back does not leave the board as well", async ({ page }) => {
+  const { board, load } = await openWithSlowBoard(page);
+  await page.evaluate(() => history.back());
+  await expect(page).toHaveURL(board);
+  await expect(popUp(page)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(500);
+  load();
+  await expect(popUp(page)).toHaveCount(0);
+  await expect(page).toHaveURL(board);
+});
+
+test("a card can still be closed after going forward to it while the board loads", async ({ page }) => {
+  const { board, load } = await openWithSlowBoard(page);
+  const close = popUp(page).getByRole("button", { name: "Close" });
+  await close.click();
+  await expect(page).toHaveURL(board);
+  await page.evaluate(() => history.forward());
+  await expect(page).toHaveURL(/\/cards\//);
+  load();
+  await expect(popUp(page).getByRole("heading", { name: "Slow" })).toBeVisible();
+  await close.click();
+  await expect(popUp(page)).toHaveCount(0);
+  await expect(page).toHaveURL(board);
+});
+
 test("a wrong card address says so", async ({ page }) => {
   const { card, board } = await boardWithCard(page, "Mine only");
   await page.goto("/");
