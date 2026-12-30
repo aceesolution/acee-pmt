@@ -161,7 +161,7 @@ test("leaving a card while it is being saved stays on the board, which tells how
   await saveAndLeave("Too late");
   const theirs = { version: card.version + 1, title: "Theirs" };
   expect((await page.request.patch(`/api/v1/cards/${card.id}`, { data: theirs })).ok()).toBe(true);
-  // Behind another open card it waits, and saving that one does not remove it.
+  // It waits behind another open card.
   await cardLink(page, "After").click();
   await expect(popUp(page)).toBeVisible();
   answer();
