@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { ColourPicker } from "@/components/colour-picker";
 import { ErrorText, Field, buttonClass, panelClass, secondaryButtonClass } from "@/components/ui";
 import { api } from "@/lib/api-client";
 import type { BoardBackground } from "@/lib/board-backgrounds";
+import { forgetTyped, useTyped } from "@/lib/typed";
 import { useAction } from "../../use-action";
-import { useUnsaved } from "./use-unsaved";
 
 type Settings = { name: string; background: BoardBackground };
 type Board = Settings & { id: string; closed: boolean; starred: boolean };
@@ -14,8 +14,9 @@ type Board = Settings & { id: string; closed: boolean; starred: boolean };
 /** The star is for everyone. `canManage` adds the settings, or on a closed board only reopening. */
 export function BoardMenu({ board, canManage }: { board: Board; canManage: boolean }) {
   const { run, pending, error, clearError } = useAction();
+  const kept = `board-settings:${board.id}`;
   /** `from` is what the form opened with: the board itself can change while the form is open. */
-  const [draft, setDraft] = useState<(Settings & { from: Settings }) | null>(null);
+  const [draft, setDraft] = useTyped<(Settings & { from: Settings }) | null>(kept, null);
   const manageButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
 
@@ -32,7 +33,10 @@ export function BoardMenu({ board, canManage }: { board: Board; canManage: boole
   function update(changes: object, success: string) {
     refocus.current = true;
     void run(
-      () => api(`/boards/${board.id}`, { method: "PATCH", body: changes }),
+      async () => {
+        await api(`/boards/${board.id}`, { method: "PATCH", body: changes });
+        forgetTyped(kept);
+      },
       success,
       () => setDraft(null),
     );
@@ -47,8 +51,6 @@ export function BoardMenu({ board, canManage }: { board: Board; canManage: boole
       ...(draft.background !== draft.from.background && { background: draft.background }),
     };
   }
-
-  useUnsaved(Object.keys(draftChanges()).length > 0);
 
   function dismiss() {
     clearError();

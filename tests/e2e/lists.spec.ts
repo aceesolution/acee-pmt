@@ -297,9 +297,7 @@ test("making a list the Done list keeps what was typed when saving it fails", as
   await page.unroute("**/api/v1/columns/*/make-done");
 
   // Only the Done list changes. The new name is still unsaved, and the form stays to show that.
-  await hydrated(settingsOf(page, "Review"));
-  await settingsOf(page, "Review").click();
-  await name.fill("Shipped");
+  await expect(name).toHaveValue("Shipped");
   await page.getByRole("button", { name: "Make this the Done list" }).press("Enter");
   await expect(region(page, "Review").getByText("Done list", { exact: true })).toBeVisible();
   await expect(name).toHaveValue("Shipped");

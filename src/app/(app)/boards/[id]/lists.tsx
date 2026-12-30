@@ -3,18 +3,18 @@
 import { useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
 import { focusIsLost, isEscape } from "@/lib/focus";
+import { useTyped } from "@/lib/typed";
 import { useAction } from "../../use-action";
 import { changeBoard } from "./change-board";
 import { type Card, type Column, List } from "./list";
 import { useCardDrafts } from "./use-card-drafts";
-import { useUnsaved } from "./use-unsaved";
 
 type Props = { boardId: string; columns: Column[]; cards: Card[]; canManage: boolean; canAdd: boolean };
 
 export function Lists({ boardId, columns, cards, canManage, canAdd }: Props) {
   const settings = useAction();
   // The list whose settings are open. Kept here with the error, because the list itself can go away.
-  const [editing, setEditing] = useState<string | null>(null);
+  const [editing, setEditing] = useTyped<string | null>(`list-settings:${boardId}:open`, null);
   const [timesLost, setTimesLost] = useState(0);
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -122,15 +122,14 @@ type AddListProps = { boardId: string; count: number; canManage: boolean };
 
 function AddList({ boardId, count, canManage }: AddListProps) {
   const { run, pending, error, clearError } = useAction();
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState("");
+  const [open, setOpen] = useTyped(`list:${boardId}:open`, false);
+  const [name, setName] = useTyped(`list:${boardId}:name`, "");
   const form = useRef<HTMLFormElement>(null);
   const openButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
 
   // The board was closed, or the right to manage it was taken away. The error stays, to say why.
   if (open && !canManage) setOpen(false);
-  useUnsaved(open && name.trim() !== "");
   useClearOnReturn(canManage, clearError);
 
   // A new list pushes the form to the right, maybe off the screen.

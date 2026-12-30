@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { actionFailure } from "@/lib/app-errors";
+import { useTyped } from "@/lib/typed";
 import { useAction } from "../../use-action";
 import { changeBoard } from "./change-board";
-import { useUnsaved } from "./use-unsaved";
 
 /** The open form of one list. It keeps its own error, because it also keeps the title that failed. */
 export type CardDraft = {
@@ -26,7 +26,7 @@ function without(drafts: Drafts, id: string): Drafts {
  */
 export function useCardDrafts(boardId: string, columns: { id: string; name: string }[], canAdd: boolean) {
   const { run, pending } = useAction();
-  const [drafts, setDrafts] = useState<Drafts>({});
+  const [drafts, setDrafts] = useTyped<Drafts>(`cards:${boardId}`, {});
   const [sentTo, setSentTo] = useState<string | null>(null);
   const [timesLost, setTimesLost] = useState(0);
   const sendingTo = pending ? sentTo : null;
@@ -48,8 +48,6 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
       setDrafts((all) => ({ ...all, [id]: { ...draft, gone, error } }));
     }
   }
-
-  useUnsaved(Object.values(drafts).some((draft) => draft.title.trim()));
 
   /** Does nothing once the form is closed. */
   function update(id: string, change: (draft: CardDraft) => Partial<CardDraft>) {

@@ -1,8 +1,9 @@
 import { useState } from "react";
+import { useTyped } from "@/lib/typed";
 
-/** What is typed in a field. Until that is a change, the field follows someone else's change to `saved`. */
-export function useDraft(saved: string, plain: (text: string) => string) {
-  const [draft, setDraft] = useState<string | null>(null);
+/** What is typed in a field, kept under `key`. Until that is a change, the field follows someone else's change to `saved`. */
+export function useDraft(key: string, saved: string, plain: (text: string) => string) {
+  const [draft, setDraft] = useTyped<string | null>(key, null);
   const [before, setBefore] = useState(saved);
   if (saved !== before) {
     setBefore(saved);
