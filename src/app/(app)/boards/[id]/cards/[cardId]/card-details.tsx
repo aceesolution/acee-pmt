@@ -53,10 +53,7 @@ function CardForm({ view, action, onSaved }: Props) {
   const { run, pending, error } = action;
   const [title, setTitle, titleChanged] = useDraft(card.title, (text) => text.trim());
   const savedProject = card.projectId ?? "";
-  const [chosen, setProjectId] = useDraft(savedProject, (id) => id);
-  // The chosen project may have been archived since, and cannot be chosen any more.
-  const projectId = projects.some((project) => project.id === chosen) ? chosen : chosen && savedProject;
-  const projectChanged = projectId !== savedProject;
+  const [projectId, setProjectId, projectChanged] = useDraft(savedProject, (id) => id);
   const changed = titleChanged || projectChanged;
   // The version the changes here were made to. Another action can load a newer one under them, and the server
   // has to refuse them then. Null once it did: they may replace what is loaded after that.
@@ -118,6 +115,10 @@ function CardForm({ view, action, onSaved }: Props) {
         }}
       >
         <option value="">No project</option>
+        {/* Archived since it was chosen here. It stays, so that the server can say why it was not saved. */}
+        {projectId && !projects.some((project) => project.id === projectId) && (
+          <option value={projectId}>Archived project</option>
+        )}
         {projects.map((project) => (
           <option key={project.id} value={project.id}>
             {project.label}

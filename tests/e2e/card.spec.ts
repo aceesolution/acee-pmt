@@ -205,7 +205,7 @@ test("a change that arrives while typing is not overwritten without a word", asy
   await expect(cardLink(page, "Mine")).toBeVisible();
 });
 
-test("a project that was archived while the card was open is no longer chosen", async ({ page, browser }) => {
+test("a project that was archived while the card was open stays chosen, but is refused", async ({ page, browser }) => {
   const { card } = await boardWithCard(page, "Before");
   const admin = await browser.newPage();
   const project = await newProject(admin);
@@ -216,8 +216,16 @@ test("a project that was archived while the card was open is no longer chosen", 
 
   await popUp(page).getByRole("button", { name: "Save" }).click();
   await expect(popUp(page).getByRole("alert")).toContainText("Someone else changed this card");
-  await expect(popUp(page).getByLabel("Project").locator("option:checked")).toHaveText("No project");
-  await popUp(page).getByRole("button", { name: "Save" }).click();
+  const save = popUp(page).getByRole("button", { name: "Save" });
+  await expect(save).toHaveAttribute("aria-disabled", "false");
+  const chosen = popUp(page).getByLabel("Project").locator("option:checked");
+  await expect(chosen).toHaveText("Archived project");
+  await save.click();
+  await expect(popUp(page).getByRole("alert")).toContainText("Choose a project that is not archived");
+  await expect(save).toHaveAttribute("aria-disabled", "false");
+  await popUp(page).getByLabel("Project").selectOption("No project");
+  await expect(chosen).toHaveText("No project");
+  await save.click();
   await expect(popUp(page)).toHaveCount(0);
 });
 
