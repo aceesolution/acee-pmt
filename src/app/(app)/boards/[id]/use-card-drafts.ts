@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { actionFailure } from "@/lib/app-errors";
 import { useAction } from "../../use-action";
 import { changeBoard } from "./change-board";
@@ -47,6 +47,20 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
       setDrafts((all) => ({ ...all, [id]: { ...draft, gone, error } }));
     }
   }
+
+  // A link loads a whole new page when the app was just updated, and that would throw away what was typed.
+  const typed = Object.values(drafts).some((draft) => draft.title.trim());
+  useEffect(() => {
+    if (!typed) return;
+    const ask = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      // Runs when the answer was to stay. Next.js still waits for the page to go away then, and shows no
+      // change any more. It starts again on the event of a page that comes back.
+      setTimeout(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+    };
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [typed]);
 
   /** Does nothing once the form is closed. */
   function update(id: string, change: (draft: CardDraft) => Partial<CardDraft>) {

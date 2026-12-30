@@ -185,6 +185,42 @@ test("the pop-up itself says that you are offline", async ({ page, context }) =>
   await expect(popUp(page).getByRole("heading", { name: "Slow" })).toBeVisible();
 });
 
+test("a card that would replace the whole page asks first while another card is half typed", async ({ page }) => {
+  const { board } = await boardWithCard(page, "Open me");
+  await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
+  const form = page.getByRole("form", { name: "Add a card to Review" });
+  await form.getByLabel("Card title").fill("Half typed");
+  // What a proxy answers while the app restarts.
+  await page.route("**/cards/*", (route) => route.fulfill({ status: 502, contentType: "text/html", body: "Bad gateway" }));
+  for (const time of ["first", "second"]) {
+    const asked = page.waitForEvent("dialog");
+    await cardLink(page, "Open me").click();
+    const question = await asked;
+    expect(question.type(), time).toBe("beforeunload");
+    await question.dismiss();
+    await expect(page).toHaveURL(board);
+  }
+  await expect(form.getByLabel("Card title")).toHaveValue("Half typed");
+  await page.unroute("**/cards/*");
+  await form.getByRole("button", { name: "Add card" }).click();
+  await expect(cardLink(page, "Half typed")).toBeVisible();
+  await cardLink(page, "Open me").click();
+  await expect(popUp(page).getByRole("heading", { name: "Open me" })).toBeVisible();
+});
+
+test("leaving the page all the same loads the card, in spite of a half-typed one", async ({ page }) => {
+  const { cardUrl } = await boardWithCard(page, "Open me");
+  await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
+  await page.getByRole("form", { name: "Add a card to Review" }).getByLabel("Card title").fill("Half typed");
+  await page.route("**/cards/*", (route) =>
+    route.request().isNavigationRequest() ? route.continue() : route.fulfill({ status: 502, body: "Bad gateway" }),
+  );
+  page.once("dialog", (question) => question.accept());
+  await cardLink(page, "Open me").click();
+  await expect(page.getByRole("heading", { level: 1, name: "Open me" })).toBeVisible();
+  await expect(page).toHaveURL(cardUrl);
+});
+
 test("a wrong card address says so", async ({ page }) => {
   const { card, board } = await boardWithCard(page, "Mine only");
   await page.goto("/");
