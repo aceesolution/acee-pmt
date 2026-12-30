@@ -1,6 +1,9 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import { ErrorText, Field, SelectField, buttonClass } from "@/components/ui";
+import { errorMessage } from "@/lib/api-client";
+import { useAnnounce } from "../../../../announcer";
 import { useAction } from "../../../../use-action";
 import { changeBoard } from "../../change-board";
 import { useDraft } from "../../use-draft";
@@ -49,7 +52,20 @@ function CardForm({ view, action, onSaved }: Props) {
   const { board, card, projects } = view;
   const { run, pending, error } = action;
   const [title, setTitle, titleChanged] = useDraft(card.title, (text) => text.trim());
-  const [projectId, setProjectId, projectChanged] = useDraft(card.projectId ?? "", (id) => id);
+  const savedProject = card.projectId ?? "";
+  const [chosen, setProjectId] = useDraft(savedProject, (id) => id);
+  // The chosen project may have been archived since, and cannot be chosen any more.
+  const projectId = projects.some((project) => project.id === chosen) ? chosen : chosen && savedProject;
+  const projectChanged = projectId !== savedProject;
+  const announce = useAnnounce();
+  const gone = useRef(false);
+
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+    };
+  }, []);
 
   async function save() {
     // Only what was changed here, so that someone else's change to the other field stays.
@@ -58,7 +74,12 @@ function CardForm({ view, action, onSaved }: Props) {
       ...(titleChanged && { title }),
       ...(projectChanged && { projectId: projectId || null }),
     };
-    await changeBoard(board.id, `/cards/${card.id}`, { method: "PATCH", body });
+    try {
+      await changeBoard(board.id, `/cards/${card.id}`, { method: "PATCH", body });
+    } catch (err) {
+      if (gone.current) announce(`“${card.title}”: ${errorMessage(err)}`, true);
+      throw err;
+    }
   }
 
   return (

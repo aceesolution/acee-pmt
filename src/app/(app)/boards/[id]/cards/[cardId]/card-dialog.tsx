@@ -18,7 +18,12 @@ export function CardDialog({ view }: { view: CardView }) {
   useLayoutEffect(() => {
     const dialog = ref.current;
     dialog?.showModal();
-    return () => dialog?.close();
+    closing.current = false;
+    return () => {
+      // Gone already, with the browser's own Back: a save that ends later must not go back again.
+      closing.current = true;
+      dialog?.close();
+    };
   }, []);
 
   function close() {

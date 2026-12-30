@@ -23,6 +23,16 @@ async function boardWithCard(page: Page, title: string) {
   return { board, card, cardUrl: `${board}/cards/${card.id}` };
 }
 
+/** A project for the client ABC. `admin` is logged in for it. */
+async function newProject(admin: Page) {
+  await logInAs(admin, ADMIN);
+  const { teams } = await (await admin.request.get("/api/v1/teams")).json();
+  const data = { name: `Shop ${randomUUID().slice(0, 8)}`, clientName: "ABC", teamId: teams[0].id };
+  const answer = await admin.request.post("/api/v1/projects", { data });
+  expect(answer.ok()).toBe(true);
+  return (await answer.json()).project as { id: string; name: string };
+}
+
 test("a card opens over its board, and closing it goes back to the same place", async ({ page }) => {
   const { board, cardUrl } = await boardWithCard(page, "Fix the login");
   await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
@@ -68,12 +78,7 @@ test("the address of a card opens it as a page, with a way to its board", async 
 
 test("the title and the project of a card can be changed", async ({ page, browser }) => {
   const { board, card, cardUrl } = await boardWithCard(page, "Old title");
-  const admin = await browser.newPage();
-  await logInAs(admin, ADMIN);
-  const { teams } = await (await admin.request.get("/api/v1/teams")).json();
-  const project = `Shop ${randomUUID().slice(0, 8)}`;
-  const data = { name: project, clientName: "ABC", teamId: teams[0].id };
-  expect((await admin.request.post("/api/v1/projects", { data })).ok()).toBe(true);
+  const { name: project } = await newProject(await browser.newPage());
 
   await cardLink(page, "Old title").click();
   const title = popUp(page).getByLabel("Card title");
@@ -126,6 +131,53 @@ test("a save whose answer gets lost keeps the card open and says it may have bee
   await expect(popUp(page).getByRole("alert")).toContainText("This may have been saved");
   await expect(popUp(page).getByRole("heading", { name: "After" })).toBeVisible();
   await expect(title).toHaveValue("After");
+});
+
+test("leaving a card while it is being saved stays on the board, which tells how it ended", async ({ page }) => {
+  const { board, card } = await boardWithCard(page, "Before");
+  let answer = () => {};
+  await page.route("**/api/v1/cards/*", async (route) => {
+    await new Promise<void>((resolve) => (answer = resolve));
+    await route.continue();
+  });
+  const saveAndLeave = async (title: string) => {
+    await page.getByRole("listitem").getByRole("link").click();
+    await popUp(page).getByLabel("Card title").fill(title);
+    const sent = page.waitForRequest("**/api/v1/cards/*");
+    await popUp(page).getByLabel("Card title").press("Enter");
+    await sent;
+    await page.goBack();
+    await expect(popUp(page)).toHaveCount(0);
+  };
+
+  await saveAndLeave("After");
+  answer();
+  await expect(cardLink(page, "After")).toBeVisible();
+  // Long enough for a second step back.
+  await page.waitForTimeout(500);
+  await expect(page).toHaveURL(board);
+
+  await saveAndLeave("Too late");
+  const theirs = { version: card.version + 1, title: "Theirs" };
+  expect((await page.request.patch(`/api/v1/cards/${card.id}`, { data: theirs })).ok()).toBe(true);
+  answer();
+  await expect(statusMessage(page, "“After”: Someone else changed this card")).toBeVisible();
+});
+
+test("a project that was archived while the card was open is no longer chosen", async ({ page, browser }) => {
+  const { card } = await boardWithCard(page, "Before");
+  const admin = await browser.newPage();
+  const project = await newProject(admin);
+  await cardLink(page, "Before").click();
+  await popUp(page).getByLabel("Project").selectOption(project.id);
+  const changes = [[`projects/${project.id}`, { archived: true }], [`cards/${card.id}`, { version: card.version, title: "Theirs" }]];
+  for (const [path, data] of changes) expect((await admin.request.patch(`/api/v1/${path}`, { data })).ok()).toBe(true);
+
+  await popUp(page).getByRole("button", { name: "Save" }).click();
+  await expect(popUp(page).getByRole("alert")).toContainText("Someone else changed this card");
+  await expect(popUp(page).getByLabel("Project").locator("option:checked")).toHaveText("No project");
+  await popUp(page).getByRole("button", { name: "Save" }).click();
+  await expect(popUp(page)).toHaveCount(0);
 });
 
 test("the front desk, and anyone on a closed board, can read a card but not change it", async ({ page, browser }) => {
