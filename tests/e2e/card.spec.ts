@@ -169,6 +169,22 @@ test("a card can still be closed after going forward to it while the board loads
   await expect(page).toHaveURL(board);
 });
 
+test("the pop-up itself says that you are offline", async ({ page, context }) => {
+  await boardWithCard(page, "Slow");
+  await query("alter table projects rename to projects_away");
+  try {
+    await cardLink(page, "Slow").click();
+    await expect(popUp(page).getByRole("heading", { name: "This card did not open" })).toBeVisible();
+  } finally {
+    await query("alter table projects_away rename to projects");
+  }
+  await context.setOffline(true);
+  await popUp(page).getByRole("button", { name: "Try again" }).click();
+  await expect(popUp(page).getByRole("status")).toContainText("You are offline");
+  await context.setOffline(false);
+  await expect(popUp(page).getByRole("heading", { name: "Slow" })).toBeVisible();
+});
+
 test("a wrong card address says so", async ({ page }) => {
   const { card, board } = await boardWithCard(page, "Mine only");
   await page.goto("/");

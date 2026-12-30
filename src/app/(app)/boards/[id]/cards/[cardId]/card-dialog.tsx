@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useId, useLayoutEffect, useRef } from "react";
+import { OfflineNotice } from "@/components/offline-notice";
 import { secondaryButtonClass } from "@/components/ui";
 import { CardDetails } from "./card-details";
 import type { CardView } from "./load-card";
@@ -62,6 +63,8 @@ export function BoardPopUp({ title, children }: { title: string; children: React
       }}
       className="m-auto w-[min(100%_-_2rem,36rem)] overflow-y-auto overscroll-contain rounded-2xl border border-line border-bs-4 border-bs-accent bg-card p-5 text-ink shadow-xl shadow-ink/20 transition-opacity duration-200 backdrop:bg-ink/40 starting:opacity-0"
     >
+      {/* The one on the page is out of reach behind this. */}
+      <OfflineNotice />
       <div className="space-y-4">
         <div className="flex items-start justify-between gap-3">
           <h2 id={titleId} className="min-w-0 text-xl/tight font-bold wrap-anywhere">
