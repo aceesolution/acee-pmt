@@ -63,6 +63,8 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
   function send({ id, name }: { id: string; name: string }, onAdded: () => void) {
     if (pending) return;
     const { title } = drafts[id];
+    // After a visit to another page, the next card can be on its way before this answer.
+    const answered = ({ sent }: CardDraft) => ({ sent: sent === title ? null : sent });
     setSentTo(id);
     update(id, () => ({ error: null, sent: title }));
     void run(
@@ -72,11 +74,11 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
         } catch (err) {
           const failure = actionFailure(err);
           if (failure.kind === "message") update(id, () => ({ error: failure.message }));
-          if (!isUnanswered(err)) update(id, () => ({ sent: null }));
+          if (!isUnanswered(err)) update(id, answered);
           throw err;
         }
         // The next title may already be there.
-        update(id, (draft) => ({ sent: null, ...(draft.title === title && { title: "" }) }));
+        update(id, (draft) => ({ ...answered(draft), ...(draft.title === title && { title: "" }) }));
       },
       `Card ${title.trim()} added to ${name}`,
       onAdded,

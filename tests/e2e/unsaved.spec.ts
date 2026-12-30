@@ -1,4 +1,4 @@
-import { type Page, expect, test } from "@playwright/test";
+import { type Locator, type Page, type Route, expect, test } from "@playwright/test";
 import { createBoard, uniqueName } from "./board-steps";
 import { hydrated, logInAs } from "./pages";
 import { createMember } from "./users";
@@ -241,5 +241,49 @@ for (const how of ["logging out", "a login that ended"]) {
     await hydrated(page.getByRole("button", { name: "Star this board" }));
     await expect(form).toBeHidden();
     expect(await kept(page)).not.toContain("Half typed");
+  });
+}
+
+/** Sends the form, leaves the board before the answer, and comes back. */
+async function sendAndReturn(page: Page, input: Locator, answerWith: (route: Route) => Promise<void>) {
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  let requests = 0;
+  await page.route(/\/api\/v1\/.*(cards|columns)$/, async (route) => {
+    requests += 1;
+    if (requests > 1) return; // The next one is never answered.
+    await held;
+    await answerWith(route);
+  });
+  await input.press("Enter");
+  await homeLink(page).click();
+  await expect(home(page)).toBeVisible();
+  await page.goBack();
+  await expect(input).toHaveValue("Half typed");
+  return answer;
+}
+
+for (const kind of forms) {
+  test(`${kind.open}: a late answer leaves the warning about the next one alone`, async ({ page }) => {
+    const { form, input } = await halfTyped(page, kind);
+    const answer = await sendAndReturn(page, input, (route) => route.continue());
+    await input.fill("Another one");
+    const sent = page.waitForRequest(/\/api\/v1\/.*(cards|columns)$/);
+    await input.press("Enter");
+    await sent;
+    const refreshed = page.waitForRequest(pageData);
+    answer();
+    await refreshed;
+    await page.reload();
+    await expect(input).toHaveValue("Another one");
+    await expect(form.getByRole("alert")).toContainText("may have been saved");
+  });
+
+  test(`${kind.open}: a late refusal says why on the board that is open again`, async ({ page }) => {
+    const { form, input } = await halfTyped(page, kind);
+    const error = { code: "VALIDATION_FAILED", message: "Refused for a test", details: {} };
+    const answer = await sendAndReturn(page, input, (route) => route.fulfill({ status: 422, json: { error } }));
+    answer();
+    await expect(form.getByRole("alert")).toHaveText("Refused for a test");
   });
 }

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ErrorText, Field, buttonClass, secondaryButtonClass } from "@/components/ui";
+import { actionFailure } from "@/lib/app-errors";
 import { focusIsLost, isEscape } from "@/lib/focus";
 import { useTyped } from "@/lib/typed";
 import { useAction } from "../../use-action";
@@ -118,10 +119,15 @@ function Refused({ error, title, onDismiss }: RefusedProps) {
   );
 }
 
+const forgetError = () => null;
+
 type AddListProps = { boardId: string; count: number; canManage: boolean };
 
 function AddList({ boardId, count, canManage }: AddListProps) {
-  const { run, pending, error, clearError } = useAction();
+  const { run, pending } = useAction();
+  /** Not the one of `useAction`: the answer can come after a visit to another page. */
+  const [error, setError] = useTyped<string | null>(`list:${boardId}:error`, null, forgetError);
+  const clearError = () => setError(null);
   const [open, setOpen] = useTyped(`list:${boardId}:open`, false);
   const [name, setName] = useTyped(`list:${boardId}:name`, "");
   /** The name that was sent, until the server answers. The page can load again before that. */
@@ -192,14 +198,19 @@ function AddList({ boardId, count, canManage }: AddListProps) {
       onSubmit={(event) => {
         event.preventDefault();
         void run(async () => {
+          clearError();
           setSent(name);
+          // The next list can be on its way before this answer.
+          const answered = () => setSent((current) => (current === name ? null : current));
           try {
             await changeBoard(boardId, `/boards/${boardId}/columns`, { method: "POST", body: { name } });
           } catch (err) {
-            if (!isUnanswered(err)) setSent(null);
+            const failure = actionFailure(err);
+            if (failure.kind === "message") setError(failure.message);
+            if (!isUnanswered(err)) answered();
             throw err;
           }
-          setSent(null);
+          answered();
           // The next name may already be there.
           setName((current) => (current === name ? "" : current));
         }, `List ${name.trim()} added`);
