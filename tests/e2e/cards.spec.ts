@@ -60,30 +60,41 @@ test("a lost answer keeps the title and shows whether the card was saved", async
   await expect(title).toHaveValue("Only once");
 });
 
-test("the warning that a card may have been saved stays until the card is sent again", async ({ page }) => {
+test("the warning about lost answers stays until a card is added, and the board catches up", async ({ page }) => {
   await newBoard(page);
-  const alert = region(page, "To Do").getByRole("alert");
-  const submit = region(page, "To Do").locator("[type=submit]");
+  const toDo = region(page, "To Do");
+  const title = titleIn(page, "To Do");
+  const send = async (text: string) => {
+    await title.fill(text);
+    await expect(toDo.locator("[type=submit]")).toHaveAttribute("aria-disabled", "false");
+    await title.press("Enter");
+  };
+  const cards = "**/api/v1/columns/*/cards";
   const boardData = /\/api\/v1\/boards\/[^/]+$/;
-  await page.route("**/api/v1/columns/*/cards", (route) => route.abort());
+  await page.route(cards, async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
   await page.route(boardData, (route) => route.abort());
   await addTo(page, "To Do").click();
-  await titleIn(page, "To Do").fill("Buy milk");
-  await titleIn(page, "To Do").press("Enter");
-  await expect(alert).toHaveText("“Buy milk” may have been saved. Check the board before you try again.");
-  await titleIn(page, "To Do").fill("Buy milks");
-  await expect(alert).toHaveText("“Buy milk” may have been saved. Check the board before you try again.");
+  await send("Buy milk");
+  await expect(toDo.getByRole("alert")).toHaveText(/^“Buy milk” may have been saved, but the board cannot be reached/);
+  await send("Call Bob");
+  await expect(toDo.getByRole("alert")).toHaveText(/^“Buy milk”, “Call Bob” may have been saved, but/);
+  await expect(toDo.getByRole("listitem")).toHaveCount(0);
 
-  // A refusal says nothing about the first try. For the server, a space makes no other title.
-  const error = { code: "VALIDATION_FAILED", message: "Refused for a test.", details: {} };
-  await page.route("**/api/v1/columns/*/cards", (route) => route.fulfill({ status: 422, json: { error } }));
-  await titleIn(page, "To Do").fill("Buy milk ");
-  await titleIn(page, "To Do").press("Enter");
-  await expect(alert).toHaveText(/“Buy milk” may have been saved.*Refused for a test/);
-  await expect(submit).toHaveAttribute("aria-disabled", "false");
-  await titleIn(page, "To Do").fill("Something else");
-  await titleIn(page, "To Do").press("Enter");
-  await expect(alert).toHaveText("Refused for a test.");
+  await page.unroute(boardData);
+  const check = "“Buy milk”, “Call Bob” may have been saved. Check the board before you try again.";
+  await expect(toDo.getByRole("alert")).toHaveText(check, { timeout: 15_000 });
+  await expect(toDo.getByRole("listitem")).toHaveText(["Buy milk", "Call Bob"]);
+
+  // A refusal says nothing about the earlier tries.
+  await page.unroute(cards);
+  await send("   ");
+  await expect(toDo.getByRole("alert")).toHaveText(`${check} Enter a title`);
+  await send("Something else");
+  await expect(toDo.getByRole("listitem")).toHaveCount(3);
+  await expect(toDo.getByRole("alert")).toHaveCount(0);
 });
 
 test("a list that goes away after a lost answer says so too, and a long title stays in the box", async ({ page }) => {
@@ -99,6 +110,7 @@ test("a list that goes away after a lost answer says so too, and a long title st
 
   const board = `/api/v1${new URL(page.url()).pathname}`;
   expect((await page.request.patch(board, { data: { closed: true } })).ok()).toBe(true);
+  await titleIn(page, "To Do").fill("");
   await page.getByRole("button", { name: "Star this board" }).click();
   await expect(formError(page)).toHaveText(/may have been saved.*You can no longer add cards to To Do/);
 });

@@ -3,14 +3,15 @@ import { GENERIC_ERROR } from "@/lib/api-client";
 import { actionFailure } from "@/lib/app-errors";
 import { useAction } from "../../use-action";
 import { MAYBE_SAVED, changeBoard, isUnanswered } from "./change-board";
+import { useStaleBoard } from "./use-stale-board";
 
 /** The open form of one list. It keeps its own error, because it also keeps the title that failed. */
 export type CardDraft = {
   list: string;
   title: string;
   error: string | null;
-  /** The title that was sent, when its answer got lost: the card may have been saved. */
-  sent: string | null;
+  /** Titles sent since the last card was added whose answers got lost: these cards may have been saved. */
+  unsure: string[];
   /** The list does not take cards any more. */
   gone: boolean;
 };
@@ -24,13 +25,17 @@ function without(drafts: Drafts, id: string): Drafts {
 
 const closedTo = (list: string) => `You can no longer add cards to ${list}.`;
 
-/** Names the card, because someone can type another title before they look whether it was saved. */
-function withWarning(draft: CardDraft): CardDraft {
-  if (draft.sent === null) return draft;
+/** Names the cards, because someone can type another title before they look whether one was saved. */
+function withWarning(draft: CardDraft, stale: boolean): CardDraft {
+  if (draft.unsure.length === 0) return draft;
   // The reason of a refusal says nothing about an earlier try. "Try again" would add the card twice.
   const known = draft.error === GENERIC_ERROR || draft.error === MAYBE_SAVED ? null : draft.error;
   const reason = known ?? (draft.gone ? closedTo(draft.list) : null);
-  const warning = `“${draft.sent}” may have been saved. Check the board before you try again.`;
+  const warning = `${draft.unsure.map((title) => `“${title}”`).join(", ")} may have been saved${
+    stale
+      ? ", but the board cannot be reached now. It will update here by itself."
+      : ". Check the board before you try again."
+  }`;
   return { ...draft, error: reason ? `${warning} ${reason}` : warning };
 }
 
@@ -40,6 +45,7 @@ function withWarning(draft: CardDraft): CardDraft {
  */
 export function useCardDrafts(boardId: string, columns: { id: string; name: string }[], canAdd: boolean) {
   const { run, pending } = useAction();
+  const { stale, markStale } = useStaleBoard(boardId);
   const [drafts, setDrafts] = useState<Drafts>({});
   const [sentTo, setSentTo] = useState<string | null>(null);
   const [timesLost, setTimesLost] = useState(0);
@@ -55,7 +61,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     // Only a card whose sending ends right now can have failed for this reason; an older error is about
     // something else. Once the list is back, the reason is out of date.
     const error = gone && id === sentTo && (pending || wasPending) ? draft.error : null;
-    if (gone && !draft.title.trim() && !error) {
+    if (gone && !draft.title.trim() && !error && draft.unsure.length === 0) {
       setDrafts((all) => without(all, id));
       setTimesLost((times) => times + 1);
     } else {
@@ -71,31 +77,32 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
   function send({ id, name }: { id: string; name: string }, onAdded: () => void) {
     if (pending) return;
     const title = drafts[id].title.trim(); // As the server saves it.
-    // An earlier try may have saved it, whatever becomes of this one.
-    const unsure = drafts[id].sent === title;
     setSentTo(id);
-    update(id, () => ({ error: null, sent: null }));
+    update(id, () => ({ error: null }));
     void run(
       async () => {
         try {
           await changeBoard(boardId, `/columns/${id}/cards`, { method: "POST", body: { title } });
         } catch (err) {
           const failure = actionFailure(err);
-          update(id, () => ({
-            error: failure.kind === "message" ? failure.message : null,
-            sent: unsure || isUnanswered(err) ? title : null,
+          const message = failure.kind === "message" ? failure.message : null;
+          const unanswered = isUnanswered(err);
+          if (unanswered && message === GENERIC_ERROR) markStale();
+          update(id, ({ unsure }) => ({
+            error: message,
+            unsure: unanswered && !unsure.includes(title) ? [...unsure, title] : unsure,
           }));
           throw err;
         }
         // The next title may already be there.
-        update(id, (draft) => (draft.title.trim() === title ? { title: "" } : {}));
+        update(id, (draft) => ({ unsure: [], title: draft.title.trim() === title ? "" : draft.title }));
       },
       `Card ${title} added to ${name}`,
       onAdded,
     );
   }
 
-  const shown = Object.fromEntries(Object.entries(drafts).map(([id, draft]) => [id, withWarning(draft)]));
+  const shown = Object.fromEntries(Object.entries(drafts).map(([id, draft]) => [id, withWarning(draft, stale)]));
 
   return {
     drafts: shown,
@@ -108,7 +115,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     pending,
     sendingTo,
     open: ({ id, name }: { id: string; name: string }) =>
-      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null, sent: null, gone: false } })),
+      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null, unsure: [], gone: false } })),
     close: (id: string) => setDrafts((all) => without(all, id)),
     setTitle: (id: string, title: string) => update(id, () => ({ title })),
     send,
