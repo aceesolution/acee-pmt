@@ -2,9 +2,10 @@ import { ApiClientError, api } from "@/lib/api-client";
 
 export const MAYBE_SAVED = "This may have been saved. Check the board before you try again.";
 
+const unanswered = new WeakSet<Error>();
+
 /** Whether the server may have made the change, although it did not say so. */
-export const isUnanswered = (err: unknown) =>
-  err instanceof ApiClientError && (err.code === "INTERNAL" || err.message === MAYBE_SAVED);
+export const isUnanswered = (err: unknown) => err instanceof Error && unanswered.has(err);
 
 /**
  * Sends a change to a board. When its answer gets lost, the change may have been saved, so this looks
@@ -16,7 +17,11 @@ export async function changeBoard<T>(boardId: string, path: string, init: { meth
     return await api<T>(path, init);
   } catch (err) {
     if (!(err instanceof ApiClientError) || err.code !== "INTERNAL") throw err;
-    await api(`/boards/${boardId}`);
-    throw new ApiClientError("CONFLICT", MAYBE_SAVED, {});
+    const failure = await api(`/boards/${boardId}`).then(
+      () => new ApiClientError("CONFLICT", MAYBE_SAVED, {}),
+      (reason: Error) => reason,
+    );
+    unanswered.add(failure);
+    throw failure;
   }
 }

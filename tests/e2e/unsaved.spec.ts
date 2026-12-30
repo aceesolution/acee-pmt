@@ -86,11 +86,9 @@ test("a half-typed card can still be added after another change loads the page",
 
 test("a card is still there after the login ended", async ({ page }) => {
   const { user, board, input } = await halfTyped(page, forms[0]);
-  await restartApp(page);
   await page.context().clearCookies();
   await input.press("Enter");
   await expect(page).toHaveURL(/\/login/);
-  await page.unroute(pageData);
   await logInAs(page, user);
   await page.goto(board);
   await expect(input).toHaveValue("Half typed");
@@ -199,4 +197,55 @@ test("a new list that may have been saved still says so when the board loads as 
   await loaded;
   await expect(input).toHaveValue("Half typed");
   await expect(form.getByRole("alert")).toContainText("may have been saved");
+});
+
+test("a half-typed card is still there after a visit to another page", async ({ page }) => {
+  const { input } = await halfTyped(page, forms[0]);
+  await homeLink(page).click();
+  await expect(home(page)).toBeVisible();
+  await page.goBack();
+  await expect(input).toHaveValue("Half typed");
+});
+
+/** The server saves the card, but nobody hears about it. */
+async function loseAnswer(page: Page, then: () => Promise<unknown>) {
+  await page.route(/\/api\/v1\/.*cards$/, async (route) => {
+    await route.fetch();
+    await then();
+    await route.abort();
+  });
+}
+
+test("a card that may have been saved says so after a reload, whatever it said before", async ({ page }) => {
+  const { form, input } = await halfTyped(page, forms[0]);
+  const boardData = /\/api\/v1\/boards\/[^/]+$/;
+  await loseAnswer(page, () => page.route(boardData, (route) => route.abort()));
+  await input.press("Enter");
+  await expect(form.getByRole("alert")).toContainText("Something went wrong");
+  await page.reload();
+  await expect(input).toHaveValue("Half typed");
+  await expect(form.getByRole("alert")).toContainText("may have been saved");
+});
+
+test("a card that may have been saved says so after the login ended", async ({ page }) => {
+  const { user, board, form, input } = await halfTyped(page, forms[0]);
+  await loseAnswer(page, () => page.context().clearCookies());
+  await input.press("Enter");
+  await expect(page).toHaveURL(/\/login/);
+  await logInAs(page, user);
+  await page.goto(board);
+  await expect(input).toHaveValue("Half typed");
+  await expect(form.getByRole("alert")).toContainText("may have been saved");
+});
+
+test("board settings that were saved after all follow the next change through a page load", async ({ page }) => {
+  const { board, input } = await halfTyped(page, forms[3]);
+  const rename = async (name: string) => {
+    expect((await page.request.patch(`/api/v1${new URL(board).pathname}`, { data: { name } })).ok()).toBe(true);
+    await page.reload();
+  };
+  await rename("Half typed");
+  await expect(input).toHaveValue("Half typed");
+  await rename("Someone else's name");
+  await expect(input).toHaveValue("Someone else's name");
 });

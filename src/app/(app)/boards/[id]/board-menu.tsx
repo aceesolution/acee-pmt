@@ -15,13 +15,22 @@ type Board = Settings & { id: string; closed: boolean; starred: boolean };
 export function BoardMenu({ board, canManage }: { board: Board; canManage: boolean }) {
   const { run, pending, error, clearError } = useAction();
   const kept = `board-settings:${board.id}`;
-  /** `from` is what the form opened with: the board itself can change while the form is open. */
+  /** `from` is the board that the fields were typed over: it can change while the form is open. */
   const [draft, setDraft] = useTyped<(Settings & { from: Settings }) | null>(kept, null);
   const manageButton = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
 
   // Someone else closed the board, or took away the right to manage it.
   if (draft && (board.closed || !canManage)) setDraft(null);
+  else if (draft && (draft.from.name !== board.name || draft.from.background !== board.background)) {
+    // A field that was not changed here, or was saved after all, follows the board.
+    const { name, background } = board;
+    setDraft({
+      name: [draft.from.name, name].includes(draft.name.trim()) ? name : draft.name,
+      background: draft.background === draft.from.background ? background : draft.background,
+      from: { name, background },
+    });
+  }
 
   // Whatever closed the form or replaced the button, the focus goes to the button that is there now.
   useEffect(() => {

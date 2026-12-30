@@ -22,13 +22,17 @@ function without(drafts: Drafts, id: string): Drafts {
   return rest;
 }
 
+/** An error is about the page it was shown on. `sent` says what matters after that. */
+const withoutErrors = (drafts: Drafts): Drafts =>
+  Object.fromEntries(Object.entries(drafts).map(([id, draft]) => [id, { ...draft, error: null }]));
+
 /**
  * The cards being written, by list. Kept above the lists, because a list can go away while someone
  * types in it. One card is sent at a time.
  */
 export function useCardDrafts(boardId: string, columns: { id: string; name: string }[], canAdd: boolean) {
   const { run, pending } = useAction();
-  const [drafts, setDrafts] = useTyped<Drafts>(`cards:${boardId}`, {});
+  const [drafts, setDrafts] = useTyped<Drafts>(`cards:${boardId}`, {}, withoutErrors);
   const [sentTo, setSentTo] = useState<string | null>(null);
   const [timesLost, setTimesLost] = useState(0);
   const sendingTo = pending ? sentTo : null;

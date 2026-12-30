@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useState, useSyn
 
 const PREFIX = "typed:";
 const never = () => () => {};
+const all = <T,>(state: T) => state;
 const Typist = createContext("");
 let loggedOut = false;
 
@@ -53,12 +54,13 @@ export function TypedBy({ user, children }: { user: string; children: React.Reac
 }
 
 /**
- * State that survives a page load in this tab. Next.js loads a whole new page when a link or a
- * refresh fails, for example while the app restarts. Use another key when the shape of the value
- * changes: a new version of the app reads what the old one kept. The third value tells whether
- * that has been read.
+ * State that stays in this tab until it is set back, even when the component goes away: someone can
+ * be sent to the login page, or Next.js can load a whole new page when a link or a refresh fails.
+ * `toKeep` leaves out what is only true now; define it outside the component. Use another name when
+ * the shape of the value changes: a new version of the app reads what the old one kept. The third
+ * value tells whether that has been read.
  */
-export function useTyped<T>(name: string, initial: T) {
+export function useTyped<T>(name: string, initial: T, toKeep: (state: T) => T = all) {
   const key = `${name}|${useContext(Typist)}`;
   const [state, setState] = useState(initial);
   // The server, and the first render in the browser, do not know what was kept.
@@ -72,10 +74,8 @@ export function useTyped<T>(name: string, initial: T) {
 
   useEffect(() => {
     if (!restored) return;
-    write(key, JSON.stringify(state));
-    // Closed, or left without a page load: gone, like other state. A page load does not run this.
-    return () => forgetTyped(key);
-  }, [key, state, restored]);
+    write(key, JSON.stringify(toKeep(state)));
+  }, [key, state, restored, toKeep]);
 
   return [state, setState, restored] as const;
 }
