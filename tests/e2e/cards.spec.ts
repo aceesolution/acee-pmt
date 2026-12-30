@@ -97,6 +97,45 @@ test("the warning about lost answers stays until a card is added, and the board 
   await expect(toDo.getByRole("alert")).toHaveCount(0);
 });
 
+test("an answer lost again while the board is being loaded again is told, and the board still catches up", async ({ page }) => {
+  await newBoard(page);
+  const alert = region(page, "To Do").getByRole("alert");
+  const title = titleIn(page, "To Do");
+  const boardData = /\/api\/v1\/boards\/[^/]+$/;
+  let answer = Promise.withResolvers<void>();
+  answer.resolve();
+  await page.route("**/api/v1/columns/*/cards", async (route) => {
+    await route.fetch();
+    await answer.promise;
+    await route.abort();
+  });
+  await page.route(boardData, (route) => route.abort());
+  await addTo(page, "To Do").click();
+  await title.fill("Buy milk");
+  await title.press("Enter");
+  await expect(alert).toContainText("cannot be reached now");
+
+  const load = Promise.withResolvers<void>();
+  await page.route(/_rsc=/, async (route) => {
+    await load.promise;
+    await route.continue();
+  });
+  const loading = page.waitForRequest(/_rsc=/);
+  await page.unroute(boardData);
+  await loading;
+  await page.route(boardData, (route) => route.abort());
+  answer = Promise.withResolvers<void>();
+  await title.press("Enter");
+  // Gone and back, or nobody would notice that it happened twice.
+  await expect(alert).toHaveCount(0);
+  answer.resolve();
+  await expect(alert).toContainText("cannot be reached now");
+  load.resolve();
+  await page.unroute(boardData);
+  await expect(alert).toContainText("Check the board", { timeout: 15_000 });
+  await expect(region(page, "To Do").getByRole("listitem")).toHaveText(["Buy milk", "Buy milk"]);
+});
+
 test("a list that goes away after a lost answer says so too, and a long title stays in the box", async ({ page }) => {
   await newBoard(page);
   const long = `https://example.test/${"x".repeat(120)}`;

@@ -12,6 +12,7 @@ export type CardDraft = {
   error: string | null;
   /** Titles sent since the last card was added whose answers got lost: these cards may have been saved. */
   unsure: string[];
+  sending: boolean;
   /** The list does not take cards any more. */
   gone: boolean;
 };
@@ -27,7 +28,8 @@ const closedTo = (list: string) => `You can no longer add cards to ${list}.`;
 
 /** Names the cards, because someone can type another title before they look whether one was saved. */
 function withWarning(draft: CardDraft, stale: boolean): CardDraft {
-  if (draft.unsure.length === 0) return draft;
+  // Hidden while the next one is sent, so that it is noticed again if that answer gets lost too.
+  if (draft.unsure.length === 0 || draft.sending) return draft;
   // The reason of a refusal says nothing about an earlier try. "Try again" would add the card twice.
   const known = draft.error === GENERIC_ERROR || draft.error === MAYBE_SAVED ? null : draft.error;
   const reason = known ?? (draft.gone ? closedTo(draft.list) : null);
@@ -78,7 +80,7 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     if (pending) return;
     const title = drafts[id].title.trim(); // As the server saves it.
     setSentTo(id);
-    update(id, () => ({ error: null }));
+    update(id, () => ({ error: null, sending: true }));
     void run(
       async () => {
         try {
@@ -90,12 +92,17 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
           if (unanswered && message === GENERIC_ERROR) markStale();
           update(id, ({ unsure }) => ({
             error: message,
+            sending: false,
             unsure: unanswered && !unsure.includes(title) ? [...unsure, title] : unsure,
           }));
           throw err;
         }
         // The next title may already be there.
-        update(id, (draft) => ({ unsure: [], title: draft.title.trim() === title ? "" : draft.title }));
+        update(id, (draft) => ({
+          unsure: [],
+          sending: false,
+          title: draft.title.trim() === title ? "" : draft.title,
+        }));
       },
       `Card ${title} added to ${name}`,
       onAdded,
@@ -115,7 +122,10 @@ export function useCardDrafts(boardId: string, columns: { id: string; name: stri
     pending,
     sendingTo,
     open: ({ id, name }: { id: string; name: string }) =>
-      setDrafts((all) => ({ ...all, [id]: { list: name, title: "", error: null, unsure: [], gone: false } })),
+      setDrafts((all) => ({
+        ...all,
+        [id]: { list: name, title: "", error: null, unsure: [], sending: false, gone: false },
+      })),
     close: (id: string) => setDrafts((all) => without(all, id)),
     setTitle: (id: string, title: string) => update(id, () => ({ title })),
     send,

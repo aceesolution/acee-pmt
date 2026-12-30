@@ -11,7 +11,8 @@ const RETRY_MS = 5000;
  */
 export function useStaleBoard(boardId: string) {
   const router = useRouter();
-  const [stale, setStale] = useState(false);
+  // A new object for every lost answer: one that gets lost while the board loads needs another load.
+  const [stale, setStale] = useState<object | null>(null);
 
   useEffect(() => {
     if (!stale) return;
@@ -27,7 +28,7 @@ export function useStaleBoard(boardId: string) {
       // Together, so that the board is only called up to date once it is.
       startTransition(() => {
         router.refresh();
-        setStale(false);
+        setStale(null);
       });
     }, RETRY_MS);
     return () => {
@@ -36,5 +37,5 @@ export function useStaleBoard(boardId: string) {
     };
   }, [stale, boardId, router]);
 
-  return { stale, markStale: () => setStale(true) };
+  return { stale: stale !== null, markStale: () => setStale({}) };
 }
