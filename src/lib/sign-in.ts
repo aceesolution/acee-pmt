@@ -6,7 +6,10 @@ import { loggedInAs } from "./typed";
 export async function signIn(email: string, password: string): Promise<AuthError | null> {
   const answer = authClient.signIn.email({ email, password });
   const failed = await authError(answer);
-  const user = failed ? undefined : (await answer).data?.user.id;
-  if (user) loggedInAs(user);
-  return failed;
+  if (failed) return failed;
+  // A proxy can answer with a web page and status 200. Then `data` is its text.
+  const user = (await answer).data?.user?.id;
+  if (!user) return { status: 0 };
+  loggedInAs(user);
+  return null;
 }
