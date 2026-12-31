@@ -274,6 +274,8 @@ describe("pr-risk", () => {
     "const send = fetch satisfies unknown;",
     'import type from "@/lib/auth-client";',
     'import type { A } from "./list"; import { b } from "@/lib/auth-client";',
+    '// These use import type where they can\nimport { b } from "@/lib/auth-client";',
+    '// Not import type { A\nimport { b } from "@/lib/auth-client";',
   ])(
     "names a component with %s, also when another line changes or it is removed",
     (line) => {

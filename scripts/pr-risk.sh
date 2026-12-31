@@ -29,7 +29,7 @@ screens=('src/app/(app)/*.ts*' 'src/components/*.ts*' src/lib/board-groups.ts sr
   unsafe="use server|/api/auth/|/load-|HTML\b|HTMLUnsafe|srcDoc|document\.write|sendBeacon|XMLHttpRequest|WebSocket|EventSource|<(script|iframe)\b|\bFunction\b|\b(process|fetch|require|cookie|eval)\b *([^ a-z]|(as|satisfies)\b)|\bfrom */|\bimport *[^ A-Za-z_\${*\"']|^120000|^\""
   # An import of only types is gone when the app runs.
   changed "${screens[@]}" | while IFS= read -r file; do
-    code="$file $(for at in "$base" HEAD; do git show "$at:$file" 2>/dev/null || true; echo; done | tr -s '[:space:]' ' ' | sed -E "s/import type [^\"';]* from *[\"'][^\"']*[\"']//g")"
+    code="$file $(for at in "$base" HEAD; do git show "$at:$file" 2>/dev/null || true; echo; done | tr -s '[:space:]' ' ' | sed -E "s/import type (\{[^{}]*\}|\* as [A-Za-z0-9_]+|[A-Za-z0-9_]+) from *[\"'][^\"']*[\"']//g")"
     imports="$(grep -oE "\b(from|import) *[\"'][^\"']+" <<<"$code" | sed -E "s/.*[\"']//" || true)"
     # "./env" beside a helper is "@/lib/env".
     if [[ "$file" == src/lib/* ]]; then imports="$(sed 's|^\./|@/lib/|' <<<"$imports")"; fi
