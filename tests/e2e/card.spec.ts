@@ -185,40 +185,54 @@ test("the pop-up itself says that you are offline", async ({ page, context }) =>
   await expect(popUp(page).getByRole("heading", { name: "Slow" })).toBeVisible();
 });
 
-test("a card that would replace the whole page asks first while another card is half typed", async ({ page }) => {
-  const { board } = await boardWithCard(page, "Open me");
+test("a half-typed card is still there after a card replaced the whole page", async ({ page }) => {
+  const { board, cardUrl } = await boardWithCard(page, "Open me");
   await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
-  const form = page.getByRole("form", { name: "Add a card to Review" });
-  await form.getByLabel("Card title").fill("Half typed");
-  // What a proxy answers while the app restarts.
-  await page.route("**/cards/*", (route) => route.fulfill({ status: 502, contentType: "text/html", body: "Bad gateway" }));
-  for (const time of ["first", "second"]) {
-    const asked = page.waitForEvent("dialog");
-    await cardLink(page, "Open me").click();
-    const question = await asked;
-    expect(question.type(), time).toBe("beforeunload");
-    await question.dismiss();
-    await expect(page).toHaveURL(board);
-  }
-  await expect(form.getByLabel("Card title")).toHaveValue("Half typed");
-  await page.unroute("**/cards/*");
-  await form.getByRole("button", { name: "Add card" }).click();
-  await expect(cardLink(page, "Half typed")).toBeVisible();
-  await cardLink(page, "Open me").click();
-  await expect(popUp(page).getByRole("heading", { name: "Open me" })).toBeVisible();
-});
-
-test("leaving the page all the same loads the card, in spite of a half-typed one", async ({ page }) => {
-  const { cardUrl } = await boardWithCard(page, "Open me");
-  await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
-  await page.getByRole("form", { name: "Add a card to Review" }).getByLabel("Card title").fill("Half typed");
+  const draft = page.getByRole("form", { name: "Add a card to Review" }).getByLabel("Card title");
+  await draft.fill("Half typed");
+  // What a proxy answers while the app restarts. Next.js then loads the address as a whole page.
   await page.route("**/cards/*", (route) =>
     route.request().isNavigationRequest() ? route.continue() : route.fulfill({ status: 502, body: "Bad gateway" }),
   );
-  page.once("dialog", (question) => question.accept());
   await cardLink(page, "Open me").click();
   await expect(page.getByRole("heading", { level: 1, name: "Open me" })).toBeVisible();
   await expect(page).toHaveURL(cardUrl);
+
+  await page.getByRole("main").getByRole("link").first().click();
+  await expect(page).toHaveURL(board);
+  await expect(draft).toHaveValue("Half typed");
+});
+
+test("a pop-up that the browser closed itself can be used again after going forward", async ({ page }) => {
+  const { board, load } = await openWithSlowBoard(page);
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(board);
+  // What a browser may do on a second Escape, although the page prevents it.
+  await popUp(page).evaluate((dialog: HTMLDialogElement) => dialog.close());
+  await expect(popUp(page)).toBeVisible();
+  await page.evaluate(() => history.forward());
+  await expect(page).toHaveURL(/\/cards\//);
+  load();
+  await expect(popUp(page).getByRole("heading", { name: "Slow" })).toBeVisible();
+  await popUp(page).getByRole("button", { name: "Close" }).click();
+  await expect(popUp(page)).toHaveCount(0);
+  await expect(page).toHaveURL(board);
+});
+
+test("a card opens over a board whose address was typed in capitals", async ({ page }) => {
+  const { board, cardUrl } = await boardWithCard(page, "Open me");
+  const { origin, pathname } = new URL(board);
+  const capitals = `${origin}/boards/${pathname.split("/")[2].toUpperCase()}`;
+  await page.goto(`${capitals}${cardUrl.slice(board.length)}`);
+  await expect(page).toHaveURL(cardUrl);
+  await expect(page.getByRole("heading", { level: 1, name: "Open me" })).toBeVisible();
+  await page.goto(capitals);
+  await expect(page).toHaveURL(board);
+  await hydrated(cardLink(page, "Open me"));
+  await cardLink(page, "Open me").click();
+  await expect(popUp(page).getByRole("heading", { name: "Open me" })).toBeVisible();
+  await expect(page).toHaveURL(cardUrl);
+  await expect(page.getByText("Board not found")).toHaveCount(0);
 });
 
 test("a wrong card address says so", async ({ page }) => {

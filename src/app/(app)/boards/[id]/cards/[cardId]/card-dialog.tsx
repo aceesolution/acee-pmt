@@ -57,9 +57,12 @@ export function BoardPopUp({ title, children }: { title: string; children: React
         event.preventDefault();
         close();
       }}
-      // A browser may close it itself on a second Escape.
+      // A browser may close it itself on a second Escape. Open until the board has loaded, or going
+      // forward to the card, or clicking it again, would show nothing.
       onClose={() => {
-        if (!ref.current?.open) close();
+        if (!ref.current || ref.current.open) return;
+        ref.current.showModal();
+        close();
       }}
       className="m-auto w-[min(100%_-_2rem,36rem)] overflow-y-auto overscroll-contain rounded-2xl border border-line border-bs-4 border-bs-accent bg-card p-5 text-ink shadow-xl shadow-ink/20 transition-opacity duration-200 backdrop:bg-ink/40 starting:opacity-0"
     >

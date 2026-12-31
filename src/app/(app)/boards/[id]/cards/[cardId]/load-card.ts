@@ -1,5 +1,6 @@
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { cache } from "react";
+import { requireUser } from "@/server/auth/guards";
 import { getCard } from "@/server/cards/service";
 import { ApiError } from "@/server/http/errors";
 import { idSchema } from "@/server/http/id-schema";
@@ -19,6 +20,9 @@ async function findCard(rawId: string) {
 
 /** What the card's page and its pop-up show. Checks that this person may see it. */
 export const loadCard = cache(async (boardId: string, cardId: string) => {
+  await requireUser();
+  const address = `/boards/${boardId}/cards/${cardId}`;
+  if (address !== address.toLowerCase()) redirect(address.toLowerCase());
   const { board, columns } = await loadBoard(boardId);
   const card = await findCard(cardId);
   if (card.boardId !== board.id) notFound();
