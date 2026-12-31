@@ -26,10 +26,10 @@ screens=('src/app/(app)/*.ts*' 'src/components/*.ts*' src/lib/board-groups.ts sr
   safe+="|@/lib/(admin-changes|api-client|app-errors|board-backgrounds|board-groups|collapsed-list|focus|roles|typed)"
   # Also not safe: what cannot be read here, like an import that is not a plain one, a link (120000) or a name in quotes.
   # A word like fetch is fine in a sentence, where another word follows it.
-  unsafe="use server|/api/auth/|/load-|HTML\b|HTMLUnsafe|srcDoc|document\.write|sendBeacon|XMLHttpRequest|WebSocket|EventSource|<(script|iframe)\b|\bFunction\b|\b(process|fetch|require|cookie|eval)\b *([^ a-z]|(as|satisfies)\b)|\bfrom */|\bimport *[^ A-Za-z_\${*\"']|^120000|^\""
-  # An import of only types is gone when the app runs.
+  unsafe="use server|/api/auth/|/load-|HTML\b|HTMLUnsafe|srcDoc|document\.write|sendBeacon|XMLHttpRequest|WebSocket|EventSource|cookieStore|serviceWorker|\bWorker\b|ContextualFragment|createElement\( *[\"'](script|iframe)|<(script|iframe)\b|\bFunction\b|\b(process|fetch|require|cookie|eval)\b *([^ a-z]|(as|satisfies)\b)|\bfrom */|\bimport *[^ A-Za-z_\${*\"']|^120000|^\""
+  # An import of only types is gone when the app runs. A word like fetch at the end of a line is not in a sentence.
   changed "${screens[@]}" | while IFS= read -r file; do
-    code="$file $(for at in "$base" HEAD; do git show "$at:$file" 2>/dev/null || true; echo; done | tr -s '[:space:]' ' ' | sed -E "s/import type (\{[^{}]*\}|\* as [A-Za-z0-9_]+|[A-Za-z0-9_]+) from *[\"'][^\"']*[\"']//g")"
+    code="$file $(for at in "$base" HEAD; do git show "$at:$file" 2>/dev/null || true; echo; done | sed -E 's/(process|fetch|require|cookie|eval)[[:space:]]*$/\1;/' | tr -s '[:space:]' ' ' | sed -E "s/import type (\{[^{}]*\}|\* as [A-Za-z0-9_]+|[A-Za-z0-9_]+) from *[\"'][^\"']*[\"']//g")"
     imports="$(grep -oE "\b(from|import) *[\"'][^\"']+" <<<"$code" | sed -E "s/.*[\"']//" || true)"
     # "./env" beside a helper is "@/lib/env".
     if [[ "$file" == src/lib/* ]]; then imports="$(sed 's|^\./|@/lib/|' <<<"$imports")"; fi
