@@ -51,6 +51,13 @@ jobs:
         run: gh pr edit "$PR" --add-label needs-developer-review
       - name: Ask for the label
         if: steps.risk.outputs.risky == 'true' && github.event.pull_request.head.repo.fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        # Asked now, because a second run gets the labels of the first one.
         run: |
-          echo "::error::This comes from a fork, so add the label needs-developer-review by hand before merging."
+          labels="$(gh pr view "$PR" --json labels --jq '.labels[].name')"
+          if grep -qx needs-developer-review <<<"$labels"; then echo "The label is there."; exit 0; fi
+          echo "::error::This comes from a fork. Add the label needs-developer-review by hand, then run this check again."
           exit 1
