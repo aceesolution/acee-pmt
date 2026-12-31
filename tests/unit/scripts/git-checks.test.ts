@@ -270,6 +270,10 @@ describe("pr-risk", () => {
     "const socket = new WebSocket(title);",
     "const events = new EventSource(title);",
     "const send = fetch;",
+    'await (fetch as any)("/api/v1/cards");',
+    "const send = fetch satisfies unknown;",
+    'import type from "@/lib/auth-client";',
+    'import type { A } from "./list"; import { b } from "@/lib/auth-client";',
   ])(
     "names a component with %s, also when another line changes or it is removed",
     (line) => {
@@ -324,7 +328,8 @@ describe("pr-risk", () => {
     for (const folder of ["src/app/(app)", "src/components"])
       cpSync(path.join(root, folder), path.join(repo, folder), { recursive: true });
     commitAll();
-    const known = /\/(page|layout|route|template|load-[^/]+|sign-out-button|session-refresh)\.tsx?$/;
+    // Nothing imports Next's own files, such as page and error.
+    const known = /\/(page|layout|route|template|error|load-[^/]+|sign-out-button|session-refresh)\.tsx?$/;
     const named = risk().output.trim().split("\n");
     expect(named).toContain("src/app/(app)/page.tsx");
     expect(named.filter((file) => !known.test(file))).toEqual([]);
@@ -340,11 +345,14 @@ describe("pr-risk", () => {
         "// While we fetch the list, the process shows nothing.",
         'import { useState } from "react";',
         'import type { Metadata } from "next";',
+        'import type { CardView } from "./load-card";',
         'import Link from "next/link";',
         'import { useRouter } from "next/navigation";',
         'import { buttonClass } from "@/components/ui";',
         'import { api } from "@/lib/api-client";',
         'import { useAction } from "../../use-action";',
+        'import { changeBoard } from "../../change-board";',
+        'import { useDraft } from "../../use-draft";',
         'import { List } from "./list";',
       ].join("\n"),
     );
