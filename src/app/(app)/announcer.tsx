@@ -3,11 +3,27 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { secondaryButtonClass } from "@/components/ui";
 
-const AnnounceContext = createContext<(message: string, failed?: boolean) => void>(() => {});
+const AnnounceContext = createContext<(message: string, failed?: boolean, keep?: boolean) => void>(() => {});
+
+const KEPT = "failure";
+/** For a whole new page of this tab, until it is dismissed. Without storage it is only on this page. */
+function keepFailure(message: string) {
+  try {
+    if (message) sessionStorage.setItem(KEPT, message);
+    else sessionStorage.removeItem(KEPT);
+  } catch {}
+}
+function keptFailure() {
+  try {
+    return sessionStorage.getItem(KEPT);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Says that an action worked, or that it `failed` after its form had gone. An empty message clears the last
- * success. A failure stays until it is dismissed.
+ * success. A failure stays until it is dismissed, with `keep` also when a whole new page loads.
  */
 export const useAnnounce = () => useContext(AnnounceContext);
 
@@ -17,10 +33,18 @@ const SHOWN_MS = 6000;
 export function Announcer({ children }: { children: React.ReactNode }) {
   const [message, setMessage] = useState("");
   const [failures, setFailures] = useState<string[]>([]);
-  const announce = useCallback((message: string, failed = false) => {
+  const announce = useCallback((message: string, failed = false, keep = false) => {
+    if (keep) keepFailure(message);
     if (failed) setFailures((all) => [...all.filter((one) => one !== message), message]);
     else setMessage(message);
   }, []);
+
+  useEffect(() => {
+    const kept = keptFailure();
+    if (!kept) return;
+    const timer = setTimeout(() => announce(kept, true));
+    return () => clearTimeout(timer);
+  }, [announce]);
 
   useEffect(() => {
     if (!message) return;
@@ -28,12 +52,17 @@ export function Announcer({ children }: { children: React.ReactNode }) {
     return () => clearTimeout(timer);
   }, [message, announce]);
 
+  function dismiss(failure: string) {
+    if (keptFailure() === failure) keepFailure("");
+    setFailures((all) => all.filter((one) => one !== failure));
+  }
+
   return (
     <AnnounceContext value={announce}>
       {children}
       <div className="pointer-events-none fixed inset-x-4 inset-be-4 z-10 flex flex-col items-center gap-2">
         {failures.map((failure) => (
-          <Failure key={failure} onDismiss={() => setFailures((all) => all.filter((one) => one !== failure))}>
+          <Failure key={failure} onDismiss={() => dismiss(failure)}>
             {failure}
           </Failure>
         ))}

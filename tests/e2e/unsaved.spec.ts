@@ -338,8 +338,15 @@ test("a card sent from the page of the last person is not added under the next o
   await expect(page.getByRole("banner")).toContainText(next.name);
   await expect(page.getByRole("banner")).not.toContainText(user.name);
   await expect(form).toBeHidden();
-  await expect(page.getByRole("alert").filter({ hasText: "Someone else has logged in, so this was not saved." })).toBeVisible();
+  const alert = page.getByRole("alert").filter({ hasText: "Someone else has logged in, so this was not saved." });
+  await expect(alert).toBeVisible();
   expect(await kept(page)).not.toContain("Half typed");
+  // A link that is followed right now can load a whole new page.
+  await page.reload();
+  await alert.getByRole("button", { name: "Dismiss" }).click();
+  await page.reload();
+  await hydrated(page.getByRole("button", { name: "Log out" }));
+  await expect(alert).toBeHidden();
   await other.goto(board);
   await expect(other.getByRole("button", { name: "Star this board" })).toBeVisible();
   await expect(other.getByRole("listitem").filter({ hasText: "Half typed" })).toBeHidden();
