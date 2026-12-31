@@ -1,0 +1,63 @@
+name: PR risk
+
+# Not on `unlabeled`: a developer removes the label after reading the code. A later push adds it again.
+# `edited` is for a new base branch. For an edited title nothing is checked, under another name: the same name would
+# turn a failed check green.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  risk:
+    name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'risk (only text edited)' || 'risk' }}
+    env:
+      ONLY_TEXT: ${{ github.event.action == 'edited' && !github.event.changes.base }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The whole history, to compare with the base.
+      - uses: actions/checkout@v7
+        if: env.ONLY_TEXT != 'true'
+        with: { fetch-depth: 0, persist-credentials: false }
+      - name: Name the files that a developer should read
+        id: risk
+        if: env.ONLY_TEXT != 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        # HEAD is the test merge. It can still be with the old base after the base was changed, so HEAD^1 is used
+        # only once the pull request is merged: the base has all of its changes then.
+        # The base's own copy of the script, so that a change to the script does not count yet.
+        # A change to this workflow file does, so it can still skip the label. This is a reminder, not a lock.
+        run: |
+          base="origin/$BASE_REF"
+          if git merge-base --is-ancestor HEAD^2 "$base"; then base="HEAD^1"; fi
+          script="$RUNNER_TEMP/pr-risk.sh"
+          git show "$base:scripts/pr-risk.sh" > "$script" || cp scripts/pr-risk.sh "$script"
+          files="$(bash "$script" "$base")"
+          if [ -z "$files" ]; then echo "Nothing here needs a developer to read it."; exit 0; fi
+          echo "$files"
+          echo "risky=true" >> "$GITHUB_OUTPUT"
+      # A pull request from a fork gets a token that cannot add labels.
+      - name: Add the label
+        if: steps.risk.outputs.risky == 'true' && !github.event.pull_request.head.repo.fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh pr edit "$PR" --add-label needs-developer-review
+      - name: Ask for the label
+        if: steps.risk.outputs.risky == 'true' && github.event.pull_request.head.repo.fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        # Asked now, because a second run gets the labels of the first one.
+        run: |
+          labels="$(gh pr view "$PR" --json labels --jq '.labels[].name')"
+          if grep -qx needs-developer-review <<<"$labels"; then echo "The label is there."; exit 0; fi
+          echo "::error::This comes from a fork. Add the label needs-developer-review by hand, then run this check again."
+          exit 1

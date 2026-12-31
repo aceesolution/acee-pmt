@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -169,5 +169,243 @@ describe("pr-size", () => {
 
   it("fails when the base branch does not exist", () => {
     expect(run("bash", [`${root}/scripts/pr-size.sh`, "missing"]).status).not.toBe(0);
+  });
+});
+
+describe("pr-risk", () => {
+  const risk = () => run("bash", [`${root}/scripts/pr-risk.sh`, "master"]);
+
+  beforeEach(() => git("switch", "--quiet", "-c", "feat/a"));
+
+  it.each([
+    "src/server/auth/session.ts",
+    "src/server/teams/service.ts",
+    "src/server/a-new-folder/service.ts",
+    "src/server/users/openapi.ts",
+    "src/app/api/v1/docs/route.ts",
+    "src/app/api/v1/new/route.ts",
+    "src/app/login/page.tsx",
+    "src/app/(app)/sign-out-button.tsx",
+    "src/app/(app)/session-refresh.tsx",
+    "src/app/(app)/export/route.ts",
+    "src/app/(app)/boards/[id]/page.tsx",
+    "src/app/(app)/layout.tsx",
+    "src/app/(app)/reports/page.ts",
+    "src/app/(app)/reports/template.tsx",
+    "src/lib/board-backgrounds.ts",
+    "src/lib/board-permissions.ts",
+    "public/help.html",
+    "public/sw.js",
+    "tests/integration/page-guards.test.ts",
+    "tests/integration/setup.ts",
+    "tests/integration/helpers/users.ts",
+    "tests/integration/removed-admin.test.ts",
+    "tests/unit/permissions/permissions.test.ts",
+    "src/lib/typed.tsx",
+    "src/worker/index.ts",
+    "drizzle/0003_new.sql",
+    ".github/workflows/ci.yml",
+    ".dockerignore",
+    ".env.production.example",
+    "package.json",
+    "pnpm-lock.yaml",
+    "a-new-file.ts",
+  ])("names %s", (file) => {
+    write(file, 1);
+    write("src/components/ui.tsx", 1);
+    commitAll();
+    expect(risk()).toEqual({ status: 0, output: `${file}\n` });
+  });
+
+  it("is quiet about screens, tests and documents", () => {
+    for (const file of [
+      "README.md",
+      "docs/design-guide/board.png",
+      "openapi/openapi.json",
+      "public/logo.png",
+      "src/app/(app)/boards/[id]/list.tsx",
+      "src/app/(app)/boards/[id]/use-draft.ts",
+      "src/app/globals.css",
+      "src/components/ui.tsx",
+      "src/lib/board-groups.ts",
+      "tests/unit/http/handler.test.ts",
+    ])
+      write(file, 1);
+    commitAll();
+    expect(risk()).toEqual({ status: 0, output: "" });
+  });
+
+  it.each([
+    'import { authClient } from "@/lib/auth-client";',
+    'import { env } from "@/lib/env";',
+    'import { cookies } from "next/headers";',
+    'import { loadBoard } from "./load-board";',
+    '  "use server";',
+    'import { getBoard } from "../../server/boards/service";',
+    'import { listUsers } from "@/server/users/service";',
+    'import { db } from "@/db/client";',
+    'import { Pool } from "pg";',
+    'import "server-only";',
+    'import { createAuthClient } from "better-auth/react";',
+    'import { startRenewal } from "@/lib/session-renewal";',
+    'const auth = await import("@/lib/a-new-helper");',
+    "const url = process.env.DATABASE_URL;",
+    'await fetch("/api/auth/sign-out", { method: "POST" });',
+    'import { start } from "../worker/index";',
+    'import { start } from "./../worker/index";',
+    'import { LoginForm } from "@/components/../app/login/login-form";',
+    "const auth = await import(`@/lib/auth-client`);",
+    'const auth = await import(\n  "@/lib/auth-client"\n);',
+    'const auth = await import(/* now */ "@/lib/auth-client");',
+    'const auth = require("@/lib/auth-client");',
+    'import { authClient } from\n  "@/lib/auth-client";',
+    'import { authClient } from /* now */ "@/lib/auth-client";',
+    'export * from "@/lib/auth-client";',
+    "<p dangerouslySetInnerHTML={{ __html: title }} />",
+    'box.insertAdjacentHTML("beforeend", title);',
+    "box.outerHTML = title;",
+    "<iframe srcDoc={title} />",
+    "document.write(title);",
+    'navigator.sendBeacon("/api/v1/cards", title);',
+    "const request = new XMLHttpRequest();",
+    '<script src="https://other.example/x.js" />',
+    "<iframe src={title} />",
+    "new Function(title)();",
+    "const socket = new WebSocket(title);",
+    "const events = new EventSource(title);",
+    "const send = fetch;",
+    'await (fetch as any)("/api/v1/cards");',
+    "const send = fetch satisfies unknown;",
+    'const send = fetch\nsend("/api/v1/cards")',
+    'const script = document.createElement("script");',
+    "const frame = createElement('iframe');",
+    "range.createContextualFragment(text);",
+    'await cookieStore.set("a", "b");',
+    "new Worker(url);",
+    "new SharedWorker(url);",
+    'document.createElementNS(ns, "script");',
+    "document.createElement(`script`);",
+    "<object data={url} />;",
+    "<embed src={url} />;",
+    "<form action={url} />;",
+    "<form onSubmit={() => save()} action={url} />;",
+    'document.createElement(ready() ? "a" : "script");',
+    "navigator.serviceWorker.register(url);",
+    'import type from "@/lib/auth-client";',
+    'import type { A } from "./list"; import { b } from "@/lib/auth-client";',
+    '// These use import type where they can\nimport { b } from "@/lib/auth-client";',
+    '// Not import type { A\nimport { b } from "@/lib/auth-client";',
+    '/* now */ import { b } from "@/lib/auth-client"; /* later */',
+  ])(
+    "names a component with %s, also when another line changes or it is removed",
+    (line) => {
+      const file = "src/components/people.ts";
+      const save = (text: string) => {
+        write(file, 1);
+        writeFileSync(path.join(repo, file), text);
+        commitAll();
+      };
+      save(`${line}\none\n`);
+      expect(risk().output).toBe(`${file}\n`);
+
+      git("branch", "--quiet", "--force", "master", "feat/a");
+      save(`${line}\ntwo\n`);
+      expect(risk().output).toBe(`${file}\n`);
+
+      save("two\n");
+      expect(risk().output).toBe(`${file}\n`);
+    },
+  );
+
+  it.each(["@/lib/auth-client", "./auth-client", "./env"])("names a helper that starts to import %s", (from) => {
+    write("src/lib/focus.ts", 1);
+    writeFileSync(path.join(repo, "src/lib/focus.ts"), `import { a } from "${from}";\n`);
+    commitAll();
+    expect(risk().output).toBe("src/lib/focus.ts\n");
+  });
+
+  it.each([
+    ["a name that git writes in quotes", 'src/components/q"q.tsx', (file: string) => write(file, 1)],
+    ["a link to another file", "src/components/people.ts", (file: string) => symlinkSync("../server/people.ts", file)],
+  ])("names a component with %s", (_, file, make) => {
+    write("src/components/ui.tsx", 1);
+    make(file.includes('"') ? file : path.join(repo, file));
+    commitAll();
+    expect(risk().output).toContain(file.replace('"', '\\"'));
+  });
+
+  it("names a component whose first line is a new import, also when the old file had no last line break", () => {
+    const file = "src/components/people.ts";
+    write(file, 1);
+    writeFileSync(path.join(repo, file), "export default a");
+    commitAll();
+    git("branch", "--quiet", "--force", "master", "feat/a");
+    writeFileSync(path.join(repo, file), 'import "@/lib/auth-client";\nexport default a');
+    commitAll();
+    expect(risk().output).toBe(`${file}\n`);
+  });
+
+  // The script does not look inside what a component imports. It knows these files by their names.
+  it("knows every file among our screens that uses the server: call a new one load-*", () => {
+    for (const folder of ["src/app/(app)", "src/components"])
+      cpSync(path.join(root, folder), path.join(repo, folder), { recursive: true });
+    commitAll();
+    // Nothing imports Next's own files, such as page and error.
+    const known = /\/(page|layout|route|template|error|load-[^/]+|sign-out-button|session-refresh)\.tsx?$/;
+    const named = risk().output.trim().split("\n");
+    expect(named).toContain("src/app/(app)/page.tsx");
+    expect(named.filter((file) => !known.test(file))).toEqual([]);
+  });
+
+  it("is quiet about a component that imports only what is listed as safe", () => {
+    const file = "src/components/people.tsx";
+    write(file, 1);
+    writeFileSync(
+      path.join(repo, file),
+      [
+        '"use client";',
+        "// While we fetch the list, the process shows nothing.",
+        "  // Shown while we wait for the fetch.",
+        "{/* Wait for the fetch, not the process. */}",
+        'import { useState } from "react";',
+        'import type { Metadata } from "next";',
+        'import type { CardView } from "./load-card";',
+        'import Link from "next/link";',
+        'import { useRouter } from "next/navigation";',
+        'import { buttonClass } from "@/components/ui";',
+        'import { api } from "@/lib/api-client";',
+        'import { useAction } from "../../use-action";',
+        'import { changeBoard } from "../../change-board";',
+        'import { useDraft } from "../../use-draft";',
+        'import { List } from "./list";',
+      ].join("\n"),
+    );
+    commitAll();
+    expect(risk()).toEqual({ status: 0, output: "" });
+  });
+
+  it("names a sensitive file that is deleted or moved to a screen", () => {
+    git("switch", "--quiet", "master");
+    write("src/server/auth/guards.ts", 20);
+    write("src/server/auth/session.ts", 20);
+    commitAll();
+    git("switch", "--quiet", "-c", "feat/b");
+    git("rm", "--quiet", "src/server/auth/guards.ts");
+    mkdirSync(path.join(repo, "src/components"), { recursive: true });
+    git("mv", "src/server/auth/session.ts", "src/components/session.tsx");
+    commitAll();
+    expect(risk().output).toBe("src/server/auth/guards.ts\nsrc/server/auth/session.ts\n");
+  });
+
+  it("does not name what others merged into the base branch", () => {
+    git("switch", "--quiet", "master");
+    write("src/server/auth/theirs.ts", 1);
+    commitAll();
+    git("switch", "--quiet", "feat/a");
+    expect(risk()).toEqual({ status: 0, output: "" });
+  });
+
+  it("fails when the base branch does not exist", () => {
+    expect(run("bash", [`${root}/scripts/pr-risk.sh`, "missing"]).status).not.toBe(0);
   });
 });
