@@ -1,10 +1,14 @@
 "use client";
 
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { secondaryButtonClass } from "@/components/ui";
 
-const AnnounceContext = createContext<(message: string) => void>(() => {});
+const AnnounceContext = createContext<(message: string, failed?: boolean) => void>(() => {});
 
-/** Says that an action worked. An empty message clears the last one. */
+/**
+ * Says that an action worked, or that it `failed` after its form had gone. An empty message clears the last
+ * success. A failure stays until it is dismissed.
+ */
 export const useAnnounce = () => useContext(AnnounceContext);
 
 const SHOWN_MS = 6000;
@@ -12,18 +16,28 @@ const SHOWN_MS = 6000;
 /** One status region for every page, so a message outlives the row or form that caused it. */
 export function Announcer({ children }: { children: React.ReactNode }) {
   const [message, setMessage] = useState("");
+  const [failures, setFailures] = useState<string[]>([]);
+  const announce = useCallback((message: string, failed = false) => {
+    if (failed) setFailures((all) => [...all.filter((one) => one !== message), message]);
+    else setMessage(message);
+  }, []);
 
   useEffect(() => {
     if (!message) return;
-    const timer = setTimeout(() => setMessage(""), SHOWN_MS);
+    const timer = setTimeout(() => announce(""), SHOWN_MS);
     return () => clearTimeout(timer);
-  }, [message]);
+  }, [message, announce]);
 
   return (
-    <AnnounceContext value={setMessage}>
+    <AnnounceContext value={announce}>
       {children}
-      <div role="status" className="pointer-events-none fixed inset-x-4 inset-be-4 z-10 flex justify-center">
-        {message && <Message>{message}</Message>}
+      <div className="pointer-events-none fixed inset-x-4 inset-be-4 z-10 flex flex-col items-center gap-2">
+        {failures.map((failure) => (
+          <Failure key={failure} onDismiss={() => setFailures((all) => all.filter((one) => one !== failure))}>
+            {failure}
+          </Failure>
+        ))}
+        <div role="status">{message && <Message>{message}</Message>}</div>
       </div>
     </AnnounceContext>
   );
@@ -46,5 +60,32 @@ function Message({ children }: { children: string }) {
     <p className="max-w-md rounded-lg border border-success/30 bg-success-soft px-4 py-2 text-sm font-semibold text-success shadow-lg shadow-ink/10 wrap-anywhere">
       {children}
     </p>
+  );
+}
+
+/** Added once no dialog is open, for the same reason: one may be open long after the update. */
+function Failure({ children, onDismiss }: { children: string; onDismiss: () => void }) {
+  const [shown, setShown] = useState(false);
+
+  useEffect(() => {
+    if (shown) return;
+    // A dialog that is removed from the page sends no event that could be waited for.
+    const timer = setInterval(() => {
+      if (!document.querySelector("dialog:modal")) setShown(true);
+    }, 200);
+    return () => clearInterval(timer);
+  }, [shown]);
+
+  if (!shown) return null;
+  return (
+    <div
+      role="alert"
+      className="pointer-events-auto flex max-w-md items-center gap-3 rounded-lg border border-danger/30 bg-danger-soft px-4 py-2 text-sm font-semibold text-danger shadow-lg shadow-ink/10"
+    >
+      <p className="min-w-0 wrap-anywhere">{children}</p>
+      <button type="button" className={`${secondaryButtonClass} shrink-0`} onClick={onDismiss}>
+        Dismiss
+      </button>
+    </div>
   );
 }

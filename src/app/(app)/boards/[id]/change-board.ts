@@ -1,4 +1,4 @@
-import { ApiClientError, api } from "@/lib/api-client";
+import { ApiClientError, api, isOtherUser } from "@/lib/api-client";
 
 export const MAYBE_SAVED = "This may have been saved. Check the board before you try again.";
 
@@ -19,7 +19,11 @@ export async function changeBoard<T>(boardId: string, path: string, init: { meth
     if (!(err instanceof ApiClientError) || err.code !== "INTERNAL") throw err;
     const failure = await api(`/boards/${boardId}`).then(
       () => new ApiClientError("CONFLICT", MAYBE_SAVED, {}),
-      (reason: Error) => reason,
+      (reason: Error) =>
+        // Only this look was refused. The change was sent before, maybe while the page was still right.
+        isOtherUser(reason)
+          ? new ApiClientError("CONFLICT", `Someone else has logged in. ${MAYBE_SAVED}`, { otherUser: true })
+          : reason,
     );
     unanswered.add(failure);
     throw failure;

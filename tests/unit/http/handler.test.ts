@@ -53,7 +53,7 @@ describe("handler", () => {
 
     const refused = await handler({}, run)(from("u2"), ctx());
     expect(refused.status).toBe(409);
-    expect((await refused.json()).error.code).toBe("CONFLICT");
+    expect((await refused.json()).error).toMatchObject({ code: "CONFLICT", details: { otherUser: true } });
     expect(run).not.toHaveBeenCalled();
 
     expect((await handler({}, run)(from(member.id), ctx())).status).toBe(200);

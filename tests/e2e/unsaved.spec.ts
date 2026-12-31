@@ -338,10 +338,25 @@ test("a card sent from the page of the last person is not added under the next o
   await expect(page.getByRole("banner")).toContainText(next.name);
   await expect(page.getByRole("banner")).not.toContainText(user.name);
   await expect(form).toBeHidden();
+  await expect(page.getByRole("alert").filter({ hasText: "Someone else has logged in, so this was not saved." })).toBeVisible();
   expect(await kept(page)).not.toContain("Half typed");
   await other.goto(board);
   await expect(other.getByRole("button", { name: "Star this board" })).toBeVisible();
   await expect(other.getByRole("listitem").filter({ hasText: "Half typed" })).toBeHidden();
+});
+
+test("a card whose answer got lost before someone else logged in may have been saved", async ({ page, context }) => {
+  const { input } = await halfTyped(page);
+  const next = await createMember("team_lead");
+  await loseAnswer(page, async () => {
+    await context.clearCookies();
+    await logInAs(await context.newPage(), next);
+  });
+  await input.press("Enter");
+  await expect(page.getByRole("banner")).toContainText(next.name);
+  const alert = page.getByRole("alert").filter({ hasText: "Someone else has logged in" });
+  await expect(alert).toContainText("may have been saved");
+  await expect(alert).not.toContainText("not saved");
 });
 
 test("a tab that was left open can still be used when the same person logs in again", async ({ page, context }) => {

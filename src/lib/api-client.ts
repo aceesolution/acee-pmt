@@ -17,6 +17,9 @@ export function setPageUser(id: string): void {
   pageUser = id;
 }
 
+/** The call was refused because the page is not for the person who is logged in now. */
+export const isOtherUser = (err: unknown) => err instanceof ApiClientError && err.details.otherUser === true;
+
 /**
  * Browser-side call to /api/v1 with the session cookie. Throws ApiClientError on non-2xx, and when
  * there is no answer or the answer is not JSON (a proxy's error page).

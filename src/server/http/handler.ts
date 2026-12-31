@@ -74,7 +74,9 @@ function assertSameOriginForCookieMutation(req: Request): void {
 function assertMadeForThisUser(req: Request, user: SessionUser | null): void {
   const madeFor = req.headers.get("x-page-user");
   if (madeFor && madeFor !== user?.id) {
-    throw new ApiError("CONFLICT", "Someone else has logged in, so this was not saved. Check the page and try again.");
+    throw new ApiError("CONFLICT", "Someone else has logged in, so this was not saved. Check the page and try again.", {
+      otherUser: true,
+    });
   }
 }
 
