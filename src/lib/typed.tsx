@@ -13,6 +13,8 @@ let loggedOut = false;
 let personal = 0;
 /** The last logout this page noticed. A later page of this tab can know a newer one, and the Back button brings this one back. */
 let noticed: string | undefined;
+/** Someone logged out while this page was on its way, so it can show their work. */
+let outdated = false;
 /**
  * Everything as it is now, by key, until a whole new page loads. sessionStorage has what outlives
  * that. It is not the state of a component, because an answer can arrive while no page shows it.
@@ -87,6 +89,7 @@ function forgetAfterLogout(): void {
     queueMicrotask(changed); // Not now: this can be called while rendering.
     sessionStorage.setItem(LOGOUT, last); // Fails when the storage is full. Then each load would ask for the next.
     if (personal > 0) loadAgain();
+    else outdated = Number(last) > performance.timeOrigin;
   } catch {
     // Storage is blocked: nothing was kept.
   }
@@ -127,7 +130,9 @@ export function TypedBy({ user, children }: { user: string; children?: React.Rea
   useLayoutEffect(() => {
     if (!around) setPageUser(user);
     else if (around !== user) loadAgain();
-    forgetAfterLogout(); // Before it counts as personal: a page that just loaded is up to date.
+    forgetAfterLogout(); // Before it counts as personal: a page that was asked for after the logout is up to date.
+    if (outdated) loadAgain();
+    outdated = false; // Once is enough, however many of these the page has.
     personal++;
     forget((key) => loggedOut || !key.endsWith(`|${user}`));
     loggedOut = false;

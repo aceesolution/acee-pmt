@@ -359,6 +359,20 @@ test("a card whose answer got lost before someone else logged in may have been s
   await expect(alert).not.toContainText("not saved");
 });
 
+test("a page that was still loading during a logout in another tab loads again, once", async ({ page }) => {
+  await logInAs(page, await createMember("member"));
+  // Before the scripts of the page. The value stays the same when it loads again.
+  await page.addInitScript(() => {
+    if (!localStorage.getItem("logged-out")) localStorage.setItem("logged-out", String(Date.now()));
+  });
+  let loads = 0;
+  page.on("request", (request) => void (request.isNavigationRequest() && loads++));
+  await page.goto("/");
+  await expect.poll(() => loads).toBe(2);
+  await hydrated(page.getByRole("button", { name: "Log out" }));
+  expect(loads).toBe(2);
+});
+
 test("a tab that was left open can still be used when the same person logs in again", async ({ page, context }) => {
   const { user, input } = await halfTyped(page);
   await context.clearCookies();
