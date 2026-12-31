@@ -189,6 +189,8 @@ describe("pr-risk", () => {
     "src/app/(app)/export/route.ts",
     "src/app/(app)/boards/[id]/page.tsx",
     "src/app/(app)/layout.tsx",
+    "src/app/(app)/reports/page.ts",
+    "src/app/(app)/reports/template.tsx",
     "src/lib/board-backgrounds.ts",
     "src/lib/board-permissions.ts",
     "public/help.html",
@@ -230,7 +232,16 @@ describe("pr-risk", () => {
     expect(risk()).toEqual({ status: 0, output: "" });
   });
 
-  it.each(['  "use server";', 'import { getBoard } from "../../server/boards/service";', 'import { listUsers } from "@/server/users/service";', 'import { db } from "@/db/client";'])(
+  it.each([
+    'import { authClient } from "@/lib/auth-client";',
+    'import { env } from "@/lib/env";',
+    'import { cookies } from "next/headers";',
+    'import { loadBoard } from "./load-board";',
+    '  "use server";',
+    'import { getBoard } from "../../server/boards/service";',
+    'import { listUsers } from "@/server/users/service";',
+    'import { db } from "@/db/client";',
+  ])(
     "names a component with %s, also when another line changes or it is removed",
     (line) => {
       const file = "src/components/people.ts";

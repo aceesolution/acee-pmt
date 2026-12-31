@@ -1,7 +1,7 @@
 name: PR risk
 
 # Not on `unlabeled`: a developer removes the label after reading the code. A later push adds it again.
-# `edited` is for a new base branch. No `concurrency`: an edited title would cancel the check of a push.
+# `edited` is for a new base branch. An edited title only repeats the check: a skipped run would hide a failed one.
 on:
   pull_request:
     types: [opened, reopened, synchronize, edited]
@@ -12,7 +12,6 @@ permissions:
 
 jobs:
   risk:
-    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -32,7 +31,9 @@ jobs:
           echo "risky=true" >> "$GITHUB_OUTPUT"
       # A pull request from a fork gets a token that cannot add labels.
       - name: Add the label
-        if: steps.risk.outputs.risky == 'true' && !github.event.pull_request.head.repo.fork
+        if: >-
+          steps.risk.outputs.risky == 'true' && !github.event.pull_request.head.repo.fork
+          && (github.event.action != 'edited' || github.event.changes.base)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

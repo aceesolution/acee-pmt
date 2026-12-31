@@ -16,12 +16,13 @@ changed() { git -c core.quotePath=false diff --no-renames --no-ext-diff --name-o
     ':(exclude)src/lib/board-groups.ts' ':(exclude)src/lib/collapsed-list.ts' ':(exclude)src/lib/focus.ts'
 
   # Not safe, although their folders are. Pages and layouts check the login and the permissions.
-  changed ':(glob)src/app/(app)/**/route.ts*' ':(glob)src/app/(app)/**/page.tsx' ':(glob)src/app/(app)/**/layout.tsx' \
+  changed ':(glob)src/app/(app)/**/route.ts*' ':(glob)src/app/(app)/**/page.ts*' \
+    ':(glob)src/app/(app)/**/layout.ts*' ':(glob)src/app/(app)/**/template.ts*' \
     'src/app/(app)/sign-out-button.tsx' 'src/app/(app)/session-refresh.tsx' tests/integration/page-guards.test.ts
 
-  # Other code beside the screens that runs or loads server code, before or after the change.
+  # Other code beside the screens that runs or loads server code, or handles the login, before or after the change.
   changed 'src/app/(app)/*.ts*' 'src/components/*.ts*' | while IFS= read -r file; do
     code="$(git show "$base:$file" 2>/dev/null || true; git show "HEAD:$file" 2>/dev/null || true)"
-    if grep -qE "use server|[\"'][@.][^\"']*/(server|db)[/\"']" <<<"$code"; then printf '%s\n' "$file"; fi
+    if grep -qE "use server|[\"'](next/headers|[@.][^\"']*/((server|db)[/\"']|lib/(auth-client|env)|load-))" <<<"$code"; then printf '%s\n' "$file"; fi
   done
 } | sort -u
