@@ -172,3 +172,43 @@ test("after logging out, home leads to the login page", async ({ page }) => {
   await page.goto("/");
   await expect(page).toHaveURL(/\/login$/);
 });
+
+test("a page is gone after its login ended, also when the connection is lost right then", async ({ page, context }) => {
+  const person = await createMember("team_lead");
+  const name = page.getByRole("banner").getByText(person.name);
+  /** The server answers, and nothing gets through after that. */
+  const lastAnswer = (url: string, status?: number) =>
+    page.route(url, async (route) => {
+      const response = await route.fetch();
+      await context.setOffline(true);
+      await route.fulfill({ response, status, ...(status && { json: { error: { code: "UNAUTHENTICATED", message: "" } } }) });
+    });
+
+  await logInAs(page, person);
+  const logOut = page.getByRole("button", { name: "Log out" });
+  await hydrated(logOut);
+  await lastAnswer("**/api/auth/sign-out");
+  await logOut.click();
+  await expect(name).toHaveCount(0);
+
+  await context.setOffline(false);
+  await logInAs(page, person);
+  const create = page.getByRole("button", { name: "Create board" });
+  await hydrated(create);
+  await create.click();
+  await page.getByLabel("Board name").fill("Not saved");
+  await lastAnswer("**/api/v1/boards", 401);
+  await page.getByLabel("Board name").press("Enter");
+  await expect(name).toHaveCount(0);
+});
+
+test("a link on the login page that is used while offline says why it waits", async ({ page, context }) => {
+  await page.goto("/login");
+  const forgot = page.getByRole("link", { name: "Forgot password?" });
+  await hydrated(forgot);
+  await context.setOffline(true);
+  await forgot.click();
+  await expect(page.getByRole("status").filter({ hasText: "You are offline" })).toBeVisible();
+  await context.setOffline(false);
+  await expect(page).toHaveURL(/\/forgot-password$/);
+});
