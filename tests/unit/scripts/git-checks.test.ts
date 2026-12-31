@@ -199,8 +199,7 @@ describe("pr-risk", () => {
     "tests/integration/page-guards.test.ts",
     "tests/integration/setup.ts",
     "tests/integration/helpers/users.ts",
-    "tests/integration/auth-limits.test.ts",
-    "tests/integration/session-cookie.test.ts",
+    "tests/integration/removed-admin.test.ts",
     "tests/unit/permissions/permissions.test.ts",
     "src/lib/typed.tsx",
     "src/worker/index.ts",
@@ -296,6 +295,7 @@ describe("pr-risk", () => {
     'import type { A } from "./list"; import { b } from "@/lib/auth-client";',
     '// These use import type where they can\nimport { b } from "@/lib/auth-client";',
     '// Not import type { A\nimport { b } from "@/lib/auth-client";',
+    '/* now */ import { b } from "@/lib/auth-client"; /* later */',
   ])(
     "names a component with %s, also when another line changes or it is removed",
     (line) => {
@@ -365,6 +365,8 @@ describe("pr-risk", () => {
       [
         '"use client";',
         "// While we fetch the list, the process shows nothing.",
+        "  // Shown while we wait for the fetch.",
+        "{/* Wait for the fetch, not the process. */}",
         'import { useState } from "react";',
         'import type { Metadata } from "next";',
         'import type { CardView } from "./load-card";',
