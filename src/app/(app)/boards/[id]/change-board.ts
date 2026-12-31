@@ -1,4 +1,4 @@
-import { ApiClientError, api, isOtherUser } from "@/lib/api-client";
+import { ApiClientError, api, getPageUser, isOtherUser } from "@/lib/api-client";
 
 export const MAYBE_SAVED = "This may have been saved. Check the board before you try again.";
 
@@ -13,11 +13,12 @@ export const isUnanswered = (err: unknown) => err instanceof Error && unanswered
  * it fails as usual: loading the page without a connection would throw away what was typed.
  */
 export async function changeBoard<T>(boardId: string, path: string, init: { method: string; body?: unknown }) {
+  const user = getPageUser();
   try {
     return await api<T>(path, init);
   } catch (err) {
     if (!(err instanceof ApiClientError) || err.code !== "INTERNAL") throw err;
-    const failure = await api(`/boards/${boardId}`).then(
+    const failure = await api(`/boards/${boardId}`, { user }).then(
       () => new ApiClientError("CONFLICT", MAYBE_SAVED, {}),
       (reason: Error) =>
         // Only this look was refused. The change was sent before, maybe while the page was still right.
