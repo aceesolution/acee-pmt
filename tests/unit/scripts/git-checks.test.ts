@@ -264,6 +264,12 @@ describe("pr-risk", () => {
     "document.write(title);",
     'navigator.sendBeacon("/api/v1/cards", title);',
     "const request = new XMLHttpRequest();",
+    '<script src="https://other.example/x.js" />',
+    "<iframe src={title} />",
+    "new Function(title)();",
+    "const socket = new WebSocket(title);",
+    "const events = new EventSource(title);",
+    "const send = fetch;",
   ])(
     "names a component with %s, also when another line changes or it is removed",
     (line) => {
@@ -285,9 +291,9 @@ describe("pr-risk", () => {
     },
   );
 
-  it("names a helper that is listed as safe when it starts to import something else", () => {
+  it.each(["@/lib/auth-client", "./auth-client", "./env"])("names a helper that starts to import %s", (from) => {
     write("src/lib/focus.ts", 1);
-    writeFileSync(path.join(repo, "src/lib/focus.ts"), 'import { authClient } from "@/lib/auth-client";\n');
+    writeFileSync(path.join(repo, "src/lib/focus.ts"), `import { a } from "${from}";\n`);
     commitAll();
     expect(risk().output).toBe("src/lib/focus.ts\n");
   });
@@ -318,7 +324,7 @@ describe("pr-risk", () => {
     for (const folder of ["src/app/(app)", "src/components"])
       cpSync(path.join(root, folder), path.join(repo, folder), { recursive: true });
     commitAll();
-    const known = /\/(page|layout|load-[^/]+|sign-out-button|session-refresh)\.tsx?$/;
+    const known = /\/(page|layout|route|template|load-[^/]+|sign-out-button|session-refresh)\.tsx?$/;
     const named = risk().output.trim().split("\n");
     expect(named).toContain("src/app/(app)/page.tsx");
     expect(named.filter((file) => !known.test(file))).toEqual([]);
@@ -331,6 +337,7 @@ describe("pr-risk", () => {
       path.join(repo, file),
       [
         '"use client";',
+        "// While we fetch the list, the process shows nothing.",
         'import { useState } from "react";',
         'import type { Metadata } from "next";',
         'import Link from "next/link";',
