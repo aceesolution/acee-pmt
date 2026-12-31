@@ -20,25 +20,35 @@ jobs:
         with: { fetch-depth: 0, persist-credentials: false }
       - name: Name the files that a developer should read
         id: risk
-        # HEAD is the test merge and HEAD^1 its base, which stays the same after the pull request is merged.
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        # HEAD is the test merge. It can still be with the old base after the base was changed, so HEAD^1 is used
+        # only once the pull request is merged: the base has all of its changes then.
         # The base's own copy of the script, so that a pull request cannot take itself off the list.
         run: |
+          base="origin/$BASE_REF"
+          if git merge-base --is-ancestor HEAD^2 "$base"; then base="HEAD^1"; fi
           script="$RUNNER_TEMP/pr-risk.sh"
-          git show HEAD^1:scripts/pr-risk.sh > "$script" || cp scripts/pr-risk.sh "$script"
-          files="$(bash "$script" HEAD^1)"
+          git show "$base:scripts/pr-risk.sh" > "$script" || cp scripts/pr-risk.sh "$script"
+          files="$(bash "$script" "$base")"
           if [ -z "$files" ]; then echo "Nothing here needs a developer to read it."; exit 0; fi
           echo "$files"
           echo "risky=true" >> "$GITHUB_OUTPUT"
       # A pull request from a fork gets a token that cannot add labels.
       - name: Add the label
-        if: >-
-          steps.risk.outputs.risky == 'true' && !github.event.pull_request.head.repo.fork
-          && (github.event.action != 'edited' || github.event.changes.base)
+        if: steps.risk.outputs.risky == 'true' && !github.event.pull_request.head.repo.fork
         env:
+          ONLY_TEXT: ${{ github.event.action == 'edited' && !github.event.changes.base }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
-        run: gh pr edit "$PR" --add-label needs-developer-review
+        # After an edited title the label stays off if a developer removed it, but not if adding it failed before.
+        run: |
+          if [ "$ONLY_TEXT" = true ]; then
+            before="$(gh api --paginate "repos/$GH_REPO/issues/$PR/events" --jq '.[] | select(.event == "labeled") | .label.name')"
+            if grep -qx needs-developer-review <<<"$before"; then exit 0; fi
+          fi
+          gh pr edit "$PR" --add-label needs-developer-review
       - name: Ask for the label
         if: steps.risk.outputs.risky == 'true' && github.event.pull_request.head.repo.fork
         run: |
