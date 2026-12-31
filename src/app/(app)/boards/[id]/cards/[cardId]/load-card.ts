@@ -7,11 +7,9 @@ import { idSchema } from "@/server/http/id-schema";
 import { listProjects } from "@/server/projects/service";
 import { loadBoard } from "../../load-board";
 
-async function findCard(rawId: string) {
-  const id = idSchema.safeParse(rawId);
-  if (!id.success) notFound();
+async function findCard(id: string) {
   try {
-    return await getCard(id.data);
+    return await getCard(id);
   } catch (err) {
     if (err instanceof ApiError && err.code === "NOT_FOUND") notFound();
     throw err;
@@ -19,12 +17,14 @@ async function findCard(rawId: string) {
 }
 
 /** What the card's page and its pop-up show. Checks that this person may see it. */
-export const loadCard = cache(async (boardId: string, cardId: string) => {
+export const loadCard = cache(async (rawBoardId: string, rawCardId: string) => {
   await requireUser();
-  const address = `/boards/${boardId}/cards/${cardId}`;
-  if (address !== address.toLowerCase()) redirect(address.toLowerCase());
-  const { board, columns } = await loadBoard(boardId);
-  const card = await findCard(cardId);
+  const boardId = idSchema.safeParse(rawBoardId);
+  const cardId = idSchema.safeParse(rawCardId);
+  if (!boardId.success || !cardId.success) notFound();
+  if (boardId.data !== rawBoardId || cardId.data !== rawCardId) redirect(`/boards/${boardId.data}/cards/${cardId.data}`);
+  const { board, columns } = await loadBoard(boardId.data);
+  const card = await findCard(cardId.data);
   if (card.boardId !== board.id) notFound();
 
   const projects = await listProjects({ includeArchived: true });

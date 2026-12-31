@@ -239,7 +239,7 @@ test("a wrong card address says so", async ({ page }) => {
   const { card, board } = await boardWithCard(page, "Mine only");
   await page.goto("/");
   await createBoard(page, uniqueName());
-  for (const address of [`${page.url()}/cards/${card.id}`, `${board}/cards/${randomUUID()}`, `${board}/cards/x`]) {
+  for (const address of [`${page.url()}/cards/${card.id}`, `${board}/cards/${randomUUID()}`, `${board}/cards/x`, `${board}/cards/${card.id},`]) {
     await page.goto(address);
     await expect(page.getByRole("heading", { level: 1, name: "Card not found" })).toBeVisible();
   }
