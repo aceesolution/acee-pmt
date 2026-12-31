@@ -8,25 +8,27 @@ base="$(git merge-base "${1:?usage: pr-risk.sh <base>}" HEAD)"
 # Without renames, so that a file moved to a safe folder is named too.
 changed() { git -c core.quotePath=false diff --no-renames --no-ext-diff --name-only "$base" HEAD -- "$@"; }
 
+# Beside the screens. These are safe while everything in them is.
+screens=('src/app/(app)/*.ts*' 'src/components/*.ts*' src/lib/board-groups.ts src/lib/collapsed-list.ts src/lib/focus.ts)
+
 {
-  changed . \
+  changed . "${screens[@]/#/:(exclude)}" \
     ':(exclude)docs/**' ':(exclude)*.md' ':(exclude)tests/**' ':(exclude)public/*.png' \
-    ':(exclude)openapi/**' ':(exclude)src/server/**/openapi*.ts' \
-    ':(exclude)src/app/(app)/*.ts*' ':(exclude)src/components/*.ts*' ':(exclude)src/app/globals.css' \
-    ':(exclude)src/lib/board-groups.ts' ':(exclude)src/lib/collapsed-list.ts' ':(exclude)src/lib/focus.ts'
+    ':(exclude)openapi/**' ':(exclude)src/app/globals.css'
 
   # Not safe, although their folders are. Pages and layouts check the login and the permissions.
   changed ':(glob)src/app/(app)/**/route.ts*' ':(glob)src/app/(app)/**/page.ts*' \
     ':(glob)src/app/(app)/**/layout.ts*' ':(glob)src/app/(app)/**/template.ts*' \
     'src/app/(app)/sign-out-button.tsx' 'src/app/(app)/session-refresh.tsx' tests/integration/page-guards.test.ts
 
-  # Other code beside the screens, unless all that it imports is listed here, before and after the change.
-  safe="react|next|next/(link|navigation|offline)|@/components/.+|\.\.?/.+"
+  # The rest is safe if all that it imports is listed here, before and after the change.
+  safe="react|next|next/(link|navigation|offline)|@/components/[^.]+|\./[^.]+|(\.\./)+(announcer|create-team-first|use-action)"
   safe+="|@/lib/(admin-changes|api-client|app-errors|board-backgrounds|board-groups|collapsed-list|focus|roles|typed)"
-  changed 'src/app/(app)/*.ts*' 'src/components/*.ts*' | while IFS= read -r file; do
-    code="$(git show "$base:$file" 2>/dev/null || true; git show "HEAD:$file" 2>/dev/null || true)"
-    imports="$(grep -oE "(from|import|require) *\(? *[\"'][^\"']+" <<<"$code" | sed -E "s/.*[\"']//" || true)"
-    if grep -qE "use server|process\.env|/api/auth/|[\"']\.[^\"']*/((server|db|lib)[/\"']|load-)" <<<"$code" ||
-      grep -qvE "^($safe)?$" <<<"$imports"; then printf '%s\n' "$file"; fi
+  # Also not safe: an import that is not a plain one, so that it cannot be read here.
+  unsafe="use server|/api/auth/|/load-|innerHTML|InnerHTML|\b(process|fetch|require|cookie|eval)\b|\bfrom */|\bimport *[^ A-Za-z_\${*\"']"
+  changed "${screens[@]}" | while IFS= read -r file; do
+    code="$({ git show "$base:$file" 2>/dev/null || true; git show "HEAD:$file" 2>/dev/null || true; } | tr -s '[:space:]' ' ')"
+    imports="$(grep -oE "\b(from|import) *[\"'][^\"']+" <<<"$code" | sed -E "s/.*[\"']//" || true)"
+    if grep -qE "$unsafe" <<<"$code" || grep -qvE "^($safe)?$" <<<"$imports"; then printf '%s\n' "$file"; fi
   done
 } | sort -u

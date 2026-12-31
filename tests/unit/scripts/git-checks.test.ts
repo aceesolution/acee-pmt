@@ -181,6 +181,7 @@ describe("pr-risk", () => {
     "src/server/auth/session.ts",
     "src/server/teams/service.ts",
     "src/server/a-new-folder/service.ts",
+    "src/server/users/openapi.ts",
     "src/app/api/v1/docs/route.ts",
     "src/app/api/v1/new/route.ts",
     "src/app/login/page.tsx",
@@ -212,7 +213,7 @@ describe("pr-risk", () => {
     expect(risk()).toEqual({ status: 0, output: `${file}\n` });
   });
 
-  it("is quiet about screens, tests, documents and API descriptions", () => {
+  it("is quiet about screens, tests and documents", () => {
     for (const file of [
       "README.md",
       "docs/design-guide/board.png",
@@ -223,8 +224,6 @@ describe("pr-risk", () => {
       "src/app/globals.css",
       "src/components/ui.tsx",
       "src/lib/board-groups.ts",
-      "src/server/users/openapi.ts",
-      "src/server/http/openapi-document.ts",
       "tests/unit/http/handler.test.ts",
     ])
       write(file, 1);
@@ -248,6 +247,17 @@ describe("pr-risk", () => {
     'const auth = await import("@/lib/a-new-helper");',
     "const url = process.env.DATABASE_URL;",
     'await fetch("/api/auth/sign-out", { method: "POST" });',
+    'import { start } from "../worker/index";',
+    'import { start } from "./../worker/index";',
+    'import { LoginForm } from "@/components/../app/login/login-form";',
+    "const auth = await import(`@/lib/auth-client`);",
+    'const auth = await import(\n  "@/lib/auth-client"\n);',
+    'const auth = await import(/* now */ "@/lib/auth-client");',
+    'const auth = require("@/lib/auth-client");',
+    'import { authClient } from\n  "@/lib/auth-client";',
+    'import { authClient } from /* now */ "@/lib/auth-client";',
+    'export * from "@/lib/auth-client";',
+    "<p dangerouslySetInnerHTML={{ __html: title }} />",
   ])(
     "names a component with %s, also when another line changes or it is removed",
     (line) => {
@@ -268,6 +278,13 @@ describe("pr-risk", () => {
       expect(risk().output).toBe(`${file}\n`);
     },
   );
+
+  it("names a helper that is listed as safe when it starts to import something else", () => {
+    write("src/lib/focus.ts", 1);
+    writeFileSync(path.join(repo, "src/lib/focus.ts"), 'import { authClient } from "@/lib/auth-client";\n');
+    commitAll();
+    expect(risk().output).toBe("src/lib/focus.ts\n");
+  });
 
   it("is quiet about a component that imports only what is listed as safe", () => {
     const file = "src/components/people.tsx";
