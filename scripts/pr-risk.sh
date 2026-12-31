@@ -20,9 +20,13 @@ changed() { git -c core.quotePath=false diff --no-renames --no-ext-diff --name-o
     ':(glob)src/app/(app)/**/layout.ts*' ':(glob)src/app/(app)/**/template.ts*' \
     'src/app/(app)/sign-out-button.tsx' 'src/app/(app)/session-refresh.tsx' tests/integration/page-guards.test.ts
 
-  # Other code beside the screens that runs or loads server code, or handles the login, before or after the change.
+  # Other code beside the screens, unless all that it imports is listed here, before and after the change.
+  safe="react|next|next/(link|navigation|offline)|@/components/.+|\.\.?/.+"
+  safe+="|@/lib/(admin-changes|api-client|app-errors|board-backgrounds|board-groups|collapsed-list|focus|roles|typed)"
   changed 'src/app/(app)/*.ts*' 'src/components/*.ts*' | while IFS= read -r file; do
     code="$(git show "$base:$file" 2>/dev/null || true; git show "HEAD:$file" 2>/dev/null || true)"
-    if grep -qE "use server|[\"'](next/headers|[@.][^\"']*/((server|db)[/\"']|lib/(auth-client|env)|load-))" <<<"$code"; then printf '%s\n' "$file"; fi
+    imports="$(grep -oE "(from|import|require) *\(? *[\"'][^\"']+" <<<"$code" | sed -E "s/.*[\"']//" || true)"
+    if grep -qE "use server|process\.env|/api/auth/|[\"']\.[^\"']*/((server|db|lib)[/\"']|load-)" <<<"$code" ||
+      grep -qvE "^($safe)?$" <<<"$imports"; then printf '%s\n' "$file"; fi
   done
 } | sort -u

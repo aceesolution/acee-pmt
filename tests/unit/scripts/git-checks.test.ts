@@ -241,6 +241,13 @@ describe("pr-risk", () => {
     'import { getBoard } from "../../server/boards/service";',
     'import { listUsers } from "@/server/users/service";',
     'import { db } from "@/db/client";',
+    'import { Pool } from "pg";',
+    'import "server-only";',
+    'import { createAuthClient } from "better-auth/react";',
+    'import { startRenewal } from "@/lib/session-renewal";',
+    'const auth = await import("@/lib/a-new-helper");',
+    "const url = process.env.DATABASE_URL;",
+    'await fetch("/api/auth/sign-out", { method: "POST" });',
   ])(
     "names a component with %s, also when another line changes or it is removed",
     (line) => {
@@ -261,6 +268,27 @@ describe("pr-risk", () => {
       expect(risk().output).toBe(`${file}\n`);
     },
   );
+
+  it("is quiet about a component that imports only what is listed as safe", () => {
+    const file = "src/components/people.tsx";
+    write(file, 1);
+    writeFileSync(
+      path.join(repo, file),
+      [
+        '"use client";',
+        'import { useState } from "react";',
+        'import type { Metadata } from "next";',
+        'import Link from "next/link";',
+        'import { useRouter } from "next/navigation";',
+        'import { buttonClass } from "@/components/ui";',
+        'import { api } from "@/lib/api-client";',
+        'import { useAction } from "../../use-action";',
+        'import { List } from "./list";',
+      ].join("\n"),
+    );
+    commitAll();
+    expect(risk()).toEqual({ status: 0, output: "" });
+  });
 
   it("names a sensitive file that is deleted or moved to a screen", () => {
     git("switch", "--quiet", "master");
