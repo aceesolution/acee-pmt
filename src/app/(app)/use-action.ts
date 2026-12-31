@@ -3,7 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useRef, useState, useTransition } from "react";
 import { type ActionFailure, actionFailure } from "@/lib/app-errors";
-import { ApiClientError } from "@/lib/api-client";
+import { ApiClientError, isOtherUser } from "@/lib/api-client";
 import { useAnnounce } from "./announcer";
 
 /**
@@ -40,7 +40,9 @@ export function useAction() {
         router.refresh();
         return;
       }
-      setError(failure);
+      // The page of the next person replaces this one, and its message with it.
+      if (isOtherUser(err)) announce(failure.message, true, true);
+      else setError(failure);
       // The change did not fit what is there now, so this page may be showing old values.
       if (err instanceof ApiClientError && err.code === "CONFLICT") startRefresh(() => router.refresh());
       busy.current = false;

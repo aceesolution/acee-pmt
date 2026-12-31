@@ -10,18 +10,38 @@ export class ApiClientError extends Error {
   }
 }
 
+let pageUser: string | undefined;
+
+/** Whose page this is. The server refuses a call when someone else has logged in since. */
+export function setPageUser(id: string): void {
+  pageUser = id;
+}
+
+export const getPageUser = () => pageUser;
+
+/** The call was refused because the page is not for the person who is logged in now. */
+export const isOtherUser = (err: unknown) => err instanceof ApiClientError && err.details.otherUser === true;
+
 /**
  * Browser-side call to /api/v1 with the session cookie. Throws ApiClientError on non-2xx, and when
- * there is no answer or the answer is not JSON (a proxy's error page).
+ * there is no answer or the answer is not JSON (a proxy's error page). `user` is for a call that
+ * belongs to an earlier one: the page can be someone else's by now.
  */
-export async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+export async function api<T>(
+  path: string,
+  init: { method?: string; body?: unknown; user?: string } = {},
+): Promise<T> {
+  const user = init.user ?? pageUser;
   const hasBody = init.body !== undefined;
   let res: Response;
   let data;
   try {
     res = await fetch(`/api/v1${path}`, {
       method: init.method ?? "GET",
-      headers: hasBody ? { "content-type": "application/json" } : undefined,
+      headers: {
+        ...(hasBody && { "content-type": "application/json" }),
+        ...(user && { "x-page-user": user }),
+      },
       body: hasBody ? JSON.stringify(init.body) : undefined,
       credentials: "same-origin",
     });

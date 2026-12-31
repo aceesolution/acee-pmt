@@ -310,15 +310,157 @@ for (const place of ["the login page", "another website"]) {
   });
 }
 
+test("a tab that was left open goes to the login page after logging out in another tab", async ({ page, context }) => {
+  await halfTyped(page);
+  // A form that was sent before the scripts loaded. Loading that page again would send it again.
+  await page.evaluate(() => {
+    const form = document.body.appendChild(document.createElement("form"));
+    form.method = "post";
+    form.submit();
+  });
+  await expect(page.getByLabel("Card title")).toHaveValue("Half typed");
+  const sent: string[] = [];
+  page.on("request", (request) => void (request.isNavigationRequest() && sent.push(request.method())));
+  const other = await context.newPage();
+  await other.goto("/");
+  await other.getByRole("button", { name: "Log out" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  expect(sent).not.toContain("POST");
+});
+
+test("a card sent from the page of the last person is not added under the next one", async ({ page, context }) => {
+  const { user, board, form, input } = await halfTyped(page);
+  await context.clearCookies();
+  const other = await context.newPage();
+  const next = await createMember("team_lead");
+  await logInAs(other, next);
+  await input.press("Enter");
+  await expect(page.getByRole("banner")).toContainText(next.name);
+  await expect(page.getByRole("banner")).not.toContainText(user.name);
+  await expect(form).toBeHidden();
+  const alert = page.getByRole("alert").filter({ hasText: "Someone else has logged in, so this was not saved." });
+  await expect(alert).toBeVisible();
+  expect(await kept(page)).not.toContain("Half typed");
+  // A link that is followed right now can load a whole new page.
+  await page.reload();
+  await alert.getByRole("button", { name: "Dismiss" }).click();
+  await page.reload();
+  await hydrated(page.getByRole("button", { name: "Log out" }));
+  await expect(alert).toBeHidden();
+  await other.goto(board);
+  await expect(other.getByRole("button", { name: "Star this board" })).toBeVisible();
+  await expect(other.getByRole("listitem").filter({ hasText: "Half typed" })).toBeHidden();
+});
+
+test("the message about a refused change is gone after a logout", async ({ page, context }) => {
+  const { input } = await halfTyped(page);
+  const next = await createMember("team_lead");
+  await context.clearCookies();
+  await logInAs(await context.newPage(), next);
+  await input.press("Enter");
+  const alert = page.getByRole("alert").filter({ hasText: "Someone else has logged in" });
+  await expect(alert).toBeVisible();
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  await logInAs(page, next);
+  await hydrated(page.getByRole("button", { name: "Log out" }));
+  await page.waitForTimeout(500); // It would be shown a moment after the page.
+  await expect(alert).toBeHidden();
+});
+
+test("a login page that was open during a logout in another tab does not load the app twice", async ({ page, context }) => {
+  const user = await createMember("member");
+  await page.goto("/login");
+  await hydrated(page.getByRole("button", { name: "Log in" }));
+  const other = await context.newPage();
+  await logInAs(other, user);
+  await other.getByRole("button", { name: "Log out" }).click();
+  await expect(other).toHaveURL(/\/login/);
+  let loads = 0;
+  page.on("request", (request) => void (request.isNavigationRequest() && loads++));
+  await page.getByLabel("Email").fill(user.email);
+  await page.getByLabel("Password").fill(user.password);
+  await page.getByRole("button", { name: "Log in" }).click();
+  await hydrated(page.getByRole("button", { name: "Log out" }));
+  await page.waitForTimeout(500);
+  expect(loads).toBe(0);
+});
+
+test("a card whose answer got lost before someone else logged in may have been saved", async ({ page, context }) => {
+  const { input } = await halfTyped(page);
+  const next = await createMember("team_lead");
+  await loseAnswer(page, async () => {
+    await context.clearCookies();
+    await logInAs(await context.newPage(), next);
+  });
+  await input.press("Enter");
+  await expect(page.getByRole("banner")).toContainText(next.name);
+  const alert = page.getByRole("alert").filter({ hasText: "Someone else has logged in" });
+  await expect(alert).toContainText("may have been saved");
+  await expect(alert).not.toContainText("not saved");
+});
+
+test("a page that was still loading during a logout in another tab loads again, once", async ({ page }) => {
+  await logInAs(page, await createMember("member"));
+  // Before the scripts of the page. The value stays the same when it loads again.
+  await page.addInitScript(() => {
+    if (!localStorage.getItem("logged-out")) localStorage.setItem("logged-out", String(Date.now()));
+  });
+  let loads = 0;
+  page.on("request", (request) => void (request.isNavigationRequest() && loads++));
+  await page.goto("/");
+  await expect.poll(() => loads).toBe(2);
+  await hydrated(page.getByRole("button", { name: "Log out" }));
+  expect(loads).toBe(2);
+});
+
+test("a tab that was left open can still be used when the same person logs in again", async ({ page, context }) => {
+  const { user, input } = await halfTyped(page);
+  await context.clearCookies();
+  await logInAs(await context.newPage(), user);
+  await input.press("Enter");
+  await expect(page.getByRole("listitem").filter({ hasText: "Half typed" })).toBeVisible();
+});
+
 test("the next person does not get the text through links in a tab that was left open", async ({ page, context }) => {
   const { board, form } = await halfTyped(page);
   await context.clearCookies();
-  await logInAs(await context.newPage(), await createMember("team_lead"));
+  const next = await createMember("team_lead");
+  await logInAs(await context.newPage(), next);
   await homeLink(page).click();
+  await expect(page.getByRole("banner")).toContainText(next.name);
   await page.getByRole("main").locator(`a[href="${new URL(board).pathname}"]`).first().click();
   await expect(page.getByRole("button", { name: "Star this board" })).toBeVisible();
   await expect(form).toBeHidden();
   expect(await kept(page)).not.toContain("Half typed");
+});
+
+test("a link in a tab that was left open shows the next person, whose changes are saved", async ({ page, context }) => {
+  await logInAs(page, await createMember("admin"));
+  await context.clearCookies();
+  const next = await createMember("admin");
+  await logInAs(await context.newPage(), next);
+  await page.getByRole("banner").getByRole("link", { name: "Teams" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Teams" })).toBeVisible();
+  await expect(page.getByRole("banner")).toContainText(next.name);
+  const name = page.getByLabel("Team name");
+  await hydrated(name);
+  const team = uniqueName();
+  await name.fill(team);
+  await name.press("Enter");
+  await expect(page.getByRole("main").getByText(team).first()).toBeVisible();
+});
+
+test("a board opened from the page of the last person shows the next one", async ({ page, context }) => {
+  const { board } = await halfTyped(page);
+  await homeLink(page).click();
+  await expect(home(page)).toBeVisible();
+  await context.clearCookies();
+  const next = await createMember("team_lead");
+  await logInAs(await context.newPage(), next);
+  await page.getByRole("main").locator(`a[href="${new URL(board).pathname}"]`).first().click();
+  await expect(page.getByRole("button", { name: "Star this board" })).toBeVisible();
+  await expect(page.getByRole("banner")).toContainText(next.name);
 });
 
 /**
@@ -329,10 +471,13 @@ const logOutUnheard = (page: Page) =>
   page.evaluate(() => [localStorage, sessionStorage].forEach((store) => store.setItem("logged-out", "while asleep")));
 
 for (const wakes of ["pageshow", "visibilitychange"]) {
-  test(`a page that wakes up after a logout forgets what was typed (${wakes})`, async ({ page }) => {
+  test(`a page that wakes up after a logout loads again without what was typed (${wakes})`, async ({ page }) => {
     const { form } = await halfTyped(page);
     await logOutUnheard(page);
+    const loaded = page.waitForEvent("load");
     await page.evaluate((type) => document.dispatchEvent(new Event(type, { bubbles: true })), wakes);
+    await loaded;
+    await hydrated(page.getByRole("button", { name: "Star this board" }));
     await expect(form).toBeHidden();
     expect(await kept(page)).not.toContain("Half typed");
   });

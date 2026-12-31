@@ -6,6 +6,7 @@ import { useState } from "react";
 import { AuthCard, ErrorText, Field, SubmitButton, linkClass } from "@/components/ui";
 import { authClient } from "@/lib/auth-client";
 import { authError, loginError, loginNotice } from "@/lib/auth-messages";
+import { noticeLogin } from "@/lib/typed";
 
 export function LoginForm() {
   const router = useRouter();
@@ -26,6 +27,7 @@ export function LoginForm() {
       setError(loginError(failed));
       return;
     }
+    noticeLogin();
     // Still pending: this page is on its way out.
     router.push("/");
     router.refresh();

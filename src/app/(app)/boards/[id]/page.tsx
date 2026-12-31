@@ -42,7 +42,6 @@ export default async function BoardPage({ params }: PageProps<"/boards/[id]">) {
           canManage={canOnTeam(user, "boards.manage", board.teamId)}
         />
       </div>
-      {/* Also here: a link does not load the layout again, so that can still have the last person. */}
       <TypedBy key={user.id} user={user.id}>
         <Lists
           boardId={board.id}

@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -79,6 +79,11 @@ describe("signed-in pages", () => {
   it.each(signedInPages)("%s sends a signed-out visitor to login before reading anything", async (page) => {
     await expect(openPage(page)).rejects.toMatchObject(redirectTo("/login"));
     for (const read of reads()) expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each(signedInPages)("%s says who it was made for", (page) => {
+    // A link does not load the layout again, so the page has to notice that someone else logged in.
+    expect(readFileSync(path.join(APP_DIR, page, "page.tsx"), "utf8")).toMatch(/<TypedBy .*user=\{\w+\.id\}/);
   });
 
   it.each(adminPages)("%s sends a member home before reading anything", async (page) => {

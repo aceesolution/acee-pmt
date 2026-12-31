@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { PageHeading } from "@/components/ui";
 import { formatDateTime } from "@/lib/admin-changes";
+import { TypedBy } from "@/lib/typed";
 import { requireAdmin } from "@/server/auth/guards";
 import { listPendingInvites } from "@/server/invites/service";
 import { listTeams } from "@/server/teams/service";
@@ -23,6 +24,7 @@ export default async function UsersPage() {
   // Only what the browser needs: field by field, never a whole row.
   return (
     <div className="space-y-8">
+      <TypedBy user={me.id} />
       <PageHeading>Users</PageHeading>
       <InviteForm teams={teams.map(({ id, name }) => ({ id, name }))} />
       <PendingInvites
