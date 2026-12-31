@@ -1,4 +1,4 @@
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { cache } from "react";
 import { requireUser } from "@/server/auth/guards";
 import { getBoard } from "@/server/boards/service";
@@ -12,6 +12,8 @@ export const loadBoard = cache(async (rawId: string) => {
   assertCan(user, "boards.view");
   const id = idSchema.safeParse(rawId);
   if (!id.success) notFound();
+  // The pop-up of a card keeps the board's page only while the address of the board stays the same.
+  if (id.data !== rawId) redirect(`/boards/${id.data}`);
   try {
     return { user, ...(await getBoard(user, id.data)) };
   } catch (err) {

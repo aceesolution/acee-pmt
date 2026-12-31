@@ -172,3 +172,14 @@ test("after logging out, home leads to the login page", async ({ page }) => {
   await page.goto("/");
   await expect(page).toHaveURL(/\/login$/);
 });
+
+test("a link on the login page that is used while offline says why it waits", async ({ page, context }) => {
+  await page.goto("/login");
+  const forgot = page.getByRole("link", { name: "Forgot password?" });
+  await hydrated(forgot);
+  await context.setOffline(true);
+  await forgot.click();
+  await expect(page.getByRole("status").filter({ hasText: "You are offline" })).toBeVisible();
+  await context.setOffline(false);
+  await expect(page).toHaveURL(/\/forgot-password$/);
+});

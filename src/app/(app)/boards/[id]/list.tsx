@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { secondaryButtonClass } from "@/components/ui";
 import { useCollapsedList } from "@/lib/collapsed-list";
@@ -133,8 +134,15 @@ export function List({ boardId, column, cards, canManage, adding, settings, edit
             className="min-h-0 flex-1 shrink-[99999] space-y-2 overflow-y-auto overscroll-y-contain rounded-b-xl px-2 pbe-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink"
           >
             {cards.map((card) => (
-              <li key={card.id} className="rounded-lg border border-line bg-card px-3 py-2 text-sm wrap-anywhere">
-                {card.title}
+              <li key={card.id}>
+                <Link
+                  href={`/boards/${boardId}/cards/${card.id}`}
+                  // A board can have hundreds of cards.
+                  prefetch={false}
+                  className="block rounded-lg border border-line bg-card px-3 py-2 text-sm wrap-anywhere hover:border-line-strong focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink active:bg-board"
+                >
+                  {card.title}
+                </Link>
               </li>
             ))}
           </ul>
