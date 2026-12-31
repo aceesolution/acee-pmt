@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { PageHeading } from "@/components/ui";
+import { TypedBy } from "@/lib/typed";
 import { requireAdmin } from "@/server/auth/guards";
 import { listProjects } from "@/server/projects/service";
 import { listTeams } from "@/server/teams/service";
@@ -9,7 +10,7 @@ import { ProjectsManager } from "./projects-manager";
 export const metadata: Metadata = { title: "Projects · Team Board" };
 
 export default async function ProjectsPage() {
-  await requireAdmin();
+  const me = await requireAdmin();
   const [projects, teams, users] = await Promise.all([
     listProjects({ includeArchived: true }),
     listTeams(),
@@ -20,6 +21,7 @@ export default async function ProjectsPage() {
 
   return (
     <div className="space-y-6">
+      <TypedBy user={me.id} />
       <PageHeading>Projects</PageHeading>
       <ProjectsManager
         projects={projects.map((p) => ({

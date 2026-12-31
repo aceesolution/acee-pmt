@@ -4,6 +4,7 @@ import { boardTone } from "@/components/board-tone";
 import { PageHeading } from "@/components/ui";
 import { groupBoards } from "@/lib/board-groups";
 import { roleLabels } from "@/lib/roles";
+import { TypedBy } from "@/lib/typed";
 import { requireUser } from "@/server/auth/guards";
 import { listBoards } from "@/server/boards/service";
 import { assertCan, canOnTeam } from "@/server/permissions/permissions";
@@ -23,6 +24,7 @@ export default async function HomePage() {
 
   return (
     <div className="space-y-8">
+      <TypedBy user={user.id} />
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="min-w-0 space-y-1">
           <PageHeading>Welcome, {user.name}</PageHeading>

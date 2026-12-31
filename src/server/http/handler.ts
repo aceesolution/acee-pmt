@@ -37,6 +37,7 @@ export function handler<S extends Schemas = Record<never, never>, A extends bool
       if (options.auth !== false && !user) {
         throw new ApiError("UNAUTHENTICATED", "Log in to continue");
       }
+      if (options.auth !== false) assertMadeForThisUser(req, user);
       const params = options.params ? parse(options.params, (await context?.params) ?? {}) : undefined;
       const query = options.query
         ? parse(options.query, Object.fromEntries(new URL(req.url).searchParams))
@@ -63,6 +64,19 @@ function assertSameOriginForCookieMutation(req: Request): void {
   const origin = req.headers.get("origin");
   if (origin && origin !== new URL(env().APP_URL).origin) {
     throw new ApiError("FORBIDDEN", "Cross-site request blocked");
+  }
+}
+
+/**
+ * A tab can still show the page of the last person after someone else logged in. The web app says
+ * whose page it is, so that nothing is saved under the wrong name.
+ */
+function assertMadeForThisUser(req: Request, user: SessionUser | null): void {
+  const madeFor = req.headers.get("x-page-user");
+  if (madeFor && madeFor !== user?.id) {
+    throw new ApiError("CONFLICT", "Someone else has logged in, so this was not saved. Check the page and try again.", {
+      otherUser: true,
+    });
   }
 }
 
