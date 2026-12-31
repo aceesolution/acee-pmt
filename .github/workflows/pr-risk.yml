@@ -30,7 +30,8 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         # HEAD is the test merge. It can still be with the old base after the base was changed, so HEAD^1 is used
         # only once the pull request is merged: the base has all of its changes then.
-        # The base's own copy of the script, so that a pull request cannot take itself off the list.
+        # The base's own copy of the script, so that a change to the script does not count yet.
+        # A change to this workflow file does, so it can still skip the label. This is a reminder, not a lock.
         run: |
           base="origin/$BASE_REF"
           if git merge-base --is-ancestor HEAD^2 "$base"; then base="HEAD^1"; fi
