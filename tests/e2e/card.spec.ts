@@ -122,6 +122,28 @@ test("a card that cannot be read leaves the board as it was, and can be tried ag
   await expect(draft).toHaveValue("Half typed");
 });
 
+test("trying a card again while nothing can be read leaves the board as it was", async ({ page }) => {
+  await boardWithCard(page, "Try me");
+  await page.getByRole("button", { name: "Settings for Review", exact: true }).click();
+  const name = page.getByRole("textbox", { name: "List name", includeHidden: true }).first();
+  await name.fill("Half typed");
+  await query("alter table boards rename to boards_away");
+  try {
+    await cardLink(page, "Try me").click();
+    const tryAgain = popUp(page).getByRole("button", { name: "Try again" });
+    const answer = page.waitForResponse((response) => response.url().includes("/api/v1/boards/"));
+    await tryAgain.click();
+    await (await answer).finished();
+    await page.waitForTimeout(500); // The board would be gone a moment after the answer.
+    await expect(name).toHaveValue("Half typed");
+  } finally {
+    await query("alter table boards_away rename to boards");
+  }
+  await popUp(page).getByRole("button", { name: "Try again" }).click();
+  await expect(popUp(page).getByRole("heading", { name: "Try me" })).toBeVisible();
+  await expect(name).toHaveValue("Half typed");
+});
+
 /** Opens a card over its board, with no copy of the board left, so that going back has to load it. */
 async function openWithSlowBoard(page: Page) {
   const { board } = await boardWithCard(page, "Slow");
