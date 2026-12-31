@@ -352,6 +352,22 @@ test("a card sent from the page of the last person is not added under the next o
   await expect(other.getByRole("listitem").filter({ hasText: "Half typed" })).toBeHidden();
 });
 
+test("the message about a refused change is gone after a logout", async ({ page, context }) => {
+  const { input } = await halfTyped(page);
+  const next = await createMember("team_lead");
+  await context.clearCookies();
+  await logInAs(await context.newPage(), next);
+  await input.press("Enter");
+  const alert = page.getByRole("alert").filter({ hasText: "Someone else has logged in" });
+  await expect(alert).toBeVisible();
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  await logInAs(page, next);
+  await hydrated(page.getByRole("button", { name: "Log out" }));
+  await page.waitForTimeout(500); // It would be shown a moment after the page.
+  await expect(alert).toBeHidden();
+});
+
 test("a card whose answer got lost before someone else logged in may have been saved", async ({ page, context }) => {
   const { input } = await halfTyped(page);
   const next = await createMember("team_lead");

@@ -2,20 +2,22 @@
 
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { secondaryButtonClass } from "@/components/ui";
+import { lastLogout } from "@/lib/typed";
 
 const AnnounceContext = createContext<(message: string, failed?: boolean, keep?: boolean) => void>(() => {});
 
 const KEPT = "failure";
-/** For a whole new page of this tab, until it is dismissed. Without storage it is only on this page. */
+/** For a whole new page of this tab, until it is dismissed or someone logs out. Without storage it is only on this page. */
 function keepFailure(message: string) {
   try {
-    if (message) sessionStorage.setItem(KEPT, message);
+    if (message) sessionStorage.setItem(KEPT, `${lastLogout()}|${message}`);
     else sessionStorage.removeItem(KEPT);
   } catch {}
 }
 function keptFailure() {
   try {
-    return sessionStorage.getItem(KEPT);
+    const [logout, message] = sessionStorage.getItem(KEPT)?.split("|") ?? [];
+    return logout === lastLogout() ? message : null;
   } catch {
     return null;
   }

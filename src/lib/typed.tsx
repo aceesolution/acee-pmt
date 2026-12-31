@@ -95,6 +95,15 @@ function forgetAfterLogout(): void {
   }
 }
 
+/** When someone last logged out of this browser. */
+export function lastLogout(): string {
+  try {
+    return localStorage.getItem(LOGOUT) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 /** For every page, also the ones without a login. */
 export function ForgetTyped() {
   useEffect(() => {
