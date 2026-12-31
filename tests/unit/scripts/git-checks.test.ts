@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -258,6 +258,12 @@ describe("pr-risk", () => {
     'import { authClient } from /* now */ "@/lib/auth-client";',
     'export * from "@/lib/auth-client";',
     "<p dangerouslySetInnerHTML={{ __html: title }} />",
+    'box.insertAdjacentHTML("beforeend", title);',
+    "box.outerHTML = title;",
+    "<iframe srcDoc={title} />",
+    "document.write(title);",
+    'navigator.sendBeacon("/api/v1/cards", title);',
+    "const request = new XMLHttpRequest();",
   ])(
     "names a component with %s, also when another line changes or it is removed",
     (line) => {
@@ -284,6 +290,38 @@ describe("pr-risk", () => {
     writeFileSync(path.join(repo, "src/lib/focus.ts"), 'import { authClient } from "@/lib/auth-client";\n');
     commitAll();
     expect(risk().output).toBe("src/lib/focus.ts\n");
+  });
+
+  it.each([
+    ["a name that git writes in quotes", 'src/components/q"q.tsx', (file: string) => write(file, 1)],
+    ["a link to another file", "src/components/people.ts", (file: string) => symlinkSync("../server/people.ts", file)],
+  ])("names a component with %s", (_, file, make) => {
+    write("src/components/ui.tsx", 1);
+    make(file.includes('"') ? file : path.join(repo, file));
+    commitAll();
+    expect(risk().output).toContain(file.replace('"', '\\"'));
+  });
+
+  it("names a component whose first line is a new import, also when the old file had no last line break", () => {
+    const file = "src/components/people.ts";
+    write(file, 1);
+    writeFileSync(path.join(repo, file), "export default a");
+    commitAll();
+    git("branch", "--quiet", "--force", "master", "feat/a");
+    writeFileSync(path.join(repo, file), 'import "@/lib/auth-client";\nexport default a');
+    commitAll();
+    expect(risk().output).toBe(`${file}\n`);
+  });
+
+  // The script does not look inside what a component imports. It knows these files by their names.
+  it("knows every file among our screens that uses the server: call a new one load-*", () => {
+    for (const folder of ["src/app/(app)", "src/components"])
+      cpSync(path.join(root, folder), path.join(repo, folder), { recursive: true });
+    commitAll();
+    const known = /\/(page|layout|load-[^/]+|sign-out-button|session-refresh)\.tsx?$/;
+    const named = risk().output.trim().split("\n");
+    expect(named).toContain("src/app/(app)/page.tsx");
+    expect(named.filter((file) => !known.test(file))).toEqual([]);
   });
 
   it("is quiet about a component that imports only what is listed as safe", () => {

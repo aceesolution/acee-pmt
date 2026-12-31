@@ -24,11 +24,11 @@ screens=('src/app/(app)/*.ts*' 'src/components/*.ts*' src/lib/board-groups.ts sr
   # The rest is safe if all that it imports is listed here, before and after the change.
   safe="react|next|next/(link|navigation|offline)|@/components/[^.]+|\./[^.]+|(\.\./)+(announcer|create-team-first|use-action)"
   safe+="|@/lib/(admin-changes|api-client|app-errors|board-backgrounds|board-groups|collapsed-list|focus|roles|typed)"
-  # Also not safe: an import that is not a plain one, so that it cannot be read here.
-  unsafe="use server|/api/auth/|/load-|innerHTML|InnerHTML|\b(process|fetch|require|cookie|eval)\b|\bfrom */|\bimport *[^ A-Za-z_\${*\"']"
+  # Also not safe: what cannot be read here, like an import that is not a plain one, a link (120000) or a name in quotes.
+  unsafe="use server|/api/auth/|/load-|HTML\b|HTMLUnsafe|srcDoc|document\.write|sendBeacon|XMLHttpRequest|\b(process|fetch|require|cookie|eval)\b|\bfrom */|\bimport *[^ A-Za-z_\${*\"']|^120000|^\""
   changed "${screens[@]}" | while IFS= read -r file; do
-    code="$({ git show "$base:$file" 2>/dev/null || true; git show "HEAD:$file" 2>/dev/null || true; } | tr -s '[:space:]' ' ')"
+    code="$file $(for at in "$base" HEAD; do git show "$at:$file" 2>/dev/null || true; echo; done | tr -s '[:space:]' ' ')"
     imports="$(grep -oE "\b(from|import) *[\"'][^\"']+" <<<"$code" | sed -E "s/.*[\"']//" || true)"
-    if grep -qE "$unsafe" <<<"$code" || grep -qvE "^($safe)?$" <<<"$imports"; then printf '%s\n' "$file"; fi
+    if grep -qE "$unsafe" <<<"$(git ls-tree HEAD -- "$file")"$'\n'"$code" || grep -qvE "^($safe)?$" <<<"$imports"; then printf '%s\n' "$file"; fi
   done
 } | sort -u
