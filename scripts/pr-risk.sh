@@ -16,17 +16,18 @@ screens=('src/app/(app)/*.ts*' 'src/components/*.ts*' src/lib/board-groups.ts sr
     ':(exclude)docs/**' ':(exclude)*.md' ':(exclude)tests/**' ':(exclude)public/*.png' \
     ':(exclude)openapi/**' ':(exclude)src/app/globals.css'
 
-  # Not safe, although their folders are. Pages and layouts check the login and the permissions.
+  # Not safe, although their folders are. Pages and layouts check the login and the permissions, and these tests check them.
   changed ':(glob)src/app/(app)/**/route.ts*' ':(glob)src/app/(app)/**/page.ts*' \
     ':(glob)src/app/(app)/**/layout.ts*' ':(glob)src/app/(app)/**/template.ts*' \
-    'src/app/(app)/sign-out-button.tsx' 'src/app/(app)/session-refresh.tsx' tests/integration/page-guards.test.ts
+    'src/app/(app)/sign-out-button.tsx' 'src/app/(app)/session-refresh.tsx' \
+    tests/integration/{page-guards.test.ts,setup.ts,helpers} 'tests/integration/auth*' 'tests/integration/session*' tests/unit/permissions
 
   # The rest is safe if all that it imports is listed here, before and after the change.
   safe="react|next|next/(link|navigation|offline)|@/components/[^.]+|\./[^.]+|(\.\./)+(announcer|change-board|create-team-first|use-action|use-draft)"
   safe+="|@/lib/(admin-changes|api-client|app-errors|board-backgrounds|board-groups|collapsed-list|focus|roles|typed)"
   # Also not safe: what cannot be read here, like an import that is not a plain one, a link (120000) or a name in quotes.
   # A word like fetch is fine in a sentence, where another word follows it.
-  unsafe="use server|/api/auth/|/load-|HTML\b|HTMLUnsafe|srcDoc|document\.write|sendBeacon|XMLHttpRequest|WebSocket|EventSource|cookieStore|serviceWorker|\b(Shared)?Worker\b|<form\b[^>]* action=|\bformAction=|ContextualFragment|createElement(NS)?\([^)]*[\"'\`](script|iframe|object|embed)|<(script|iframe|object|embed)\b|\bFunction\b|\b(process|fetch|require|cookie|eval)\b *([^ a-z]|(as|satisfies)\b)|\bfrom */|\bimport *[^ A-Za-z_\${*\"']|^120000|^\""
+  unsafe="use server|/api/auth/|/load-|HTML\b|HTMLUnsafe|srcDoc|document\.write|sendBeacon|XMLHttpRequest|WebSocket|EventSource|cookieStore|serviceWorker|\b(Shared)?Worker\b|<form\b([^>]|=>)* action=|\bformAction=|ContextualFragment|createElement(NS)?\([^;]*[\"'\`](script|iframe|object|embed)|<(script|iframe|object|embed)\b|\bFunction\b|\b(process|fetch|require|cookie|eval)\b *([^ a-z]|(as|satisfies)\b)|\bfrom */|\bimport *[^ A-Za-z_\${*\"']|^120000|^\""
   # An import of only types is gone when the app runs. A word like fetch at the end of a line is not in a sentence.
   changed "${screens[@]}" | while IFS= read -r file; do
     code="$file $(for at in "$base" HEAD; do git show "$at:$file" 2>/dev/null || true; echo; done | sed -E 's/(process|fetch|require|cookie|eval)[[:space:]]*$/\1;/' | tr -s '[:space:]' ' ' | sed -E "s/import type (\{[^{}]*\}|\* as [A-Za-z0-9_]+|[A-Za-z0-9_]+) from *[\"'][^\"']*[\"']//g")"

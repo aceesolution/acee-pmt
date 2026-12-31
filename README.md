@@ -60,7 +60,7 @@ The default branch is `main`. CI ([.github/workflows/ci.yml](.github/workflows/c
 
 - **Commit messages** are one line, `type(scope): summary`, of at most 72 characters. A git hook ([.githooks/commit-msg](.githooks/commit-msg)) refuses anything else. `pnpm install` turns it on.
 - **Pull requests** get a warning above 400 changed lines and fail above 600 ([scripts/pr-size.sh](scripts/pr-size.sh)). Documents, generated files, deleted files and renames do not count. If a pull request cannot be split, add the label `large-pr`. To check a branch yourself: `scripts/pr-size.sh main`.
-- **Risky changes** (anything except documents, tests and components without server code) get the label `needs-developer-review` ([scripts/pr-risk.sh](scripts/pr-risk.sh)). The label does not stop a merge. On a pull request from a fork the check fails, and you add the label by hand and run the check again. A developer must read all of them before launch, merged ones too, and remove the label from each one after reading it.
+- **Risky changes** (anything except documents, most tests and components without server code) get the label `needs-developer-review` ([scripts/pr-risk.sh](scripts/pr-risk.sh)). The label does not stop a merge. On a pull request from a fork the check fails, and you add the label by hand and run the check again. A developer must read all of them before launch, merged ones too, and remove the label from each one after reading it.
 
 ## Production
 
