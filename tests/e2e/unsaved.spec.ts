@@ -368,6 +368,24 @@ test("the message about a refused change is gone after a logout", async ({ page,
   await expect(alert).toBeHidden();
 });
 
+test("a login page that was open during a logout in another tab does not load the app twice", async ({ page, context }) => {
+  const user = await createMember("member");
+  await page.goto("/login");
+  await hydrated(page.getByRole("button", { name: "Log in" }));
+  const other = await context.newPage();
+  await logInAs(other, user);
+  await other.getByRole("button", { name: "Log out" }).click();
+  await expect(other).toHaveURL(/\/login/);
+  let loads = 0;
+  page.on("request", (request) => void (request.isNavigationRequest() && loads++));
+  await page.getByLabel("Email").fill(user.email);
+  await page.getByLabel("Password").fill(user.password);
+  await page.getByRole("button", { name: "Log in" }).click();
+  await hydrated(page.getByRole("button", { name: "Log out" }));
+  await page.waitForTimeout(500);
+  expect(loads).toBe(0);
+});
+
 test("a card whose answer got lost before someone else logged in may have been saved", async ({ page, context }) => {
   const { input } = await halfTyped(page);
   const next = await createMember("team_lead");

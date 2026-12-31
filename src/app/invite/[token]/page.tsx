@@ -8,6 +8,7 @@ import { api } from "@/lib/api-client";
 import { authClient } from "@/lib/auth-client";
 import { authError, inviteFailure } from "@/lib/auth-messages";
 import { MIN_PASSWORD_LENGTH, passwordProblem } from "@/lib/password-policy";
+import { noticeLogin } from "@/lib/typed";
 
 type FieldError = { field: "name" | "password" | "confirm"; message: string };
 
@@ -52,6 +53,7 @@ export default function AcceptInvitePage() {
       router.push("/login?created=1");
       return;
     }
+    noticeLogin();
     router.push("/");
     router.refresh();
   }

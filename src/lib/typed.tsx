@@ -95,6 +95,12 @@ function forgetAfterLogout(): void {
   }
 }
 
+/** What this tab asks for after a login is up to date, although someone logged out while it showed the login page. */
+export function noticeLogin(): void {
+  forgetAfterLogout();
+  outdated = false;
+}
+
 /** When someone last logged out of this browser. */
 export function lastLogout(): string {
   try {
