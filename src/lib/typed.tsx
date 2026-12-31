@@ -110,6 +110,14 @@ export function lastLogout(): string {
   }
 }
 
+/**
+ * The way out when a login has ended. A whole new page, because this one shows someone's work, and
+ * without a connection the router would leave it there.
+ */
+export function leaveForLogin(): void {
+  location.replace("/login");
+}
+
 /** For every page, also the ones without a login. */
 export function ForgetTyped() {
   useEffect(() => {

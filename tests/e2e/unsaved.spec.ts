@@ -89,21 +89,43 @@ test("the next person in the same tab does not get what someone else typed", asy
 });
 
 test("what is typed while logging out is not kept", async ({ page }) => {
-  const { input } = await halfTyped(page);
+  await halfTyped(page);
   const load = Promise.withResolvers<void>();
-  await page.route(pageData, async (route) => {
+  await page.route(/\/login$/, async (route) => {
     await load.promise;
-    await route.fulfill({ status: 502, contentType: "text/html", body: "Bad gateway" });
+    await route.continue();
   });
-  const leaving = page.waitForRequest(/\/login\?_rsc=/);
+  // Playwright waits for a page that is loading, so this types from inside the page that is being left.
+  const typed = page.evaluate(async () => {
+    const field = () => document.querySelector<HTMLInputElement>("form[aria-label='Add a card to Review'] input");
+    const until = async (done: () => boolean) => {
+      while (!done()) await new Promise((resolve) => setTimeout(resolve, 20));
+    };
+    await until(() => !field());
+    document.querySelector<HTMLButtonElement>("button[aria-label='Add a card to Review']")!.click();
+    await until(() => !!field());
+    field()!.focus();
+    document.execCommand("insertText", false, "Typed later");
+    return field()!.value;
+  });
   await page.getByRole("button", { name: "Log out" }).click();
-  await leaving;
-  await expect(input).toBeHidden();
-  await page.getByRole("button", { name: "Add a card to Review", exact: true }).click();
-  await input.fill("Typed later");
+  expect(await typed).toBe("Typed later");
   load.resolve();
   await expect(page.getByLabel("Email")).toBeVisible();
   expect(await kept(page)).not.toContain("Typed later");
+});
+
+test("a link that is used while offline waits, and what is typed stays on screen", async ({ page, context }) => {
+  const { board, input } = await halfTyped(page);
+  const offline = page.getByRole("status").filter({ hasText: "You are offline" });
+  await context.setOffline(true);
+  await homeLink(page).click();
+  await expect(offline).toBeVisible();
+  await expect(input).toHaveValue("Half typed");
+  await expect(page).toHaveURL(board);
+  await context.setOffline(false);
+  await expect(page).not.toHaveURL(board);
+  await expect(offline).toBeHidden();
 });
 
 test("a card: says that it may have been saved when the page loads before the answer", async ({ page }) => {

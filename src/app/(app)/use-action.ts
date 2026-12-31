@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useRef, useState, useTransition } from "react";
 import { type ActionFailure, actionFailure } from "@/lib/app-errors";
 import { ApiClientError, isOtherUser } from "@/lib/api-client";
+import { leaveForLogin } from "@/lib/typed";
 import { useAnnounce } from "./announcer";
 
 /**
@@ -36,8 +37,7 @@ export function useAction() {
       const failure = actionFailure(err);
       if (failure.kind === "signed-out") {
         // Still busy: this page is on its way out.
-        router.replace("/login");
-        router.refresh();
+        leaveForLogin();
         return;
       }
       // The page of the next person replaces this one, and its message with it.

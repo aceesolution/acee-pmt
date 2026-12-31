@@ -1,14 +1,12 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { secondaryButtonClass } from "@/components/ui";
 import { logOut } from "@/lib/app-errors";
 import { authClient } from "@/lib/auth-client";
-import { stopKeepingTyped } from "@/lib/typed";
+import { leaveForLogin, stopKeepingTyped } from "@/lib/typed";
 
 export function SignOutButton() {
-  const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
@@ -24,8 +22,7 @@ export function SignOutButton() {
     // The next person at this computer must not find it.
     stopKeepingTyped();
     // Still pending: this page is on its way out.
-    router.replace("/login");
-    router.refresh();
+    leaveForLogin();
   }
 
   return (
